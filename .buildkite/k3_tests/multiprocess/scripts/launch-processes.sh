@@ -83,6 +83,12 @@ if [[ "${ENGINE_USE_ALL_DEVICES:-false}" != "true" ]]; then
     server_environment+=("${DEVICE_AFFINITY_VAR}=${GPU_FOR_ENGINE}")
 fi
 engine_add_lmcache_server_environment server_environment
+if [[ -n "${CI_RECEIVER_CUDA_DIRECTORY:-}" ]]; then
+    server_environment+=(
+        "LD_LIBRARY_PATH=${CI_RECEIVER_CUDA_DIRECTORY}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+        "LD_PRELOAD=${CI_RECEIVER_CUDA_DIRECTORY}/libcuda.so.1"
+    )
+fi
 
 > "$PID_FILE"
 echo "=== Launching LMCache MP server ==="

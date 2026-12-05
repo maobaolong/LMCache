@@ -178,6 +178,17 @@ def main() -> None:
         if registered.operation != "register_kv_cache" or active:
             return await dispatch(server, registered, request, context)
         active = True
+        loaded = sorted(
+            {
+                line.rsplit(None, 1)[-1]
+                for line in Path("/proc/self/maps").read_text().splitlines()
+                if "/libcuda.so" in line
+            }
+        )
+        print(
+            f"RECEIVER_CUDA mode={os.environ.get('CI_RECEIVER_CUDA_COMPAT')} loaded={loaded}",
+            flush=True,
+        )
         prefix = Path(f"registration-probe-{os.getpid()}-{next(REQUESTS)}")
         try:
             with trace_registration(prefix):
