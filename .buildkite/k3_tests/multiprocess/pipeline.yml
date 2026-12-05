@@ -11,27 +11,8 @@ x-pod-1gpu: &pod-1gpu
     - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
     - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 1Gi } }
 steps:
-  - label: "Diagnose vLLM KV registration with cold/warm compiler caches"
-    command: |
-      set -eu
-      base_id="$${BUILDKITE_BUILD_ID}"
-      failed=0
-      cache_dir=""
-      for attempt in 1 2 3 4; do
-        if [ "$$(($${attempt} % 2))" -eq 1 ]; then
-          cache_dir="$$(mktemp -d /tmp/lmcache-regdiag-vllm.XXXXXX)"
-          cache_state="cold"
-        else
-          cache_state="warm"
-        fi
-        export VLLM_CACHE_ROOT="$${cache_dir}"
-        echo "--- Startup $${attempt} ($${cache_state} compiler cache at $${VLLM_CACHE_ROOT})"
-        if ! BUILDKITE_BUILD_ID="$${base_id}_regdiag$${attempt}" \
-            .buildkite/k3_tests/multiprocess/run.sh fault_tolerance; then
-          failed=1
-        fi
-      done
-      exit "$${failed}"
+  - label: "Sample 20 fresh-server VMM registrations with 40 KV layers"
+    command: bash .buildkite/k3_tests/multiprocess/diagnose-vmm-registration.sh
     env:
       INFERENCE_ENGINE: "vllm"
       LMCACHE_REQUEST_TRANSPORT: "grpc"
@@ -40,7 +21,7 @@ steps:
       PINNED_VLLM_FULL_SHA: "a3c49484e71c8ade419e2a202c09ee28c04a00a1"
       PINNED_VLLM_ARCHIVE_INDEX_URL: "https://wheels.vllm.ai/a3c49484e71c8ade419e2a202c09ee28c04a00a1/cu132"
       VLLM_CUDA_VARIANT: "cu132"
-    timeout_in_minutes: 35
+    timeout_in_minutes: 40
     agents: { queue: "k8s" }
     plugins: [{ kubernetes: { podSpec: *pod-1gpu } }]
-    artifact_paths: ["*.log"]
+    artifact_paths: ["regstress-*.log"]
