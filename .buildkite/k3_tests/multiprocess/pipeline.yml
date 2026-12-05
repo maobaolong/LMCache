@@ -10,9 +10,13 @@ x-pod-1gpu: &pod-1gpu
   volumes:
     - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
     - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 1Gi } }
+  nodeSelector:
+    kubernetes.io/hostname: yotta-ral-pro-6000-248
+
 steps:
-  - label: "Compare VMM registration after vLLM KV growth with and without producer synchronization"
-    command: bash .buildkite/k3_tests/multiprocess/diagnose-vmm-registration.sh
+  - label: "Compare native R570 and CUDA 13.2 compatibility VMM receivers"
+    command: |
+      bash .buildkite/k3_tests/multiprocess/diagnose-vmm-driver.sh
     env:
       INFERENCE_ENGINE: "vllm"
       LMCACHE_REQUEST_TRANSPORT: "grpc"
@@ -24,4 +28,4 @@ steps:
     timeout_in_minutes: 40
     agents: { queue: "k8s" }
     plugins: [{ kubernetes: { podSpec: *pod-1gpu } }]
-    artifact_paths: ["regstress-*.log"]
+    artifact_paths: ["driver-vmm-*.log"]
