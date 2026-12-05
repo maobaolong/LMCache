@@ -80,7 +80,8 @@ def wait_for_server(server, log, l1_gib):
         if saw_listener and expanded:
             return
         time.sleep(0.4)
-    raise RuntimeError(f"server never became ready (listen={saw_listener}): {log}")
+    detail = "\n".join(log.read_text(errors="replace").splitlines()[-12:])
+    raise RuntimeError(f"server never became ready (listen={saw_listener}): {log}\n{detail}")
 
 
 def stop_server(server):
@@ -104,7 +105,8 @@ def run_trial(trial, layers, l1_gib):
                 "lmcache", "server", "--transport", "grpc", "--grpc-server-mode", "aio",
                 "--host", "127.0.0.1", "--port", str(request_port),
                 "--http-port", str(http_port), "--l1-size-gb", str(l1_gib),
-                "--max-workers", "4", "--supported-transfer-mode", "lmcache_driven",
+                "--eviction-policy", "LRU", "--max-workers", "4",
+                "--supported-transfer-mode", "lmcache_driven",
             ],
             stdout=output,
             stderr=subprocess.STDOUT,
