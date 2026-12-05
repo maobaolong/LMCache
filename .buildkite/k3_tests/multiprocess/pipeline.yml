@@ -15,6 +15,7 @@ x-pod-1gpu: &pod-1gpu
 steps:
   - label: "Validate 8-second registration capture on the CI GPU"
     command: |
+      uv pip install 'nvidia-ml-py'
       python3 - <<'PYTEST'
       from pathlib import Path
       import runpy
@@ -30,13 +31,14 @@ steps:
       assert "Timeout (0:00:08)!" in stack, stack
       gpu_log = Path("probe-validation-slow.gpu.log")
       for _ in range(10):
-          if gpu_log.exists() and "NVIDIA kernel messages" in gpu_log.read_text():
+          if gpu_log.exists() and "NVML events during registration" in gpu_log.read_text():
               break
           time.sleep(1)
       print(gpu_log.read_text())
       assert "RTX PRO 6000" in gpu_log.read_text()
+      assert "NVML Xid subscription active" in gpu_log.read_text()
       PYTEST
     timeout_in_minutes: 3
     agents: { queue: "k8s" }
     plugins: [{ kubernetes: { podSpec: *pod-1gpu } }]
-    artifact_paths: ["probe-validation-*.log"]
+    artifact_paths: ["probe-validation-*.stack.log", "probe-validation-*.gpu.log"]
