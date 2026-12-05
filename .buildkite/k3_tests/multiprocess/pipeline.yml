@@ -17,15 +17,15 @@ steps:
       base_id="$${BUILDKITE_BUILD_ID}"
       failed=0
       cache_dir=""
-      for attempt in 1 2 3; do
-        if [[ "$${attempt}" != "2" ]]; then
+      for attempt in 1 2 3 4; do
+        if [ "$$(($${attempt} % 2))" -eq 1 ]; then
           cache_dir="$$(mktemp -d /tmp/lmcache-regdiag-vllm.XXXXXX)"
           cache_state="cold"
         else
           cache_state="warm"
         fi
         export VLLM_CACHE_ROOT="$${cache_dir}"
-        echo "--- Startup $${attempt} ($${cache_state} compiler cache)"
+        echo "--- Startup $${attempt} ($${cache_state} compiler cache at $${VLLM_CACHE_ROOT})"
         if ! BUILDKITE_BUILD_ID="$${base_id}_regdiag$${attempt}" \
             .buildkite/k3_tests/multiprocess/run.sh fault_tolerance; then
           failed=1
