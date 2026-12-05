@@ -104,7 +104,8 @@ def receive_layers(sock, expected_version):
 
 
 def receive_once(fds, receiver_library, expected_version, trial):
-    with socket.socketpair() as (parent, child):
+    parent, child = socket.socketpair()
+    with parent, child:
         parent.settimeout(40)
         environment = dict(os.environ, LD_PRELOAD=receiver_library)
         output = Path(f"driver-vmm-{trial}.log")
