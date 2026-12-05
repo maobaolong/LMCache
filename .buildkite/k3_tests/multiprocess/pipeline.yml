@@ -11,7 +11,7 @@ x-pod-1gpu: &pod-1gpu
     - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
     - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 1Gi } }
 steps:
-  - label: "Sample 20 fresh-server VMM registrations with 40 KV layers"
+  - label: "Compare VMM registration after vLLM KV growth with and without producer synchronization"
     command: bash .buildkite/k3_tests/multiprocess/diagnose-vmm-registration.sh
     env:
       INFERENCE_ENGINE: "vllm"
