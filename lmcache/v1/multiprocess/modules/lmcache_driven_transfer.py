@@ -3,6 +3,7 @@
 
 # Standard
 from contextlib import ExitStack
+import faulthandler
 from dataclasses import dataclass
 from typing import Any, Sequence
 import threading
@@ -668,13 +669,24 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 return existing.event_profile
 
         # Build the context and layout descriptor outside the lock.
-        cache_context = self._create_cache_context(
-            kv_caches,
-            instance_id=instance_id,
-            engine_type=engine_type,
-            layout_hints=layout_hints or None,
-            engine_group_infos=engine_group_infos,
-            chunk_size=chunk_size,
+        diagnostic_start = time.monotonic()
+        logger.info("REGDIAG cache context start instance=%d", instance_id)
+        faulthandler.dump_traceback_later(8, repeat=True)
+        try:
+            cache_context = self._create_cache_context(
+                kv_caches,
+                instance_id=instance_id,
+                engine_type=engine_type,
+                layout_hints=layout_hints or None,
+                engine_group_infos=engine_group_infos,
+                chunk_size=chunk_size,
+            )
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+        logger.info(
+            "REGDIAG cache context finish instance=%d elapsed=%.6f",
+            instance_id,
+            time.monotonic() - diagnostic_start,
         )
         with ExitStack() as rollback:
             rollback.callback(cache_context.close)
