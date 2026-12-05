@@ -59,6 +59,8 @@ else
 fi
 
 export DEFAULT_MODEL="${DEFAULT_MODEL:-${ENGINE_DEFAULT_MODEL:-Qwen/Qwen3-14B}}"
+echo "CuPy distributions in the unmodified CI base image:"
+uv pip list | awk 'tolower($1) ~ /^cupy/'
 engine_setup_environment "$REPO_ROOT"
 export INFERENCE_ENGINE
 
