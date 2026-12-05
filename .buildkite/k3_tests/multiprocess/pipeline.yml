@@ -11,13 +11,21 @@ x-pod-1gpu: &pod-1gpu
     - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
     - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 1Gi } }
 steps:
-  - label: "Diagnose cold vLLM KV registration (3 starts)"
+  - label: "Diagnose vLLM KV registration with cold/warm compiler caches"
     command: |
       set -eu
       base_id="$${BUILDKITE_BUILD_ID}"
       failed=0
+      cache_dir=""
       for attempt in 1 2 3; do
-        echo "--- Cold startup $${attempt}"
+        if [[ "$${attempt}" != "2" ]]; then
+          cache_dir="$$(mktemp -d /tmp/lmcache-regdiag-vllm.XXXXXX)"
+          cache_state="cold"
+        else
+          cache_state="warm"
+        fi
+        export VLLM_CACHE_ROOT="$${cache_dir}"
+        echo "--- Startup $${attempt} ($${cache_state} compiler cache)"
         if ! BUILDKITE_BUILD_ID="$${base_id}_regdiag$${attempt}" \
             .buildkite/k3_tests/multiprocess/run.sh fault_tolerance; then
           failed=1
