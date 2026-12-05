@@ -73,7 +73,7 @@ def run_import(target, repetition, state):
 def main():
     with TemporaryDirectory(prefix="cupy-import-probe-") as temporary:
         directory = Path(temporary)
-        for name in ("cupy", "cupyx", "numpy"):
+        for name in ("cupy", "cupyx", "cupy_backends", "numpy"):
             package_copy(name, directory)
         files = [p for p in directory.rglob("*") if p.is_file() and not p.is_symlink()]
         print(
