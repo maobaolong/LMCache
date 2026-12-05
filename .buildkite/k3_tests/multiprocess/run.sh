@@ -75,7 +75,7 @@ if [[ "${CI_KEEP_CUPY_CUDA12:-yes}" == "no" ]]; then
     cupy_version=$(python3 -c 'from importlib.metadata import version; print(version("cupy-cuda13x"))')
     uv pip uninstall cupy-cuda12x
     # The two wheels own overlapping files, so reinstall the remaining wheel.
-    uv pip install --reinstall-package cupy-cuda13x "cupy-cuda13x==${cupy_version}"
+    uv pip install --no-deps --reinstall-package cupy-cuda13x "cupy-cuda13x==${cupy_version}"
 fi
 python3 - <<'PYCUPY'
 from importlib.metadata import distributions
