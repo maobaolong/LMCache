@@ -10,8 +10,11 @@ x-pod-1gpu: &pod-1gpu
   volumes:
     - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
     - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 1Gi } }
+  nodeSelector:
+    kubernetes.io/hostname: yotta-ral-pro-6000-248
+
 steps:
-  - label: "Compare VMM registration after vLLM KV growth with and without producer synchronization"
+  - label: "Compare VMM registration with active versus drained producer CUDA work"
     command: bash .buildkite/k3_tests/multiprocess/diagnose-vmm-registration.sh
     env:
       INFERENCE_ENGINE: "vllm"
@@ -24,4 +27,4 @@ steps:
     timeout_in_minutes: 40
     agents: { queue: "k8s" }
     plugins: [{ kubernetes: { podSpec: *pod-1gpu } }]
-    artifact_paths: ["regstress-*.log"]
+    artifact_paths: ["regstress-*.log", "registration-probe-*.log"]

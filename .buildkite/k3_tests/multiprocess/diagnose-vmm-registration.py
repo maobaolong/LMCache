@@ -5,6 +5,7 @@ from contextlib import ExitStack, closing
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import time
 
 import cupy
@@ -102,7 +103,8 @@ def run_trial(trial, layers, l1_gib, vllm_growth=False):
     with log_path.open("w") as output, ExitStack() as stack:
         server = subprocess.Popen(
             [
-                "lmcache", "server", "--transport", "grpc", "--grpc-server-mode", "aio",
+                sys.executable, str(Path(__file__).parent / "scripts/trace-registration.py"),
+                "server", "--transport", "grpc", "--grpc-server-mode", "aio",
                 "--host", "127.0.0.1", "--port", str(request_port),
                 "--http-port", str(http_port), "--l1-size-gb", str(l1_gib),
                 "--eviction-policy", "LRU", "--max-workers", "4",
@@ -143,6 +145,15 @@ def run_trial(trial, layers, l1_gib, vllm_growth=False):
             group = EngineGroupInfo(0, tuple(range(LAYERS)), tokens_per_block=64)
             with kv_wrapper_fds_delivered(wrappers, fd_channel_path(request_port), 10):
                 growth_pending = growth_finished is not None and not growth_finished.query()
+                busy_stream = torch.cuda.Stream()
+                pending_work_done = torch.cuda.Event()
+                with torch.cuda.stream(busy_stream):
+                    for _ in range(32):
+                        torch.cuda._sleep(1_000_000_000)
+                    pending_work_done.record(busy_stream)
+                if synchronized:
+                    pending_work_done.synchronize()
+                busy_at_submit = not pending_work_done.query()
                 start = time.monotonic()
                 try:
                     client.register_kv_cache(
@@ -154,9 +165,11 @@ def run_trial(trial, layers, l1_gib, vllm_growth=False):
                     print(
                         f"REGSTRESS trial={trial} l1_gib={l1_gib} elapsed={elapsed:.3f} "
                         f"vllm_growth={vllm_growth} synchronized={synchronized} "
-                        f"producer_pending={growth_pending}",
+                        f"growth_pending={growth_pending} busy_at_submit={busy_at_submit} "
+                        f"busy_at_reply={not pending_work_done.query()}",
                         flush=True,
                     )
+                pending_work_done.synchronize()
             client.unregister_kv_cache(1).result(timeout=10)
     return elapsed
 
