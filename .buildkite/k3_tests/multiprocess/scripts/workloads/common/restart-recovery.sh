@@ -173,6 +173,11 @@ verify_cache_service() {
     l1_round_trip_verify_cache_service "$phase" || return 1
 }
 
+run_xpu_comparison() {
+    python3 "${COMMON_WORKLOAD_DIR}/../verification/restart-xpu-diagnostic.py" \
+        "$1" "$ENGINE_PORT" "$LMCACHE_HTTP_PORT" "$MODEL" "$CHUNK_SIZE" "$OUT_DIR"
+}
+
 measure_bench_writes() {
     local label="$1" seed="$2" before after current deadline
     local drain_seconds="${STORE_DRAIN_SECONDS:-5}"
@@ -198,6 +203,7 @@ measure_bench_writes() {
 
 # CPU prepares round 1 before fault tolerance, then resumes the same outage.
 if [[ "${RR_SERVER_STOPPED:-0}" != "1" ]]; then
+    run_xpu_comparison before_restart || exit 1
     measure_bench_writes round1 41 || exit 1
     wait_for_registrations snapshot || exit 1
     if [[ "${RR_PREPARE_ONLY:-0}" == "1" ]]; then exit 0; fi
@@ -254,6 +260,6 @@ if ((ROUND2_WRITES <= 0 || ROUND2_WRITES * 10 < ROUND1_WRITES * 8)); then
 fi
 echo "PASS: round 2 writes=$ROUND2_WRITES >=80% of round 1=$ROUND1_WRITES"
 engine_clear_local_cache "$ENGINE_PORT" || exit 1
-verify_cache_service after_restart || exit 1
+run_xpu_comparison after_restart || exit 1
 
 echo "PASS: original workers re-registered; cache store, hit and retrieve succeeded"
