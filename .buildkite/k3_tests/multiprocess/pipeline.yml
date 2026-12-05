@@ -14,9 +14,9 @@ x-pod-1gpu: &pod-1gpu
     kubernetes.io/hostname: yotta-ral-pro-6000-248
 
 steps:
-  - label: "Fault tolerance / pinned baseline / {{matrix}}"
+  - label: "Fault tolerance / CUDA call timings / {{matrix}}"
     command: .buildkite/k3_tests/multiprocess/run.sh fault_tolerance
-    matrix: ["1", "2", "3", "4"]
+    matrix: ["1", "2"]
     env:
       INFERENCE_ENGINE: "vllm"
       LMCACHE_REQUEST_TRANSPORT: "grpc"

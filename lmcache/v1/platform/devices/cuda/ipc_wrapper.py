@@ -28,6 +28,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import ModuleType
 from typing import ClassVar, Literal, cast
+from time import monotonic
 import os
 import threading
 import uuid
@@ -422,6 +423,20 @@ class RawCudaIPCWrapper(DeviceIPCWrapper):
                 )
 
 
+def _ci_vmm_timing(phase, started):
+    elapsed = monotonic() - started
+    with open(f"registration-probe-{os.getpid()}.stages.log", "a") as log:
+        print(f"{phase} elapsed={elapsed:.6f}s", file=log)
+
+
+def _ci_vmm_cuda_call(fn, *args):
+    started = monotonic()
+    try:
+        return fn(*args)
+    finally:
+        _ci_vmm_timing(fn.__name__, started)
+
+
 class VmmCudaIPCWrapper(DeviceIPCWrapper):
     """IPC wrapper for CUDA VMM (``cuMemCreate``/``cuMemMap``) memory.
 
@@ -637,12 +652,19 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
             RuntimeError: If the fd resolver is missing (POSIX-fd kind)
                 or any driver import/mapping step fails.
         """
+        started = monotonic()
         # Third Party
         import cupy
 
-        device_index = self._get_device_index_from_uuid(self.device_uuid)
+        _ci_vmm_timing("cupy_import", started)
 
+        started = monotonic()
+        device_index = self._get_device_index_from_uuid(self.device_uuid)
+        _ci_vmm_timing("resolve_device", started)
+
+        started = monotonic()
         with _MAPPINGS_LOCK:
+            _ci_vmm_timing("mapping_lock", started)
             entry = _MAPPED_VMM_ALLOCATIONS.get(self._export_id)
             if entry is None:
                 with torch.cuda.device(device_index):
@@ -655,6 +677,7 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
         # Same reconstruction as RawCudaIPCWrapper: flat uint8 CuPy view
         # at the chunk offset, DLPack to torch, then view as the original
         # dtype/shape (uint8 avoids bf16/fp8 dtype-conversion gaps).
+        started = monotonic()
         with cupy.cuda.Device(device_index):
             mem = cupy.cuda.UnownedMemory(
                 base_ptr, self._alloc_offset + self._nbytes, owner=self
@@ -662,7 +685,8 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
             memptr = cupy.cuda.MemoryPointer(mem, self._alloc_offset)
             cp_flat = cupy.ndarray(self._nbytes, dtype=cupy.uint8, memptr=memptr)
 
-        raw = torch.from_dlpack(cp_flat)
+        _ci_vmm_timing("cupy_view", started)
+        raw = _ci_vmm_cuda_call(torch.from_dlpack, cp_flat)
         return raw.view(self.dtype).as_strided(self.shape, self.stride)
 
     def close(self) -> None:
@@ -789,7 +813,8 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
         if self._kind == "posix_fd":
             fd = resolve_fd(self._export_id)
             try:
-                err, handle = driver.cuMemImportFromShareableHandle(
+                err, handle = _ci_vmm_cuda_call(
+                    driver.cuMemImportFromShareableHandle,
                     fd,
                     driver.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
                 )
@@ -800,7 +825,8 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
         else:
             # The binding takes the CUmemFabricHandle as a raw 64-byte
             # buffer (buffer protocol), not as the struct wrapper object.
-            err, handle = driver.cuMemImportFromShareableHandle(
+            err, handle = _ci_vmm_cuda_call(
+                driver.cuMemImportFromShareableHandle,
                 self._fabric_blob,
                 driver.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC,
             )
@@ -809,12 +835,16 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
                     f"cuMemImportFromShareableHandle(fabric) failed: {err}"
                 )
 
-        err, base = driver.cuMemAddressReserve(self._alloc_size, 0, 0, 0)
+        err, base = _ci_vmm_cuda_call(
+            driver.cuMemAddressReserve, self._alloc_size, 0, 0, 0
+        )
         if err != driver.CUresult.CUDA_SUCCESS:
             driver.cuMemRelease(handle)
             raise RuntimeError(f"cuMemAddressReserve failed: {err}")
 
-        (err,) = driver.cuMemMap(base, self._alloc_size, 0, handle, 0)
+        (err,) = _ci_vmm_cuda_call(
+            driver.cuMemMap, base, self._alloc_size, 0, handle, 0
+        )
         if err != driver.CUresult.CUDA_SUCCESS:
             driver.cuMemAddressFree(base, self._alloc_size)
             driver.cuMemRelease(handle)
@@ -824,7 +854,9 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
         access.location.type = driver.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
         access.location.id = device_index
         access.flags = driver.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
-        (err,) = driver.cuMemSetAccess(base, self._alloc_size, [access], 1)
+        (err,) = _ci_vmm_cuda_call(
+            driver.cuMemSetAccess, base, self._alloc_size, [access], 1
+        )
         if err != driver.CUresult.CUDA_SUCCESS:
             driver.cuMemUnmap(base, self._alloc_size)
             driver.cuMemAddressFree(base, self._alloc_size)
