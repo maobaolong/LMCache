@@ -102,6 +102,19 @@ def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
             ),
             file=output,
         )
+
+        for resource in (
+            "/proc/pressure/cpu",
+            "/proc/pressure/io",
+            "/proc/pressure/memory",
+            "/sys/fs/cgroup/cpu.stat",
+            "/sys/fs/cgroup/memory.events",
+        ):
+            print(resource, file=output)
+            try:
+                print(Path(resource).read_text().strip(), file=output)
+            except OSError as exc:
+                print(exc, file=output)
         print("NVIDIA kernel messages from the preceding minute:", file=output)
         kernel_log = run_diagnostic(
             ["dmesg", "--since", "1 minute ago", "--time-format", "iso"]

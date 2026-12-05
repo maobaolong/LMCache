@@ -13,9 +13,24 @@ x-pod-1gpu: &pod-1gpu
   nodeSelector:
     kubernetes.io/hostname: yotta-ral-pro-6000-248
 
+x-pod-lm-eval: &pod-lm-eval
+  containers:
+    - name: container-0
+      image: lmcache/ci-base:latest
+      imagePullPolicy: Never
+      resources: { limits: { "nvidia.com/gpu": "1" } }
+      volumeMounts:
+        - { name: hf-cache, mountPath: /root/.cache/huggingface }
+        - { name: dshm, mountPath: /dev/shm }
+  volumes:
+    - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
+    - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 128Gi } }
+  nodeSelector:
+    kubernetes.io/hostname: yotta-ral-pro-6000-248
+
 steps:
   - label: "Fault tolerance / incident workload mix"
-    command: .buildkite/k3_tests/multiprocess/run.sh fault_tolerance
+    command: sleep 60 && .buildkite/k3_tests/multiprocess/run.sh fault_tolerance
     env:
       INFERENCE_ENGINE: "vllm"
       LMCACHE_REQUEST_TRANSPORT: "grpc"
@@ -31,14 +46,14 @@ steps:
     artifact_paths: ["*.log"]
 
   - label: "Neighbor workload / SGLang lm_eval"
-    command: .buildkite/k3_tests/multiprocess/run.sh lm_eval
+    command: sleep 60 && .buildkite/k3_tests/multiprocess/run.sh lm_eval
     env:
       INFERENCE_ENGINE: "sglang"
       LMCACHE_REQUEST_TRANSPORT: "grpc"
       SGLANG_INSTALL_SPEC: "git+https://github.com/sgl-project/sglang.git@8bd324fe66536ed022390a692160ae85597eb09c#subdirectory=python"
     timeout_in_minutes: 30
     agents: { queue: "k8s" }
-    plugins: [{ kubernetes: { podSpec: *pod-1gpu } }]
+    plugins: [{ kubernetes: { podSpec: *pod-lm-eval } }]
     artifact_paths: ["*.log"]
   - label: "Neighbor workload / vLLM lm_eval"
     command: .buildkite/k3_tests/multiprocess/run.sh lm_eval
@@ -51,5 +66,5 @@ steps:
       VLLM_CUDA_VARIANT: "cu132"
     timeout_in_minutes: 30
     agents: { queue: "k8s" }
-    plugins: [{ kubernetes: { podSpec: *pod-1gpu } }]
+    plugins: [{ kubernetes: { podSpec: *pod-lm-eval } }]
     artifact_paths: ["*.log"]
