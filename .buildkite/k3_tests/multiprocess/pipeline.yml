@@ -14,7 +14,7 @@ x-pod-1gpu: &pod-1gpu
     kubernetes.io/hostname: yotta-ral-pro-6000-248
 
 steps:
-  - label: "Fault tolerance / first import on one GPU"
+  - label: "Fault tolerance / first-import syscall trace"
     command: bash .buildkite/k3_tests/multiprocess/diagnose-receiver-cuda.sh
     env:
       INFERENCE_ENGINE: "vllm"
@@ -30,4 +30,4 @@ steps:
     concurrency_group: "lmcache/fault-tolerance-registration-replay"
     agents: { queue: "k8s" }
     plugins: [{ kubernetes: { podSpec: *pod-1gpu } }]
-    artifact_paths: ["*.log"]
+    artifact_paths: ["*.log", "vmm-syscalls.*"]

@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if ! command -v strace >/dev/null; then
+    apt-get update -o Acquire::Retries=3
+    apt-get install -y --no-install-recommends strace
+fi
+strace -o strace-smoke.log -e trace=ioctl true
 compat_root=$(mktemp -d)
 trap 'rm -rf "$compat_root"' EXIT
 package="$compat_root/cuda-compat.deb"

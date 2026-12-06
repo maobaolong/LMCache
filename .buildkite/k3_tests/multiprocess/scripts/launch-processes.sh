@@ -95,7 +95,10 @@ echo "=== Launching LMCache MP server ==="
 echo "Port: $LMCACHE_PORT"
 lmcache_command=(lmcache)
 if [[ "${CI_TRACE_KV_REGISTRATION:-0}" == "1" ]]; then
-    lmcache_command=(python3 "${SCRIPT_DIR}/trace-registration.py")
+    lmcache_command=(
+        strace -D -ff -ttt -T -y -s 16 -e trace=ioctl,futex -o vmm-syscalls
+        python3 "${SCRIPT_DIR}/trace-registration.py"
+    )
     lmcache_args+=(--grpc-server-mode aio)
 fi
 env "${server_environment[@]}" \

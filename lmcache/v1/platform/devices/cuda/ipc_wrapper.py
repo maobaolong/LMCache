@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from types import ModuleType
 from typing import ClassVar, Literal, cast
 from pathlib import Path
-from time import monotonic, thread_time
+from time import monotonic, thread_time, time_ns
 import os
 import threading
 import uuid
@@ -441,6 +441,7 @@ def _ci_vmm_cuda_call(fn, *args):
     stats = Path("/proc/thread-self/schedstat")
     before_wait = int(stats.read_text().split()[1])
     cpu = thread_time()
+    wall_start = time_ns()
     started = monotonic()
     try:
         return fn(*args)
@@ -448,11 +449,12 @@ def _ci_vmm_cuda_call(fn, *args):
         elapsed = monotonic() - started
         cpu_seconds = thread_time() - cpu
         _ci_vmm_timing(fn.__name__, started)
-        if elapsed >= 0.050:
+        if elapsed >= 0.010:
             after_wait = int(stats.read_text().split()[1])
             with open(f"registration-probe-{os.getpid()}.scheduler.log", "a") as log:
                 print(
-                    f"{fn.__name__} wall={elapsed:.6f}s cpu={cpu_seconds:.6f}s "
+                    f"{fn.__name__} tid={threading.get_native_id()} "
+                    f"start_ns={wall_start} wall={elapsed:.6f}s cpu={cpu_seconds:.6f}s "
                     f"scheduler_wait={(after_wait - before_wait) / 1e9:.6f}s",
                     file=log,
                 )

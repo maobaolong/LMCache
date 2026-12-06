@@ -75,7 +75,7 @@ find "${SCRIPT_DIR}/scripts" -type f -name '*.sh' -exec chmod +x {} +
 base_build_id="${BUILDKITE_BUILD_ID:-local_$$}"
 trial=0
 exit_code=0
-for mode in 13.2 13.0 13.0 13.2; do
+for mode in 13.2 13.0; do
     trial=$((trial + 1))
     export CI_RECEIVER_CUDA_COMPAT="$mode"
     unset CI_RECEIVER_CUDA_DIRECTORY
