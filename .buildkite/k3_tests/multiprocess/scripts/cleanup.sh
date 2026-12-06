@@ -17,6 +17,13 @@ fi
 echo "=== Cleaning up background processes ==="
 
 if [[ -f "$PID_FILE" ]]; then
+    worker_pid=$(sed -n '2p' "$PID_FILE")
+    if [[ -n "$worker_pid" ]]; then
+        worker_group=$(ps -o pgid= -p "$worker_pid" | tr -d ' ')
+        if [[ "$worker_group" == "$worker_pid" ]]; then
+            kill -TERM -- "-$worker_group" 2>/dev/null || true
+        fi
+    fi
     while IFS= read -r pid; do
         if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
             echo "Killing PID $pid"

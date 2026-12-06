@@ -28,7 +28,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import ModuleType
 from typing import ClassVar, Literal, cast
-from time import monotonic
+from pathlib import Path
+from time import monotonic, thread_time
 import os
 import threading
 import uuid
@@ -430,11 +431,31 @@ def _ci_vmm_timing(phase, started):
 
 
 def _ci_vmm_cuda_call(fn, *args):
+    if fn.__name__ != "cuMemImportFromShareableHandle":
+        started = monotonic()
+        try:
+            return fn(*args)
+        finally:
+            _ci_vmm_timing(fn.__name__, started)
+
+    stats = Path("/proc/thread-self/schedstat")
+    before_wait = int(stats.read_text().split()[1])
+    cpu = thread_time()
     started = monotonic()
     try:
         return fn(*args)
     finally:
+        elapsed = monotonic() - started
+        cpu_seconds = thread_time() - cpu
         _ci_vmm_timing(fn.__name__, started)
+        if elapsed >= 0.050:
+            after_wait = int(stats.read_text().split()[1])
+            with open(f"registration-probe-{os.getpid()}.scheduler.log", "a") as log:
+                print(
+                    f"{fn.__name__} wall={elapsed:.6f}s cpu={cpu_seconds:.6f}s "
+                    f"scheduler_wait={(after_wait - before_wait) / 1e9:.6f}s",
+                    file=log,
+                )
 
 
 class VmmCudaIPCWrapper(DeviceIPCWrapper):

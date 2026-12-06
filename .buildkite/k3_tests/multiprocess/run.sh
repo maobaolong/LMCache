@@ -72,4 +72,37 @@ fi
 find "${SCRIPT_DIR}/scripts" -type f -name '*.sh' -exec chmod +x {} +
 
 # ── Run the actual test logic ────────────────────────────────
-exec bash "${SCRIPT_DIR}/scripts/run-single-test.sh" "$TEST_NAME"
+base_build_id="${BUILDKITE_BUILD_ID:-local_$$}"
+trial=0
+exit_code=0
+for mode in 13.2 13.0 13.0 13.2; do
+    trial=$((trial + 1))
+    export CI_RECEIVER_CUDA_COMPAT="$mode"
+    unset CI_RECEIVER_CUDA_DIRECTORY
+    if [[ "$mode" == "13.0" ]]; then
+        export CI_RECEIVER_CUDA_DIRECTORY="$CI_ALT_RECEIVER_CUDA_DIRECTORY"
+    fi
+    cache_root=$(mktemp -d)
+    echo "FIRST_IMPORT_TRIAL trial=$trial mode=$mode"
+    # Keep the normal launch and readiness paths through first registration.
+    if BUILDKITE_BUILD_ID="${base_build_id}_trial${trial}" \
+        VLLM_CACHE_ROOT="$cache_root" TORCHINDUCTOR_CACHE_DIR="$cache_root/inductor" \
+        TRITON_CACHE_DIR="$cache_root/triton" \
+        bash "${SCRIPT_DIR}/scripts/run-single-test.sh" "$TEST_NAME"; then
+        echo "FIRST_IMPORT_TRIAL ready trial=$trial mode=$mode"
+    else
+        echo "FIRST_IMPORT_TRIAL failed trial=$trial mode=$mode"
+        exit_code=1
+    fi
+    rm -rf "$cache_root"
+    for cleanup_attempt in {1..12}; do
+        if check_gpu_health 80; then
+            break
+        fi
+        if [[ "$cleanup_attempt" == 12 ]]; then
+            exit 1
+        fi
+        sleep 5
+    done
+done
+exit "$exit_code"

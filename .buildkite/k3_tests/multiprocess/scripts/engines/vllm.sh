@@ -263,7 +263,7 @@ engine_launch() {
         return 1
     fi
 
-    env -u VLLM_PORT \
+    setsid env -u VLLM_PORT \
         "${DEVICE_AFFINITY_VAR}=${device_index}" \
         "VLLM_TARGET_DEVICE=${VLLM_TARGET_DEVICE}" \
         "${VLLM_ATTENTION_ENV[@]}" \

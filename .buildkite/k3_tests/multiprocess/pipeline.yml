@@ -14,20 +14,18 @@ x-pod-1gpu: &pod-1gpu
     kubernetes.io/hostname: yotta-ral-pro-6000-248
 
 steps:
-  - label: "Fault tolerance / receiver CUDA compatibility / {{matrix}}"
+  - label: "Fault tolerance / first import on one GPU"
     command: bash .buildkite/k3_tests/multiprocess/diagnose-receiver-cuda.sh
-    matrix: ["13.2", "13.0"]
     env:
       INFERENCE_ENGINE: "vllm"
       LMCACHE_REQUEST_TRANSPORT: "grpc"
       LMCACHE_MP_MQ_TIMEOUT: "60"
       CI_TRACE_KV_REGISTRATION: "1"
-      CI_RECEIVER_CUDA_COMPAT: "{{matrix}}"
       PINNED_VLLM_VERSION: "0.35.0rc1.dev206+ga3c49484e"
       PINNED_VLLM_FULL_SHA: "a3c49484e71c8ade419e2a202c09ee28c04a00a1"
       PINNED_VLLM_ARCHIVE_INDEX_URL: "https://wheels.vllm.ai/a3c49484e71c8ade419e2a202c09ee28c04a00a1/cu132"
       VLLM_CUDA_VARIANT: "cu132"
-    timeout_in_minutes: 30
+    timeout_in_minutes: 45
     concurrency: 2
     concurrency_group: "lmcache/fault-tolerance-registration-replay"
     agents: { queue: "k8s" }
