@@ -8,7 +8,7 @@ must not import the server-side ``distributed`` package.
 # Standard
 from collections.abc import Mapping
 from copyreg import _slotnames  # type: ignore[attr-defined, unused-ignore]
-from dataclasses import dataclass, field
+from dataclasses import FrozenInstanceError, dataclass, field
 
 # First Party
 from lmcache.v1.common.frozen_dict import freeze_dict
@@ -85,6 +85,26 @@ _IDENTITY_FIELDS = (
 )
 
 
+def _bind_frozen_attribute_methods(
+    cls: type["ObjectKeyIdentity"],
+) -> type["ObjectKeyIdentity"]:
+    """Bind the frozen attribute methods to the class created by slots=True."""
+
+    def __setattr__(self: object, name: str, value: object) -> None:
+        if type(self) is cls or name in _IDENTITY_FIELDS:
+            raise FrozenInstanceError(f"cannot assign to field {name!r}")
+        super(cls, self).__setattr__(name, value)
+
+    def __delattr__(self: object, name: str) -> None:
+        if type(self) is cls or name in _IDENTITY_FIELDS:
+            raise FrozenInstanceError(f"cannot delete field {name!r}")
+        super(cls, self).__delattr__(name)
+
+    cls.__setattr__ = __setattr__  # type: ignore[method-assign]
+    cls.__delattr__ = __delattr__  # type: ignore[method-assign]
+    return cls
+
+
 class _IdentityStorage:
     # Preserve instance dictionaries for existing subclasses and pickle state.
     __slots__ = ("__dict__", "__weakref__", "_rust_identity")
@@ -93,6 +113,7 @@ class _IdentityStorage:
 
 
 @_use_rust_equality
+@_bind_frozen_attribute_methods
 @dataclass(frozen=True, slots=True)
 class ObjectKeyIdentity(_IdentityStorage):
     """Matching fields shared by local objects and internal wire messages."""
@@ -185,8 +206,12 @@ class ObjectKeyIdentity(_IdentityStorage):
     ) -> None:
         """Restore the Python pickle state before moving eligible fields to Rust."""
         attributes, slots = state if isinstance(state, tuple) else (state, {})
-        for name, value in (attributes or {}).items():
-            object.__setattr__(self, name, value)
+        dictionary = (attributes or {}).copy()
+        identity_descriptors = vars(ObjectKeyIdentity)
+        for name in _IDENTITY_FIELDS:
+            if name in dictionary:
+                identity_descriptors[name].__set__(self, dictionary.pop(name))
+        vars(self).update(dictionary)
         for name, value in slots.items():
             object.__setattr__(self, name, value)
         self._move_to_rust()

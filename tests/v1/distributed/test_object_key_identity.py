@@ -194,7 +194,12 @@ class _SlottedIdentity(ObjectKeyIdentity):
 
 def test_pickle_preserves_identity_subclass_slots() -> None:
     identity = _SlottedIdentity(b"chunk", 7, "model")
-    object.__setattr__(identity, "label", "populated")
+    identity.label = "temporary"
+    assert identity.label == "temporary"
+    del identity.label
+    assert not hasattr(identity, "label")
+    identity.label = "populated"
+    vars(identity)["label"] = "dictionary value"
     vars(identity)["_rust_identity"] = lambda: None
 
     recovered = pickle.loads(pickle.dumps(identity))
@@ -202,6 +207,7 @@ def test_pickle_preserves_identity_subclass_slots() -> None:
     assert isinstance(recovered, _SlottedIdentity)
     assert recovered == identity
     assert recovered.label == "populated"
+    assert vars(recovered)["label"] == "dictionary value"
     assert "_rust_identity" not in vars(recovered)
 
 
