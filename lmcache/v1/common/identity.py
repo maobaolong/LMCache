@@ -7,6 +7,7 @@ must not import the server-side ``distributed`` package.
 
 # Standard
 from collections.abc import Mapping
+from copyreg import _slotnames  # type: ignore[attr-defined, unused-ignore]
 from dataclasses import dataclass, field
 from functools import cached_property
 
@@ -115,8 +116,20 @@ class ObjectKeyIdentity:
                 return left == right
         return self._fields() == other._fields()
 
-    def __getstate__(self) -> dict[str, object]:
+    def __getstate__(
+        self,
+    ) -> dict[str, object] | tuple[dict[str, object] | None, dict[str, object]]:
         """Keep the cached Rust value out of the Python pickle state."""
         state = vars(self).copy()
         state.pop("_rust_identity", None)
+
+        # Use pickle's slot discovery, including inherited and mangled names.
+        slots: dict[str, object] = {}
+        for name in _slotnames(type(self)) or ():
+            try:
+                slots[name] = getattr(self, name)
+            except AttributeError:
+                continue
+        if slots:
+            return state or None, slots
         return state

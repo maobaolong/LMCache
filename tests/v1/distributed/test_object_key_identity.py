@@ -186,6 +186,25 @@ def test_key_pickled_after_hashing_rehashes_in_another_process() -> None:
     assert recovered in {fresh: None}
 
 
+class _SlottedIdentity(ObjectKeyIdentity):
+    __slots__ = ("label",)
+
+    label: str
+
+
+def test_pickle_preserves_identity_subclass_slots() -> None:
+    identity = _SlottedIdentity(b"chunk", 7, "model")
+    object.__setattr__(identity, "label", "populated")
+    vars(identity)["_rust_identity"] = lambda: None
+
+    recovered = pickle.loads(pickle.dumps(identity))
+
+    assert isinstance(recovered, _SlottedIdentity)
+    assert recovered == identity
+    assert recovered.label == "populated"
+    assert "_rust_identity" not in vars(recovered)
+
+
 def test_python_identity_uses_exported_rust_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
