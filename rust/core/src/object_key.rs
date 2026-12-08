@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/// A key for a chunk scoped to a model and KV rank.
+use std::collections::BTreeMap;
+
+/// The identity of a cached object. All fields contribute to equality and hashing.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ObjectKey {
-    chunk_hash: Vec<u8>,
-    model_name: String,
-    kv_rank: i64,
-}
-
-impl ObjectKey {
-    /// Creates a key with the given chunk hash, model name, and KV rank.
-    pub fn new(chunk_hash: Vec<u8>, model_name: String, kv_rank: i64) -> Self {
-        Self {
-            chunk_hash,
-            model_name,
-            kv_rank,
-        }
-    }
+    /// Hash of the chunk represented by the object.
+    pub chunk_hash: Vec<u8>,
+    /// Model that generated the cached data.
+    pub model_name: String,
+    /// KV rank that owns the cached data.
+    pub kv_rank: i64,
+    /// Group of cached data within the chunk.
+    pub object_group_id: u64,
+    /// Cache namespace salt. An empty string means no salt.
+    pub cache_salt: String,
+    /// Identity tags. Sorted keys make hashing independent of insertion order.
+    pub tags: BTreeMap<String, String>,
 }
