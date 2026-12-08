@@ -207,10 +207,9 @@ class ObjectKeyIdentity(_IdentityStorage):
         """Restore the Python pickle state before moving eligible fields to Rust."""
         attributes, slots = state if isinstance(state, tuple) else (state, {})
         dictionary = (attributes or {}).copy()
-        identity_descriptors = vars(ObjectKeyIdentity)
         for name in _IDENTITY_FIELDS:
             if name in dictionary:
-                identity_descriptors[name].__set__(self, dictionary.pop(name))
+                object.__setattr__(self, name, dictionary.pop(name))
         vars(self).update(dictionary)
         for name, value in slots.items():
             object.__setattr__(self, name, value)

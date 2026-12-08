@@ -211,6 +211,21 @@ def test_pickle_preserves_identity_subclass_slots() -> None:
     assert "_rust_identity" not in vars(recovered)
 
 
+@dataclass(frozen=True)
+class _IdentityWithDefaultModelName(ObjectKeyIdentity):
+    model_name: str = "default"
+
+
+def test_pickle_preserves_explicit_model_name_with_subclass_default() -> None:
+    identity = _IdentityWithDefaultModelName(b"chunk", 7, model_name="custom")
+
+    recovered = pickle.loads(pickle.dumps(identity))
+
+    assert isinstance(recovered, _IdentityWithDefaultModelName)
+    assert recovered.model_name == "custom"
+    assert recovered == identity
+
+
 def test_identity_equality_matches_dataclass_for_shared_str_subclass() -> None:
     class NonReflexiveName(str):
         def __eq__(self, other: object) -> bool:
