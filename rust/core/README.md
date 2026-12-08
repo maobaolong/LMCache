@@ -1,0 +1,20 @@
+# LMCache Rust core
+
+`lmcache.v1.common._rust_core.ObjectKeyIdentity` stores the same six identity fields
+as `lmcache.v1.common.identity.ObjectKeyIdentity`. The Python dataclass owns
+validation, hashing, and serialization. When the extension is present, the
+dataclass delegates equality of native-backed identities to Rust.
+
+To try the extension from an LMCache checkout with its Python test dependencies
+installed, run from the repository root on Linux or macOS:
+
+```sh
+cargo build --locked --manifest-path rust/core/Cargo.toml
+case "$(uname -s)" in
+    Darwin) library=liblmcache_rust_core.dylib ;;
+    Linux) library=liblmcache_rust_core.so ;;
+esac
+suffix=$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
+cp -i "rust/core/target/debug/$library" "lmcache/v1/common/_rust_core$suffix"
+python -m pytest tests/v1/distributed/test_object_key_identity.py
+```

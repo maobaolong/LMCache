@@ -184,3 +184,35 @@ def test_key_pickled_after_hashing_rehashes_in_another_process() -> None:
     fresh = ObjectKey(b"chunk", "model", 7, cache_salt="tenant")
     assert recovered == fresh
     assert recovered in {fresh: None}
+
+
+def test_python_identity_uses_exported_rust_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native = pytest.importorskip("lmcache.v1.common._rust_core")
+    native_identity = native.ObjectKeyIdentity
+    comparisons = 0
+
+    class TracedIdentity:
+        def __init__(self, *args: object) -> None:
+            self.identity = native_identity(*args)
+
+        def __eq__(self, other: object) -> bool:
+            nonlocal comparisons
+            if not isinstance(other, TracedIdentity):
+                return NotImplemented
+            comparisons += 1
+            return self.identity == other.identity
+
+    monkeypatch.setattr(native, "ObjectKeyIdentity", TracedIdentity)
+    identity = ObjectKeyIdentity(b"chunk", 2**80, "model\ud800", tags={"tenant": "a"})
+    same = replace(identity)
+    different = replace(identity, tags={"tenant": "b"})
+
+    assert ObjectKey(identity=identity) == ObjectKey(identity=same)
+    assert ObjectKey(identity=identity) != ObjectKey(identity=different)
+    assert comparisons == 2
+    assert {identity: 1}[same] == 1
+    encoded = pickle.dumps(identity)
+    assert b"_rust_core" not in encoded
+    assert pickle.loads(encoded) == identity
