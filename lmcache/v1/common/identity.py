@@ -206,8 +206,9 @@ class ObjectKeyIdentity(_IdentityStorage):
             except AttributeError:
                 continue
         for name in _IDENTITY_FIELDS:
-            if name not in slots:
-                state[name] = getattr(self, name)
+            if name in slots or isinstance(getattr_static(cls, name, None), property):
+                continue
+            state[name] = getattr(self, name)
         if slots:
             return state or None, slots
         return state
@@ -219,8 +220,13 @@ class ObjectKeyIdentity(_IdentityStorage):
         """Restore the Python pickle state before moving eligible fields to Rust."""
         attributes, slots = state if isinstance(state, tuple) else (state, {})
         dictionary = (attributes or {}).copy()
+        cls = type(self)
         for name in _IDENTITY_FIELDS:
-            if name in dictionary and name not in slots:
+            if (
+                name in dictionary
+                and name not in slots
+                and not isinstance(getattr_static(cls, name, None), property)
+            ):
                 object.__setattr__(self, name, dictionary.pop(name))
         vars(self).update(dictionary)
         for name, value in slots.items():
