@@ -9,6 +9,8 @@ must not import the server-side ``distributed`` package.
 from collections.abc import Mapping
 from copyreg import _slotnames  # type: ignore[attr-defined, unused-ignore]
 from dataclasses import FrozenInstanceError, dataclass, field
+from inspect import getattr_static
+from types import MemberDescriptorType
 
 # First Party
 from lmcache.v1.common.frozen_dict import freeze_dict
@@ -185,17 +187,27 @@ class ObjectKeyIdentity(_IdentityStorage):
         """Return the existing dictionary and subclass slots for pickle."""
         state = vars(self).copy()
         state.pop("_rust_identity", None)
-        state.update(zip(_IDENTITY_FIELDS, self._fields(), strict=True))
 
         # Use pickle's slot discovery, including inherited and mangled names.
+        cls = type(self)
         slots: dict[str, object] = {}
-        for name in _slotnames(type(self)) or ():
-            if name in _IDENTITY_FIELDS or name == "_rust_identity":
+        for name in _slotnames(cls) or ():
+            if name == "_rust_identity":
                 continue
+            if name in _IDENTITY_FIELDS:
+                descriptor = getattr_static(cls, name, None)
+                if (
+                    not isinstance(descriptor, MemberDescriptorType)
+                    or descriptor.__objclass__ is ObjectKeyIdentity
+                ):
+                    continue
             try:
                 slots[name] = getattr(self, name)
             except AttributeError:
                 continue
+        for name in _IDENTITY_FIELDS:
+            if name not in slots:
+                state[name] = getattr(self, name)
         if slots:
             return state or None, slots
         return state
@@ -208,7 +220,7 @@ class ObjectKeyIdentity(_IdentityStorage):
         attributes, slots = state if isinstance(state, tuple) else (state, {})
         dictionary = (attributes or {}).copy()
         for name in _IDENTITY_FIELDS:
-            if name in dictionary:
+            if name in dictionary and name not in slots:
                 object.__setattr__(self, name, dictionary.pop(name))
         vars(self).update(dictionary)
         for name, value in slots.items():

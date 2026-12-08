@@ -211,6 +211,43 @@ def test_pickle_preserves_identity_subclass_slots() -> None:
     assert "_rust_identity" not in vars(recovered)
 
 
+class _IdentityWithModelNameSlot(ObjectKeyIdentity):
+    __slots__ = ("model_name",)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        object.__setattr__(self, name, value)
+
+
+def test_pickle_identity_slot_loads_with_dictionary_backed_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    identity = _IdentityWithModelNameSlot(b"chunk", 7, "slotted model")
+    vars(identity)["model_name"] = "dictionary model"
+    payload = pickle.dumps(identity)
+
+    recovered = pickle.loads(payload)
+    assert recovered.model_name == "slotted model"
+    assert vars(recovered)["model_name"] == "dictionary model"
+
+    @dataclass(frozen=True)
+    class LegacyIdentity:
+        model_name: str
+
+    class LegacySlottedIdentity(LegacyIdentity):
+        __slots__ = ("model_name",)
+
+        def __setattr__(self, name: str, value: object) -> None:
+            object.__setattr__(self, name, value)
+
+    monkeypatch.setattr(
+        sys.modules[__name__], "_IdentityWithModelNameSlot", LegacySlottedIdentity
+    )
+    legacy = pickle.loads(payload)
+    assert isinstance(legacy, LegacySlottedIdentity)
+    assert legacy.model_name == "slotted model"
+    assert vars(legacy)["model_name"] == "dictionary model"
+
+
 @dataclass(frozen=True)
 class _IdentityWithDefaultModelName(ObjectKeyIdentity):
     model_name: str = "default"
