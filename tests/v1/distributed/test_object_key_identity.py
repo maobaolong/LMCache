@@ -3,7 +3,7 @@
 
 # Standard
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import ModuleType
 import pickle  # noqa: TID251
 import subprocess
@@ -203,6 +203,22 @@ def test_pickle_preserves_identity_subclass_slots() -> None:
     assert recovered == identity
     assert recovered.label == "populated"
     assert "_rust_identity" not in vars(recovered)
+
+
+def test_identity_equality_matches_dataclass_for_shared_str_subclass() -> None:
+    class NonReflexiveName(str):
+        def __eq__(self, other: object) -> bool:
+            return False
+
+    @dataclass(frozen=True)
+    class ReferenceIdentity:
+        model_name: str
+
+    model = NonReflexiveName("model")
+    identity = ObjectKeyIdentity(b"chunk", 7, model)
+    expected = ReferenceIdentity(model) == ReferenceIdentity(model)
+
+    assert (identity == replace(identity)) is expected
 
 
 def test_python_identity_uses_exported_rust_identity(

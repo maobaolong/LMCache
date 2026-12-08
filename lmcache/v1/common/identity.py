@@ -56,6 +56,26 @@ def identity_tags_match(
     } == query_tags
 
 
+def _use_rust_equality(cls: type["ObjectKeyIdentity"]) -> type["ObjectKeyIdentity"]:
+    """Use Rust equality when both identities have native representations."""
+    dataclass_eq = cls.__eq__
+
+    def __eq__(self: object, other: object) -> bool:
+        if (
+            _rust_core is not None
+            and type(self) is ObjectKeyIdentity
+            and type(other) is ObjectKeyIdentity
+        ):
+            left, right = self._rust_identity, other._rust_identity
+            if left is not None and right is not None:
+                return left == right
+        return dataclass_eq(self, other)
+
+    cls.__eq__ = __eq__  # type: ignore[method-assign]
+    return cls
+
+
+@_use_rust_equality
 @dataclass(frozen=True)
 class ObjectKeyIdentity:
     """Matching fields shared by local objects and internal wire messages."""
@@ -106,15 +126,6 @@ class ObjectKeyIdentity:
         return _rust_core.ObjectKeyIdentity(
             chunk_hash, rank, model, group, salt, dict(tags)
         )
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, ObjectKeyIdentity) or type(other) is not type(self):
-            return NotImplemented
-        if _rust_core is not None and type(self) is ObjectKeyIdentity:
-            left, right = self._rust_identity, other._rust_identity
-            if left is not None and right is not None:
-                return left == right
-        return self._fields() == other._fields()
 
     def __getstate__(
         self,
