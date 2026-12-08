@@ -9,7 +9,6 @@ must not import the server-side ``distributed`` package.
 from collections.abc import Mapping
 from copyreg import _slotnames  # type: ignore[attr-defined, unused-ignore]
 from dataclasses import dataclass, field
-from functools import cached_property
 
 # First Party
 from lmcache.v1.common.frozen_dict import freeze_dict
@@ -66,7 +65,8 @@ def _use_rust_equality(cls: type["ObjectKeyIdentity"]) -> type["ObjectKeyIdentit
             and type(self) is ObjectKeyIdentity
             and type(other) is ObjectKeyIdentity
         ):
-            left, right = self._rust_identity, other._rust_identity
+            left = getattr(self, "_rust_identity", None)
+            right = getattr(other, "_rust_identity", None)
             if left is not None and right is not None:
                 return left == right
         return dataclass_eq(self, other)
@@ -75,9 +75,26 @@ def _use_rust_equality(cls: type["ObjectKeyIdentity"]) -> type["ObjectKeyIdentit
     return cls
 
 
+_IDENTITY_FIELDS = (
+    "chunk_hash",
+    "kv_rank",
+    "model_name",
+    "object_group_id",
+    "cache_salt",
+    "tags",
+)
+
+
+class _IdentityStorage:
+    # Preserve instance dictionaries for existing subclasses and pickle state.
+    __slots__ = ("__dict__", "__weakref__", "_rust_identity")
+
+    _rust_identity: object
+
+
 @_use_rust_equality
-@dataclass(frozen=True)
-class ObjectKeyIdentity:
+@dataclass(frozen=True, slots=True)
+class ObjectKeyIdentity(_IdentityStorage):
     """Matching fields shared by local objects and internal wire messages."""
 
     chunk_hash: bytes
@@ -98,6 +115,7 @@ class ObjectKeyIdentity:
             raise ValueError("cache_salt exceeds max length 128")
         validate_identity_tags(self.tags)
         object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
+        self._move_to_rust()
 
     def _fields(self) -> tuple[bytes, int, str, int, str, Mapping[str, str]]:
         return (
@@ -109,34 +127,50 @@ class ObjectKeyIdentity:
             self.tags,
         )
 
-    @cached_property
-    def _rust_identity(self) -> object | None:
+    def _move_to_rust(self) -> None:
+        if _rust_core is None or type(self) is not ObjectKeyIdentity:
+            return
         chunk_hash, rank, model, group, salt, tags = self._fields()
         # Python subclasses may customize equality and hashing.
         if (
-            _rust_core is None
-            or type(chunk_hash) is not bytes
+            type(chunk_hash) is not bytes
             or type(rank) is not int
             or type(model) is not str
             or type(group) is not int
             or type(salt) is not str
             or any(type(k) is not str or type(v) is not str for k, v in tags.items())
         ):
-            return None
-        return _rust_core.ObjectKeyIdentity(
+            return
+        native = _rust_core.ObjectKeyIdentity(
             chunk_hash, rank, model, group, salt, dict(tags)
         )
+        object.__setattr__(self, "_rust_identity", native)
+        for name in _IDENTITY_FIELDS:
+            object.__delattr__(self, name)
+
+    def __getattr__(self, name: str) -> object:
+        """Read identity fields from Rust after the Python slots are cleared."""
+        native = (
+            getattr(self, "_rust_identity", None) if name in _IDENTITY_FIELDS else None
+        )
+        if native is None:
+            raise AttributeError(name)
+        value = getattr(native, name)
+        return freeze_dict(value) if name == "tags" else value
 
     def __getstate__(
         self,
     ) -> dict[str, object] | tuple[dict[str, object] | None, dict[str, object]]:
-        """Keep the cached Rust value out of the Python pickle state."""
+        """Return the existing dictionary and subclass slots for pickle."""
         state = vars(self).copy()
         state.pop("_rust_identity", None)
+        state.update(zip(_IDENTITY_FIELDS, self._fields(), strict=True))
 
         # Use pickle's slot discovery, including inherited and mangled names.
         slots: dict[str, object] = {}
         for name in _slotnames(type(self)) or ():
+            if name in _IDENTITY_FIELDS or name == "_rust_identity":
+                continue
             try:
                 slots[name] = getattr(self, name)
             except AttributeError:
@@ -144,3 +178,15 @@ class ObjectKeyIdentity:
         if slots:
             return state or None, slots
         return state
+
+    def __setstate__(
+        self,
+        state: dict[str, object] | tuple[dict[str, object] | None, dict[str, object]],
+    ) -> None:
+        """Restore the Python pickle state before moving eligible fields to Rust."""
+        attributes, slots = state if isinstance(state, tuple) else (state, {})
+        for name, value in (attributes or {}).items():
+            object.__setattr__(self, name, value)
+        for name, value in slots.items():
+            object.__setattr__(self, name, value)
+        self._move_to_rust()

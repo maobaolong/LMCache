@@ -2,15 +2,17 @@
 
 use num_bigint::BigInt;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyBytes, PyDict, PyString};
 use std::collections::BTreeMap;
 
 #[derive(PartialEq, Eq, Hash)]
 #[pyclass(frozen, eq, hash, module = "lmcache.v1.common._rust_core")]
 pub(super) struct ObjectKeyIdentity {
     chunk_hash: Vec<u8>,
+    #[pyo3(get)]
     kv_rank: BigInt,
     model_name: Vec<u8>,
+    #[pyo3(get)]
     object_group_id: BigInt,
     cache_salt: Vec<u8>,
     tags: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -23,6 +25,15 @@ fn encode_string(value: &Bound<'_, PyString>) -> PyResult<Vec<u8>> {
     }
     value
         .call_method1("encode", ("utf-8", "surrogatepass"))?
+        .extract()
+}
+
+fn decode_string<'py>(py: Python<'py>, value: &[u8]) -> PyResult<Bound<'py, PyString>> {
+    if let Ok(utf8) = std::str::from_utf8(value) {
+        return Ok(PyString::new(py, utf8));
+    }
+    PyBytes::new(py, value)
+        .call_method1("decode", ("utf-8", "surrogatepass"))?
         .extract()
 }
 
@@ -59,6 +70,30 @@ impl ObjectKeyIdentity {
                 .unwrap_or_default(),
             tags: encoded_tags,
         })
+    }
+
+    #[getter]
+    fn chunk_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.chunk_hash)
+    }
+
+    #[getter]
+    fn model_name<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        decode_string(py, &self.model_name)
+    }
+
+    #[getter]
+    fn cache_salt<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        decode_string(py, &self.cache_salt)
+    }
+
+    #[getter]
+    fn tags<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let tags = PyDict::new(py);
+        for (name, value) in &self.tags {
+            tags.set_item(decode_string(py, name)?, decode_string(py, value)?)?;
+        }
+        Ok(tags)
     }
 }
 

@@ -232,6 +232,9 @@ def test_python_identity_uses_exported_rust_identity(
         def __init__(self, *args: object) -> None:
             self.identity = native_identity(*args)
 
+        def __getattr__(self, name: str) -> object:
+            return getattr(self.identity, name)
+
         def __eq__(self, other: object) -> bool:
             nonlocal comparisons
             if not isinstance(other, TracedIdentity):
@@ -251,3 +254,25 @@ def test_python_identity_uses_exported_rust_identity(
     encoded = pickle.dumps(identity)
     assert b"_rust_core" not in encoded
     assert pickle.loads(encoded) == identity
+
+
+def test_native_identity_retains_only_rust_storage() -> None:
+    pytest.importorskip("lmcache.v1.common._rust_core")
+    identity = ObjectKeyIdentity(
+        b"chunk", 2**80, "model\ud800", 3, "salt", {"tenant": "a"}
+    )
+    values = {
+        "chunk_hash": b"chunk",
+        "kv_rank": 2**80,
+        "model_name": "model\ud800",
+        "object_group_id": 3,
+        "cache_salt": "salt",
+        "tags": {"tenant": "a"},
+    }
+    for instance in (identity, pickle.loads(pickle.dumps(identity))):
+        for field_name, value in values.items():
+            assert getattr(instance, field_name) == value
+            # Inspect storage without invoking the public attribute fallback.
+            assert field_name not in vars(instance)
+            with pytest.raises(AttributeError):
+                object.__getattribute__(instance, field_name)
