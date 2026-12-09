@@ -251,9 +251,11 @@ def test_pickle_identity_slot_loads_with_dictionary_backed_base(
 def test_dataclass_subclass_inherits_redeclared_cache_salt_default() -> None:
     @dataclass(frozen=True)
     class IdentityWithInheritedSalt(ObjectKeyIdentity):
-        cache_salt: str
+        # Dataclasses reads the inherited default through the class descriptor.
+        cache_salt: str  # type: ignore[misc]
 
-    assert IdentityWithInheritedSalt(b"chunk", 7, "model").cache_salt == ""
+    identity = IdentityWithInheritedSalt(b"chunk", 7, "model")  # type: ignore[call-arg]
+    assert identity.cache_salt == ""
     assert (
         IdentityWithInheritedSalt(b"chunk", 7, "model", cache_salt="tenant").cache_salt
         == "tenant"
@@ -340,7 +342,9 @@ def test_python_identity_uses_exported_rust_identity(
     assert {identity: 1}[same] == 1
     encoded = pickle.dumps(identity)
     assert b"_rust_core" not in encoded
+    comparisons_before_unpickle = comparisons
     assert pickle.loads(encoded) == identity
+    assert comparisons == comparisons_before_unpickle + 1
 
 
 def test_native_identity_retains_only_rust_storage() -> None:
@@ -363,3 +367,56 @@ def test_native_identity_retains_only_rust_storage() -> None:
             assert field_name not in vars(instance)
             with pytest.raises(AttributeError):
                 object.__getattribute__(instance, field_name)
+
+
+def test_identity_pickle_uses_same_state_with_and_without_rust(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native = pytest.importorskip("lmcache.v1.common._rust_core")
+    identity = ObjectKeyIdentity(b"chunk", 7, "model", 3, "salt", {"tenant": "a"})
+    payload = pickle.dumps(identity)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("lmcache.v1.common.identity._rust_core", None)
+        python_identity = pickle.loads(payload)
+        assert python_identity == identity
+        assert getattr(python_identity, "_rust_identity", None) is None
+        assert pickle.dumps(python_identity) == payload
+
+    restored = pickle.loads(pickle.dumps(python_identity))
+    assert restored == identity
+    backing, _ = restored._rust_identity
+    assert type(backing) is native.ObjectKeyIdentity
+
+
+@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+def test_native_identity_pickle_round_trip(protocol: int) -> None:
+    native = pytest.importorskip("lmcache.v1.common._rust_core")
+    identity = native.ObjectKeyIdentity(
+        b"chunk", 2**80, "model\ud800", 3, "salt", {"tenant": "a\udfff"}
+    )
+
+    restored = pickle.loads(pickle.dumps(identity, protocol=protocol))
+
+    assert type(restored) is native.ObjectKeyIdentity
+    assert restored == identity
+    assert hash(restored) == hash(identity)
+    assert restored.chunk_hash == b"chunk"
+    assert restored.kv_rank == 2**80
+    assert restored.model_name == "model\ud800"
+    assert restored.object_group_id == 3
+    assert restored.cache_salt == "salt"
+    assert restored.tags == {"tenant": "a\udfff"}
+
+
+@pytest.mark.parametrize("tags", [{1: "tenant"}, {"tenant": 1}, {"": "tenant"}])
+def test_native_and_python_identity_reject_invalid_tags(
+    tags: dict[object, object],
+) -> None:
+    native = pytest.importorskip("lmcache.v1.common._rust_core")
+    message = "tags require non-empty string names and string values"
+
+    with pytest.raises(ValueError, match=message):
+        ObjectKeyIdentity(b"chunk", 7, "model", tags=tags)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=message):
+        native.ObjectKeyIdentity(b"chunk", 7, "model", tags=tags)

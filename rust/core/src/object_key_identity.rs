@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use num_bigint::BigInt;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyString};
+use pyo3::types::{PyBytes, PyDict, PyString, PyTuple, PyType};
 use std::collections::BTreeMap;
 
 #[derive(PartialEq, Eq, Hash)]
@@ -39,7 +40,7 @@ fn decode_string<'py>(py: Python<'py>, value: &[u8]) -> PyResult<Bound<'py, PySt
 
 #[pymethods]
 impl ObjectKeyIdentity {
-    /// Build the comparison key from fields validated by the Python dataclass.
+    /// Build the comparison key and enforce the Python identity's tag contract.
     #[new]
     #[pyo3(signature = (chunk_hash, kv_rank, model_name, object_group_id=BigInt::ZERO, cache_salt=None, tags=None))]
     fn new(
@@ -53,10 +54,16 @@ impl ObjectKeyIdentity {
         let mut encoded_tags = BTreeMap::new();
         if let Some(tags) = tags {
             for (name, value) in tags {
-                encoded_tags.insert(
-                    encode_string(&name.extract()?)?,
-                    encode_string(&value.extract()?)?,
-                );
+                match (name.downcast::<PyString>(), value.downcast::<PyString>()) {
+                    (Ok(name), Ok(value)) if name.is_truthy()? => {
+                        encoded_tags.insert(encode_string(name)?, encode_string(value)?);
+                    }
+                    _ => {
+                        return Err(PyValueError::new_err(
+                            "tags require non-empty string names and string values",
+                        ));
+                    }
+                }
             }
         }
         Ok(Self {
@@ -70,6 +77,22 @@ impl ObjectKeyIdentity {
                 .unwrap_or_default(),
             tags: encoded_tags,
         })
+    }
+
+    /// Reconstruct a directly pickled native identity from its constructor fields.
+    fn __reduce__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyType>, Bound<'py, PyTuple>)> {
+        let args = (
+            self.chunk_hash(py),
+            &self.kv_rank,
+            self.model_name(py)?,
+            &self.object_group_id,
+            self.cache_salt(py)?,
+            self.tags(py)?,
+        );
+        Ok((py.get_type::<Self>(), args.into_pyobject(py)?))
     }
 
     #[getter]

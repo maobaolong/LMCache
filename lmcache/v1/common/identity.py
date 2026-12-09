@@ -94,7 +94,9 @@ class _SlotWithDefault:
         self._slot = slot
         self._default = default
 
-    def __get__(self, instance: object | None, owner: type[object] | None = None) -> object:
+    def __get__(
+        self, instance: object | None, owner: type[object] | None = None
+    ) -> object:
         if instance is None:
             return self._default
         return self._slot.__get__(instance, owner)
@@ -115,18 +117,18 @@ def _bind_frozen_attribute_methods(
         default = cls.__dataclass_fields__[name].default
         setattr(cls, name, _SlotWithDefault(slot, default))
 
-    def __setattr__(self: object, name: str, value: object) -> None:
+    def __setattr__(self: "ObjectKeyIdentity", name: str, value: object) -> None:
         if type(self) is cls or name in _IDENTITY_FIELDS:
             raise FrozenInstanceError(f"cannot assign to field {name!r}")
         super(cls, self).__setattr__(name, value)
 
-    def __delattr__(self: object, name: str) -> None:
+    def __delattr__(self: "ObjectKeyIdentity", name: str) -> None:
         if type(self) is cls or name in _IDENTITY_FIELDS:
             raise FrozenInstanceError(f"cannot delete field {name!r}")
         super(cls, self).__delattr__(name)
 
-    cls.__setattr__ = __setattr__  # type: ignore[method-assign]
-    cls.__delattr__ = __delattr__  # type: ignore[method-assign]
+    cls.__setattr__ = __setattr__  # type: ignore[method-assign, assignment]
+    cls.__delattr__ = __delattr__  # type: ignore[method-assign, assignment]
     return cls
 
 
@@ -231,7 +233,10 @@ class ObjectKeyIdentity(_IdentityStorage):
         for name in _IDENTITY_FIELDS:
             base_slot = vars(ObjectKeyIdentity)[name]
             descriptor = getattr_static(cls, name)
-            if isinstance(descriptor, MemberDescriptorType) and descriptor is not base_slot:
+            if (
+                isinstance(descriptor, MemberDescriptorType)
+                and descriptor is not base_slot
+            ):
                 continue
             try:
                 value = base_slot.__get__(self)
