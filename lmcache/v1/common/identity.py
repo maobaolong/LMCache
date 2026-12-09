@@ -206,9 +206,20 @@ class ObjectKeyIdentity(_IdentityStorage):
             except AttributeError:
                 continue
         for name in _IDENTITY_FIELDS:
-            if name in slots or isinstance(getattr_static(cls, name, None), property):
+            base_slot = vars(ObjectKeyIdentity)[name]
+            descriptor = getattr_static(cls, name)
+            if isinstance(descriptor, MemberDescriptorType) and descriptor is not base_slot:
                 continue
-            state[name] = getattr(self, name)
+            try:
+                value = base_slot.__get__(self)
+            except AttributeError:
+                if cls is ObjectKeyIdentity:
+                    state[name] = getattr(self, name)
+            else:
+                if descriptor is base_slot:
+                    state[name] = value
+                else:
+                    slots[name] = value
         if slots:
             return state or None, slots
         return state
@@ -222,13 +233,20 @@ class ObjectKeyIdentity(_IdentityStorage):
         dictionary = (attributes or {}).copy()
         cls = type(self)
         for name in _IDENTITY_FIELDS:
+            base_slot = vars(ObjectKeyIdentity)[name]
             if (
                 name in dictionary
                 and name not in slots
-                and not isinstance(getattr_static(cls, name, None), property)
+                and getattr_static(cls, name) is base_slot
             ):
-                object.__setattr__(self, name, dictionary.pop(name))
+                base_slot.__set__(self, dictionary.pop(name))
         vars(self).update(dictionary)
         for name, value in slots.items():
-            object.__setattr__(self, name, value)
+            if name in _IDENTITY_FIELDS:
+                descriptor = getattr_static(cls, name)
+                if not isinstance(descriptor, MemberDescriptorType):
+                    descriptor = vars(ObjectKeyIdentity)[name]
+                descriptor.__set__(self, value)
+            else:
+                object.__setattr__(self, name, value)
         self._move_to_rust()
