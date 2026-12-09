@@ -67,8 +67,8 @@ def _use_rust_equality(cls: type["ObjectKeyIdentity"]) -> type["ObjectKeyIdentit
             and type(self) is ObjectKeyIdentity
             and type(other) is ObjectKeyIdentity
         ):
-            left = getattr(self, "_rust_identity", None)
-            right = getattr(other, "_rust_identity", None)
+            left = getattr(self, "_IdentityStorage__rust_identity", None)
+            right = getattr(other, "_IdentityStorage__rust_identity", None)
             if left is not None and right is not None:
                 return left[0] == right[0]
         return dataclass_eq(self, other)
@@ -134,9 +134,9 @@ def _bind_frozen_attribute_methods(
 
 class _IdentityStorage:
     # Preserve instance dictionaries for existing subclasses and pickle state.
-    __slots__ = ("__dict__", "__weakref__", "_rust_identity")
+    __slots__ = ("__dict__", "__weakref__", "__rust_identity")
 
-    _rust_identity: object
+    __rust_identity: object
 
 
 @_use_rust_equality
@@ -194,14 +194,14 @@ class ObjectKeyIdentity(_IdentityStorage):
             chunk_hash, rank, model, group, salt, dict(tags)
         )
         # Mixed comparisons need the original Python operands.
-        object.__setattr__(self, "_rust_identity", (native, fields))
+        object.__setattr__(self, "_IdentityStorage__rust_identity", (native, fields))
         for name in _IDENTITY_FIELDS:
             object.__delattr__(self, name)
 
     def __getattr__(self, name: str) -> object:
         """Read the original Python fields after their slots are cleared."""
         if name in _IDENTITY_FIELDS:
-            storage = getattr(self, "_rust_identity", None)
+            storage = getattr(self, "_IdentityStorage__rust_identity", None)
             if storage is not None:
                 return storage[1][_IDENTITY_FIELDS.index(name)]
         raise AttributeError(name)
@@ -212,16 +212,11 @@ class ObjectKeyIdentity(_IdentityStorage):
         """Return the existing dictionary and subclass slots for pickle."""
         cls = type(self)
         state = vars(self).copy()
-        if cls is ObjectKeyIdentity:
-            state.pop("_rust_identity", None)
 
         # Use pickle's slot discovery, including inherited and mangled names.
         slots: dict[str, object] = {}
         for name in _slotnames(cls) or ():
-            if name == "_rust_identity" and (
-                cls is ObjectKeyIdentity
-                or not isinstance(getattr_static(cls, name, None), MemberDescriptorType)
-            ):
+            if name == "_IdentityStorage__rust_identity":
                 continue
             if name in _IDENTITY_FIELDS:
                 descriptor = getattr_static(cls, name, None)

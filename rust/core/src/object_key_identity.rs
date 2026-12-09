@@ -25,7 +25,9 @@ fn encode_string(value: &Bound<'_, PyString>) -> PyResult<Vec<u8>> {
         return Ok(utf8.as_bytes().to_vec());
     }
     value
-        .call_method1("encode", ("utf-8", "surrogatepass"))?
+        .py()
+        .get_type::<PyString>()
+        .call_method1("encode", (value, "utf-8", "surrogatepass"))?
         .extract()
 }
 

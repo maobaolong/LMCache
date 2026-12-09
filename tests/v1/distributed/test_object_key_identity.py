@@ -187,9 +187,10 @@ def test_key_pickled_after_hashing_rehashes_in_another_process() -> None:
 
 
 class _SlottedIdentity(ObjectKeyIdentity):
-    __slots__ = ("label",)
+    __slots__ = ("label", "_rust_identity")
 
     label: str
+    _rust_identity: str
 
 
 def test_pickle_preserves_identity_subclass_slots() -> None:
@@ -211,6 +212,20 @@ def test_pickle_preserves_identity_subclass_slots() -> None:
     assert vars(recovered)["label"] == "dictionary value"
     assert recovered._rust_identity == "slotted state"
     assert vars(recovered)["_rust_identity"] == "dictionary state"
+
+
+class _DictionaryIdentity(ObjectKeyIdentity):
+    _rust_identity: str
+
+
+def test_pickle_restores_dictionary_only_rust_identity_attribute() -> None:
+    identity = _DictionaryIdentity(b"chunk", 7, "model")
+    vars(identity)["_rust_identity"] = "legacy dictionary state"
+
+    recovered = pickle.loads(pickle.dumps(identity))
+
+    assert recovered._rust_identity == "legacy dictionary state"
+    assert vars(recovered)["_rust_identity"] == "legacy dictionary state"
 
 
 class _IdentityWithModelNameSlot(ObjectKeyIdentity):
@@ -306,8 +321,8 @@ def test_mixed_identity_equality_uses_original_python_operands() -> None:
     native = ObjectKeyIdentity(b"chunk", 7, model)
     python = ObjectKeyIdentity(b"chunk", 7, IdentitySensitiveName(model))
 
-    assert getattr(native, "_rust_identity", None) is not None
-    assert getattr(python, "_rust_identity", None) is None
+    assert getattr(native, "_IdentityStorage__rust_identity", None) is not None
+    assert getattr(python, "_IdentityStorage__rust_identity", None) is None
     assert native == python
     assert python == native
 
@@ -382,12 +397,12 @@ def test_identity_pickle_uses_same_state_with_and_without_rust(
         patch.setattr("lmcache.v1.common.identity._rust_core", None)
         python_identity = pickle.loads(payload)
         assert python_identity == identity
-        assert getattr(python_identity, "_rust_identity", None) is None
+        assert getattr(python_identity, "_IdentityStorage__rust_identity", None) is None
         assert pickle.dumps(python_identity) == payload
 
     restored = pickle.loads(pickle.dumps(python_identity))
     assert restored == identity
-    backing, _ = restored._rust_identity
+    backing, _ = getattr(restored, "_IdentityStorage__rust_identity")
     assert type(backing) is native.ObjectKeyIdentity
 
 
