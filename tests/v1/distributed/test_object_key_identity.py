@@ -402,7 +402,7 @@ def test_identity_pickle_uses_same_state_with_and_without_rust(
 
     restored = pickle.loads(pickle.dumps(python_identity))
     assert restored == identity
-    backing, _ = getattr(restored, "_IdentityStorage__rust_identity")
+    backing, _ = restored._IdentityStorage__rust_identity
     assert type(backing) is native.ObjectKeyIdentity
 
 
