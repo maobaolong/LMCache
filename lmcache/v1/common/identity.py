@@ -210,14 +210,18 @@ class ObjectKeyIdentity(_IdentityStorage):
         self,
     ) -> dict[str, object] | tuple[dict[str, object] | None, dict[str, object]]:
         """Return the existing dictionary and subclass slots for pickle."""
+        cls = type(self)
         state = vars(self).copy()
-        state.pop("_rust_identity", None)
+        if cls is ObjectKeyIdentity:
+            state.pop("_rust_identity", None)
 
         # Use pickle's slot discovery, including inherited and mangled names.
-        cls = type(self)
         slots: dict[str, object] = {}
         for name in _slotnames(cls) or ():
-            if name == "_rust_identity":
+            if name == "_rust_identity" and (
+                cls is ObjectKeyIdentity
+                or not isinstance(getattr_static(cls, name, None), MemberDescriptorType)
+            ):
                 continue
             if name in _IDENTITY_FIELDS:
                 descriptor = getattr_static(cls, name, None)

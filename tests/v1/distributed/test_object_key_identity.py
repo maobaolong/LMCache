@@ -200,7 +200,8 @@ def test_pickle_preserves_identity_subclass_slots() -> None:
     assert not hasattr(identity, "label")
     identity.label = "populated"
     vars(identity)["label"] = "dictionary value"
-    vars(identity)["_rust_identity"] = lambda: None
+    identity._rust_identity = "slotted state"
+    vars(identity)["_rust_identity"] = "dictionary state"
 
     recovered = pickle.loads(pickle.dumps(identity))
 
@@ -208,7 +209,8 @@ def test_pickle_preserves_identity_subclass_slots() -> None:
     assert recovered == identity
     assert recovered.label == "populated"
     assert vars(recovered)["label"] == "dictionary value"
-    assert "_rust_identity" not in vars(recovered)
+    assert recovered._rust_identity == "slotted state"
+    assert vars(recovered)["_rust_identity"] == "dictionary state"
 
 
 class _IdentityWithModelNameSlot(ObjectKeyIdentity):
