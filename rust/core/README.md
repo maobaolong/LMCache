@@ -2,9 +2,10 @@
 
 `lmcache.v1.common._rust_core.ObjectKeyIdentity` stores the same six identity fields
 as `lmcache.v1.common.identity.ObjectKeyIdentity`. With the extension loaded,
-the dataclass moves eligible fields into Rust at construction and reads them
-back when Python callers need them. Validation, hashing, and serialization
-retain the Python contract, including in installations without the extension.
+the dataclass builds a Rust key for eligible identities and retains the original
+Python field objects for attribute access and mixed comparisons. Validation,
+hashing, and serialization retain the Python contract, including in
+installations without the extension.
 
 To try the extension from an LMCache checkout with its Python test dependencies
 installed, run from the repository root on Linux or macOS:

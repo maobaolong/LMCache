@@ -248,6 +248,18 @@ def test_pickle_identity_slot_loads_with_dictionary_backed_base(
     assert vars(legacy)["model_name"] == "dictionary model"
 
 
+def test_dataclass_subclass_inherits_redeclared_cache_salt_default() -> None:
+    @dataclass(frozen=True)
+    class IdentityWithInheritedSalt(ObjectKeyIdentity):
+        cache_salt: str
+
+    assert IdentityWithInheritedSalt(b"chunk", 7, "model").cache_salt == ""
+    assert (
+        IdentityWithInheritedSalt(b"chunk", 7, "model", cache_salt="tenant").cache_salt
+        == "tenant"
+    )
+
+
 @dataclass(frozen=True)
 class _IdentityWithDefaultModelName(ObjectKeyIdentity):
     model_name: str = "default"
@@ -277,6 +289,23 @@ def test_identity_equality_matches_dataclass_for_shared_str_subclass() -> None:
     expected = ReferenceIdentity(model) == ReferenceIdentity(model)
 
     assert (identity == replace(identity)) is expected
+
+
+def test_mixed_identity_equality_uses_original_python_operands() -> None:
+    pytest.importorskip("lmcache.v1.common._rust_core")
+    model = "original model"
+
+    class IdentitySensitiveName(str):
+        def __eq__(self, other: object) -> bool:
+            return other is model
+
+    native = ObjectKeyIdentity(b"chunk", 7, model)
+    python = ObjectKeyIdentity(b"chunk", 7, IdentitySensitiveName(model))
+
+    assert getattr(native, "_rust_identity", None) is not None
+    assert getattr(python, "_rust_identity", None) is None
+    assert native == python
+    assert python == native
 
 
 def test_python_identity_uses_exported_rust_identity(

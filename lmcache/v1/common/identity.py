@@ -70,7 +70,7 @@ def _use_rust_equality(cls: type["ObjectKeyIdentity"]) -> type["ObjectKeyIdentit
             left = getattr(self, "_rust_identity", None)
             right = getattr(other, "_rust_identity", None)
             if left is not None and right is not None:
-                return left == right
+                return left[0] == right[0]
         return dataclass_eq(self, other)
 
     cls.__eq__ = __eq__  # type: ignore[method-assign]
@@ -87,10 +87,33 @@ _IDENTITY_FIELDS = (
 )
 
 
+class _SlotWithDefault:
+    """Expose the field default on the class and delegate instance access."""
+
+    def __init__(self, slot: MemberDescriptorType, default: object) -> None:
+        self._slot = slot
+        self._default = default
+
+    def __get__(self, instance: object | None, owner: type[object] | None = None) -> object:
+        if instance is None:
+            return self._default
+        return self._slot.__get__(instance, owner)
+
+    def __set__(self, instance: object, value: object) -> None:
+        self._slot.__set__(instance, value)
+
+    def __delete__(self, instance: object) -> None:
+        self._slot.__delete__(instance)
+
+
 def _bind_frozen_attribute_methods(
     cls: type["ObjectKeyIdentity"],
 ) -> type["ObjectKeyIdentity"]:
-    """Bind the frozen attribute methods to the class created by slots=True."""
+    """Restore frozen methods and class-level defaults after slots=True."""
+    for name in ("object_group_id", "cache_salt"):
+        slot = vars(cls)[name]
+        default = cls.__dataclass_fields__[name].default
+        setattr(cls, name, _SlotWithDefault(slot, default))
 
     def __setattr__(self: object, name: str, value: object) -> None:
         if type(self) is cls or name in _IDENTITY_FIELDS:
@@ -153,7 +176,8 @@ class ObjectKeyIdentity(_IdentityStorage):
     def _move_to_rust(self) -> None:
         if _rust_core is None or type(self) is not ObjectKeyIdentity:
             return
-        chunk_hash, rank, model, group, salt, tags = self._fields()
+        fields = self._fields()
+        chunk_hash, rank, model, group, salt, tags = fields
         # Python subclasses may customize equality and hashing.
         if (
             type(chunk_hash) is not bytes
@@ -167,19 +191,18 @@ class ObjectKeyIdentity(_IdentityStorage):
         native = _rust_core.ObjectKeyIdentity(
             chunk_hash, rank, model, group, salt, dict(tags)
         )
-        object.__setattr__(self, "_rust_identity", native)
+        # Mixed comparisons need the original Python operands.
+        object.__setattr__(self, "_rust_identity", (native, fields))
         for name in _IDENTITY_FIELDS:
             object.__delattr__(self, name)
 
     def __getattr__(self, name: str) -> object:
-        """Read identity fields from Rust after the Python slots are cleared."""
-        native = (
-            getattr(self, "_rust_identity", None) if name in _IDENTITY_FIELDS else None
-        )
-        if native is None:
-            raise AttributeError(name)
-        value = getattr(native, name)
-        return freeze_dict(value) if name == "tags" else value
+        """Read the original Python fields after their slots are cleared."""
+        if name in _IDENTITY_FIELDS:
+            storage = getattr(self, "_rust_identity", None)
+            if storage is not None:
+                return storage[1][_IDENTITY_FIELDS.index(name)]
+        raise AttributeError(name)
 
     def __getstate__(
         self,
