@@ -2,7 +2,7 @@
 
 use crate::object_key_batch::ObjectKeyBatch;
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyRef};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -222,6 +222,16 @@ struct Index {
     staging: HashMap<ObjectKeyData, HashMap<String, Staged>>,
 }
 
+impl Drop for Index {
+    fn drop(&mut self) {
+        for writers in self.staging.values() {
+            for staged in writers.values() {
+                staged.grant.revoke();
+            }
+        }
+    }
+}
+
 impl Index {
     fn discard_expired_writer(&mut self, key: ObjectKeyRef<'_>, tag: &str, now: Instant) -> bool {
         if let Some(writers) = self.staging.get_mut(&key) {
@@ -382,9 +392,11 @@ impl RustDramL1 {
             let mut state = self.state.lock().unwrap();
             let now = Instant::now();
             let mut eligible = Vec::new();
+            let mut seen = HashSet::with_capacity(temporary.len());
             let mut results = vec![outcome(Code::NotWritable); temporary.len()];
             for (position, key) in batch.keys().enumerate() {
-                if (!allow_resident && state.resident.contains_key(&key))
+                if !seen.insert(key)
+                    || (!allow_resident && state.resident.contains_key(&key))
                     || !state.discard_expired_writer(key, tag, now)
                 {
                     continue;
@@ -399,9 +411,6 @@ impl RustDramL1 {
                 let deadline = Instant::now() + self.write_ttl;
                 for ((position, key), block) in eligible.into_iter().zip(blocks) {
                     let writers = state.staging.entry(key.into_owned()).or_default();
-                    if writers.contains_key(tag) {
-                        continue;
-                    }
                     let grant = Arc::new(WriteGrant {
                         deadline,
                         state: Mutex::new(WriteState {

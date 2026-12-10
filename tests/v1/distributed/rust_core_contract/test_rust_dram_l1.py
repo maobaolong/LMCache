@@ -96,3 +96,23 @@ def test_unwritten_space_cannot_be_published() -> None:
     assert l1.finish_write_and_delete(batch, [handle]) == [L1Error.SUCCESS.value]
     del handle
     assert l1.memory_usage() == (0, 8)
+
+
+def test_duplicate_key_does_not_consume_a_second_allocation() -> None:
+    l1 = native.RustDramL1(8, alignment=8)
+    batch = native.ObjectKeyBatch([b"a", b"a"], [0], "model")
+    results = l1.reserve_write(batch, 8, [False, False])
+    assert [code for code, _ in results] == [
+        L1Error.SUCCESS.value,
+        L1Error.KEY_NOT_WRITABLE.value,
+    ]
+    assert l1.memory_usage() == (8, 8)
+
+
+def test_owner_drop_revokes_outstanding_write_grants() -> None:
+    l1 = native.RustDramL1(8, alignment=8)
+    batch = native.ObjectKeyBatch([b"a"], [0], "model")
+    _, handle = l1.reserve_write(batch, 8, [False])[0]
+    del l1
+    with pytest.raises(RuntimeError, match="write reservation"):
+        handle.write(b"late-dma")
