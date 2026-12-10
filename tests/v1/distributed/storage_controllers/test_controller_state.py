@@ -4,7 +4,6 @@
 # Standard
 from threading import Event, Thread
 from unittest.mock import Mock
-import select
 
 # Third Party
 import pytest
@@ -13,7 +12,7 @@ import pytest
 from lmcache.v1.distributed.api import ObjectKey, PrefetchTaskSpec
 from lmcache.v1.distributed.config import ControllerImplementation
 from lmcache.v1.distributed.storage_controllers.controller_state import (
-    create_native_poller,
+    create_controller_loop,
     create_prefetch_queue,
     create_store_budget,
 )
@@ -28,10 +27,10 @@ def implementation(request: pytest.FixtureRequest) -> ControllerImplementation:
     return request.param
 
 
-def test_budget_counts_one_copy_across_adapters(
-    implementation: ControllerImplementation,
-) -> None:
-    budget = create_store_budget(implementation)
+def test_native_budget_counts_one_copy_across_adapters() -> None:
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
+    budget = create_store_budget("rust-state")
+    assert budget is not None
     obj = Mock(spec=MemoryObj, **{"get_physical_size.return_value": 4096})
     first = ObjectKey(b"matching", "model", 0)
     equal = ObjectKey(b"matching", "model", 0)
@@ -85,19 +84,51 @@ def test_clear_releases_request_payload_outside_the_queue_lock(
     assert released.is_set()
 
 
-def test_native_poll_drains_and_can_unregister_a_notifier() -> None:
-    pytest.importorskip("lmcache.v1.distributed._rust_core")
-    poller = create_native_poller("rust")
-    assert poller is not None
-    notifier = create_event_notifier()
+@pytest.mark.parametrize("prefetch", [False, True], ids=["store", "prefetch"])
+@pytest.mark.parametrize("implementation", ["python", "rust"])
+def test_scheduler_routes_ready_work_in_phase_order(
+    implementation: ControllerImplementation, prefetch: bool
+) -> None:
+    if implementation == "rust":
+        pytest.importorskip("lmcache.v1.distributed._rust_core")
+    loop = create_controller_loop(implementation, prefetch=prefetch)
+    submission = create_event_notifier()
+    completion = create_event_notifier()
+    load = create_event_notifier()
     try:
-        fd = notifier.fileno()
-        poller.register(fd, select.POLLIN)
-        notifier.notify()
-        assert poller.poll(0) == [(fd, select.POLLIN)]
-        assert poller.poll(0) == []
-        poller.unregister(fd)
-        notifier.notify()
-        assert poller.poll(0) == []
+        loop.register(submission.fileno(), "submission")
+        loop.register(completion.fileno(), "completion", 7)
+        submission.notify()
+        completion.notify()
+        if prefetch:
+            loop.register(load.fileno(), "load", 11)
+            load.notify()
+        actions, completed, loaded = loop.poll(0)
+        expected = (
+            ["control", "submissions", "advance", "admit", "detach"]
+            if prefetch
+            else ["control", "writes", "complete", "submit", "detach", "retry"]
+        )
+        assert actions == expected and completed == {7}
+        assert loaded == ({11} if prefetch else set())
+        assert loop.poll(0)[1] == set()
+        loop.unregister(completion.fileno())
+        completion.notify()
+        assert loop.poll(0)[1] == set()
     finally:
-        notifier.close()
+        submission.close()
+        completion.close()
+        load.close()
+
+
+@pytest.mark.parametrize("implementation", ["python", "rust"])
+def test_prefetch_waits_for_each_phase_before_advancing(
+    implementation: ControllerImplementation,
+) -> None:
+    if implementation == "rust":
+        pytest.importorskip("lmcache.v1.distributed._rust_core")
+    loop = create_controller_loop(implementation, prefetch=True)
+    assert loop.next_prefetch_step(True, False, True) is None
+    assert loop.next_prefetch_step(True, True, True) == "plan"
+    assert loop.next_prefetch_step(False, True, False) is None
+    assert loop.next_prefetch_step(False, True, True) == "finish"

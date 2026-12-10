@@ -23,7 +23,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 import enum
 import itertools
-import select
 import threading
 
 # First Party
@@ -56,8 +55,7 @@ from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     RemoveAdapterOp,
 )
 from lmcache.v1.distributed.storage_controllers.controller_state import (
-    ControllerPoller,
-    create_native_poller,
+    create_controller_loop,
     create_prefetch_queue,
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
@@ -75,7 +73,6 @@ from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.platform import (
-    consume_fd,
     create_event_notifier,
 )
 
@@ -630,7 +627,7 @@ class PrefetchController(StorageControllerInterface):
     ) -> None:
         self._implementation = implementation
         self._queue = create_prefetch_queue(implementation)
-        self._native_poller = create_native_poller(implementation)
+        self._loop = create_controller_loop(implementation, prefetch=True)
         self._l1_managers: dict[int, L1ManagerInterface] = {
             desc.index: mgr
             for desc, mgr in zip(l1_manager_descriptors, l1_managers, strict=True)
@@ -676,18 +673,6 @@ class PrefetchController(StorageControllerInterface):
         # Requests whose result is not yet published and is still wanted by a
         # caller (not abandoned).  Guarded by the results lock.
         self._requests_awaiting_result: set[PrefetchRequestId] = set()
-
-        # Map eventfds to adapter indices for quick lookup in poll.
-        # Relies on the L2AdapterInterface contract that every adapter
-        # returns distinct fds for store/lookup/load, and no two adapters
-        # share an fd.  See the docstrings in L2AdapterInterface.
-        self._lookup_efd_to_adapter: dict[int, int] = {}
-        self._load_efd_to_adapter: dict[int, int] = {}
-        for adapter_id, adapter in self._l2_adapters.items():
-            self._lookup_efd_to_adapter[adapter.get_lookup_and_lock_event_fd()] = (
-                adapter_id
-            )
-            self._load_efd_to_adapter[adapter.get_load_event_fd()] = adapter_id
 
         self._event_bus = get_event_bus()
 
@@ -857,7 +842,7 @@ class PrefetchController(StorageControllerInterface):
             "is_healthy": is_healthy,
             "thread_alive": is_healthy,
             "implementation": self._implementation,
-            "loop_implementation": "python" if self._native_poller is None else "rust",
+            "loop_implementation": self._loop.implementation,
             "inflight_watermark": self._inflight_watermark,
             "submission_queue_size": submission_queue_size,
             "pending_queue_size": pending_count,
@@ -1033,106 +1018,61 @@ class PrefetchController(StorageControllerInterface):
     # =========================================================================
 
     def _prefetch_loop(self) -> None:
-        """
-        Main event-driven loop running in a background thread.
-
-        Uses select.poll() to wait on:
-        - The submission eventfd (new prefetch requests).
-        - Each L2 adapter's lookup eventfd (completed lookups).
-        - Each L2 adapter's load eventfd (completed loads).
-        """
-        native_poller = self._native_poller
-        poller = select.poll() if native_poller is None else native_poller
-        submission_fd = self._submission_efd.fileno()
-        poller.register(submission_fd, select.POLLIN)
-        poller.register(self._adapter_ctrl_efd.fileno(), select.POLLIN)
-        for efd in self._lookup_efd_to_adapter:
-            poller.register(efd, select.POLLIN)
-        for efd in self._load_efd_to_adapter:
-            poller.register(efd, select.POLLIN)
+        """Execute prefetch operations in the order chosen by the scheduler."""
+        self._loop.register(self._submission_efd.fileno(), "submission")
+        self._loop.register(self._adapter_ctrl_efd.fileno(), "control")
+        for adapter_id, adapter in self._l2_adapters.items():
+            self._register_adapter_notifiers(adapter_id, adapter)
 
         while not self._stop_flag.is_set():
-            # First, apply runtime add/remove of the L2 adapters.
-            self._apply_pending_adapter_ops(poller)
-
-            ready = poller.poll(PREFETCH_LOOP_POLL_TIMEOUT_MS)
+            actions, lookup, load = self._loop.poll(PREFETCH_LOOP_POLL_TIMEOUT_MS)
             if self._stop_flag.is_set():
                 break
-
-            signaled_adapters: dict[PrefetchPhase, set[int]] = {
-                phase: set() for phase in PrefetchPhase
-            }
-            for fd, events in ready:
-                if not (events & select.POLLIN):
-                    continue
-
-                if native_poller is None:
-                    try:
-                        consume_fd(fd)
-                    except OSError:
-                        pass
-
+            for action in actions:
                 try:
-                    if fd == submission_fd:
+                    if action == "control":
+                        self._apply_pending_adapter_ops()
+                    elif action == "submissions":
                         self._queue.drain_submissions()
-                    elif fd in self._lookup_efd_to_adapter:
-                        signaled_adapters[PrefetchPhase.LOOKUP].add(
-                            self._lookup_efd_to_adapter[fd]
-                        )
-                    elif fd in self._load_efd_to_adapter:
-                        signaled_adapters[PrefetchPhase.PLAN_AND_LOAD].add(
-                            self._load_efd_to_adapter[fd]
-                        )
+                    elif action == "advance":
+                        self._advance_ready_requests(lookup, load)
+                    elif action == "admit":
+                        self._start_pending_requests()
+                    elif action == "detach":
+                        self._finalize_drained_adapters()
                 except Exception:
-                    logger.exception(
-                        "Unexpected error in prefetch loop while processing fd %d",
-                        fd,
-                    )
+                    logger.exception("Prefetch controller failed handling %s", action)
 
-            if any(signaled_adapters.values()):
-                for request in list(self._in_flight_requests.values()):
-                    try:
-                        self._advance_request(request, signaled_adapters)
-                    except Exception:
-                        logger.exception(
-                            "Unexpected error advancing in-flight prefetch request "
-                            "%d; aborting it",
-                            request.request_id,
-                        )
-                        self._abort_request(request)
-
+    def _advance_ready_requests(self, lookup: set[int], load: set[int]) -> None:
+        for request in list(self._in_flight_requests.values()):
             try:
-                self._start_pending_requests()
+                self._advance_request(request, lookup, load)
             except Exception:
                 logger.exception(
-                    "Unexpected error in prefetch loop while starting pending requests"
+                    "Error advancing prefetch request %d; aborting it",
+                    request.request_id,
                 )
-
-            # Finalize any draining adapter no longer have any in-flight
-            # requests.
-            self._finalize_drained_adapters(poller)
+                self._abort_request(request)
 
     def _advance_request(
-        self,
-        request: InFlightPrefetchRequest,
-        signaled_adapters: dict[PrefetchPhase, set[int]],
+        self, request: InFlightPrefetchRequest, lookup: set[int], load: set[int]
     ) -> None:
-        """State-transition dispatcher by phase: poll signaled adapters for
-        the request's current phase via the per-phase helper, then trigger
-        the phase transition when done."""
-        phase_adapters = signaled_adapters[request.phase]
-        if not phase_adapters:
+        """Poll the current phase and carry out its scheduled transition."""
+        looked_up = request.phase == PrefetchPhase.LOOKUP
+        ready = lookup if looked_up else load
+        if not ready:
             return
-        if request.phase == PrefetchPhase.LOOKUP:
-            self._poll_lookup_results(request, phase_adapters)
-            if request.all_lookups_done():
-                self._transition_to_load_phase(request)
-        elif request.phase == PrefetchPhase.PLAN_AND_LOAD:
-            self._poll_load_results(request, phase_adapters)
-
-        # A request leaves the load phase once no load task is outstanding,
-        # whether the plan was empty or every adapter has been admitted.
-        if request.phase == PrefetchPhase.PLAN_AND_LOAD and request.all_loads_done():
+        if looked_up:
+            self._poll_lookup_results(request, ready)
+        else:
+            self._poll_load_results(request, ready)
+        step = self._loop.next_prefetch_step(
+            looked_up, request.all_lookups_done(), request.all_loads_done()
+        )
+        if step == "plan":
+            self._transition_to_load_phase(request)
+            step = self._loop.next_prefetch_step(False, True, request.all_loads_done())
+        if step == "finish":
             self._finish_request(request)
             self._retire_request(request)
 
@@ -1140,9 +1080,15 @@ class PrefetchController(StorageControllerInterface):
     # Dynamic adapter add/remove ops
     # =========================================================================
 
-    def _apply_pending_adapter_ops(
-        self, poller: "select.poll | ControllerPoller"
+    def _register_adapter_notifiers(
+        self, adapter_id: int, adapter: L2AdapterInterface
     ) -> None:
+        self._loop.register(
+            adapter.get_lookup_and_lock_event_fd(), "completion", adapter_id
+        )
+        self._loop.register(adapter.get_load_event_fd(), "load", adapter_id)
+
+    def _apply_pending_adapter_ops(self) -> None:
         """Apply queued add/remove ops on the prefetch loop thread."""
         with self._adapter_ops_lock:
             ops = self._pending_adapter_ops
@@ -1154,12 +1100,7 @@ class PrefetchController(StorageControllerInterface):
                 )
                 self._l2_adapters[op.adapter_id] = op.adapter
                 self._adapter_descriptors[op.adapter_id] = op.descriptor
-                lookup_efd = op.adapter.get_lookup_and_lock_event_fd()
-                load_efd = op.adapter.get_load_event_fd()
-                self._lookup_efd_to_adapter[lookup_efd] = op.adapter_id
-                self._load_efd_to_adapter[load_efd] = op.adapter_id
-                poller.register(lookup_efd, select.POLLIN)
-                poller.register(load_efd, select.POLLIN)
+                self._register_adapter_notifiers(op.adapter_id, op.adapter)
                 logger.info("PrefetchController attached adapter %d", op.adapter_id)
                 op.done.set()
             elif isinstance(op, RemoveAdapterOp):
@@ -1191,9 +1132,7 @@ class PrefetchController(StorageControllerInterface):
                 return True
         return False
 
-    def _finalize_drained_adapters(
-        self, poller: "select.poll | ControllerPoller"
-    ) -> None:
+    def _finalize_drained_adapters(self) -> None:
         """Detach draining adapters no longer referenced by any request."""
         for adapter_id in list(self._draining):
             if self._adapter_in_use(adapter_id):
@@ -1203,11 +1142,9 @@ class PrefetchController(StorageControllerInterface):
             self._l2_affinity.pop(adapter_id, None)
             lookup_efd = adapter.get_lookup_and_lock_event_fd()
             load_efd = adapter.get_load_event_fd()
-            self._lookup_efd_to_adapter.pop(lookup_efd, None)
-            self._load_efd_to_adapter.pop(load_efd, None)
             for efd in (lookup_efd, load_efd):
                 try:
-                    poller.unregister(efd)
+                    self._loop.unregister(efd)
                 except (KeyError, OSError):
                     pass
             done = self._draining.pop(adapter_id)

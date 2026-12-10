@@ -890,7 +890,7 @@ Source: ``lmcache/v1/distributed/l2_adapters/config.py``
 Use ``--storage-controllers`` to select the store and prefetch scheduler.
 The default ``python`` uses Python state and polling. With the Rust core
 extension, ``rust-state`` selects native state, and ``rust`` also uses the
-native notifier loop. Both modes work with legacy and tagged L1 configuration.
+native scheduling loop. Both modes work with legacy and tagged L1 configuration.
 
 L2 adapters are configured via repeatable ``--l2-adapter <JSON>`` arguments.
 Each JSON object must include a ``"type"`` field that selects the adapter type.

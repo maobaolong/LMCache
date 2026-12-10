@@ -23,8 +23,10 @@ on the Python side. Both modes use the same StorageManager and adapter
 contracts.
 
 
-In `rust` mode the notifier loop registers and unregisters adapter descriptors,
-polls and drains them without the GIL, and passes readiness batches to the
-Python worker. The worker routes ready operations through the existing policy
-and adapter interfaces. Stop wakes the loop before returning the worker's locks
-and closing notifiers.
+In `rust` mode the scheduler registers and drains notifier routes without the
+GIL and returns ordered work. A store tick applies control changes and L1
+writes, handles completions, admits queued groups, detaches drained adapters,
+and retries deletions. Prefetch drains submissions, advances ready lookups
+and loads, admits requests, and detaches drained adapters. The scheduler plans
+after the last lookup and finishes after the last load. Python executes the
+commands with the existing policy, adapter, bitmap and lease interfaces.

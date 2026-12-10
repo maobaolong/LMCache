@@ -2,15 +2,20 @@
 """Shared contracts and Python fallbacks for controller scheduling state."""
 
 # Standard
-from collections import OrderedDict, deque
-from typing import Protocol
+from collections import deque
+from typing import TYPE_CHECKING, Protocol
+import select
 import threading
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey, PrefetchTaskSpec
 from lmcache.v1.distributed.config import ControllerImplementation
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.platform.event_notifier import HAS_EVENTFD
+from lmcache.v1.platform.event_notifier import HAS_EVENTFD, consume_fd
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed._rust_core import ControllerPoller
 
 _Request = tuple[int, PrefetchTaskSpec]
 _TaskId = tuple[int, int]
@@ -87,73 +92,9 @@ class _PythonPrefetchQueue:
         del retired
 
 
-class StoreBudget(Protocol):
-    """Budget state for in-flight reads held by one store controller."""
-
-    def record(
-        self, task: _TaskId, deadline: int, keys: list[ObjectKey], objs: list[MemoryObj]
-    ) -> None:
-        """Account for the supplied read locks up to their monotonic deadline."""
-
-    def expire(self, now: int) -> None:
-        """Stop accounting for reads whose lock deadline has passed."""
-
-    def finish(self, task: _TaskId) -> None:
-        """Remove the task's accounting if the deadline has not done so already."""
-
-    def bytes(self) -> int:
-        """Return the sum of physical sizes of distinct accounted objects."""
-
-    def clear(self) -> None:
-        """Drop all accounting state."""
-
-
-class _PythonStoreBudget:
-    def __init__(self) -> None:
-        self._tasks: OrderedDict[_TaskId, tuple[int, list[ObjectKey]]] = OrderedDict()
-        self._keys: dict[ObjectKey, tuple[int, int]] = {}
-        self._bytes = 0
-
-    def record(
-        self, task: _TaskId, deadline: int, keys: list[ObjectKey], objs: list[MemoryObj]
-    ) -> None:
-        for key, obj in zip(keys, objs, strict=True):
-            holders, size = self._keys.get(key, (0, 0))
-            if holders == 0:
-                size = obj.get_physical_size()
-                self._bytes += size
-            self._keys[key] = (holders + 1, size)
-        self._tasks[task] = deadline, keys
-
-    def expire(self, now: int) -> None:
-        while self._tasks:
-            task, (deadline, _) = next(iter(self._tasks.items()))
-            if deadline > now:
-                break
-            self.finish(task)
-
-    def finish(self, task: _TaskId) -> None:
-        reservation = self._tasks.pop(task, None)
-        if reservation is None:
-            return
-        for key in reservation[1]:
-            holders, size = self._keys[key]
-            if holders == 1:
-                del self._keys[key]
-                self._bytes -= size
-            else:
-                self._keys[key] = (holders - 1, size)
-
-    def bytes(self) -> int:
-        return self._bytes
-
-    def clear(self) -> None:
-        self._tasks.clear()
-        self._keys.clear()
-        self._bytes = 0
-
-
 class _NativeStoreBudget:
+    """Adapt Python memory views and keys to the native budget accounting."""
+
     def __init__(self) -> None:
         # First Party
         from lmcache.v1.distributed._rust_core import ObjectKeyBatch
@@ -183,10 +124,12 @@ class _NativeStoreBudget:
         self._budget.clear()
 
 
-def create_store_budget(implementation: ControllerImplementation) -> StoreBudget:
+def create_store_budget(
+    implementation: ControllerImplementation,
+) -> _NativeStoreBudget | None:
     """Create the selected budget before the store registers an L1 listener."""
     if implementation == "python":
-        return _PythonStoreBudget()
+        return None
     try:
         return _NativeStoreBudget()
     except ImportError as exc:
@@ -209,30 +152,81 @@ def create_prefetch_queue(implementation: ControllerImplementation) -> PrefetchQ
     return NativeQueue()
 
 
-class ControllerPoller(Protocol):
-    """Poll and consume controller notifier I/O in the native implementation."""
+class _PythonControllerLoop:
+    """Dispatch one ordered batch of controller operations per poll tick."""
 
-    def register(self, fd: int, flags: int) -> None:
-        """Register a notifier before waiting for readiness."""
+    implementation = "python"
+
+    def __init__(self, prefetch: bool) -> None:
+        self._poller = select.poll()
+        self._routes: dict[int, tuple[str, int]] = {}
+        self._prefetch = prefetch
+
+    def register(self, fd: int, kind: str, adapter: int = 0) -> None:
+        """Register a notifier route before waiting for readiness."""
+        self._poller.register(fd, select.POLLIN)
+        self._routes[fd] = kind, adapter
 
     def unregister(self, fd: int) -> None:
-        """Remove a notifier before the adapter closes it."""
+        """Remove a notifier before its owner closes it."""
+        self._poller.unregister(fd)
+        del self._routes[fd]
 
-    def poll(self, timeout_ms: int) -> list[tuple[int, int]]:
-        """Wait for readiness and drain the readable notifiers."""
+    def poll(self, timeout_ms: int) -> tuple[list[str], set[int], set[int]]:
+        """Return ordered operations, completed store/lookups and completed loads."""
+        submitted = False
+        completed: set[int] = set()
+        loaded: set[int] = set()
+        for fd, flags in self._poller.poll(timeout_ms):
+            if not flags & select.POLLIN:
+                continue
+            try:
+                consume_fd(fd)
+            except OSError:
+                pass
+            kind, adapter = self._routes[fd]
+            if kind == "submission":
+                submitted = True
+            elif kind == "completion":
+                completed.add(adapter)
+            elif kind == "load":
+                loaded.add(adapter)
+        actions = ["control"]
+        if self._prefetch:
+            if submitted:
+                actions.append("submissions")
+            if completed or loaded:
+                actions.append("advance")
+            actions.extend(("admit", "detach"))
+        else:
+            actions.append("writes")
+            if completed:
+                actions.append("complete")
+            actions.extend(("submit", "detach", "retry"))
+        return actions, completed, loaded
+
+    def next_prefetch_step(
+        self, looked_up: bool, lookups_done: bool, loads_done: bool
+    ) -> str | None:
+        """Choose the next phase after the worker reports its I/O outcome."""
+        if not lookups_done:
+            return None
+        if looked_up:
+            return "plan"
+        return "finish" if loads_done else None
 
 
-def create_native_poller(
-    implementation: ControllerImplementation,
-) -> ControllerPoller | None:
-    """Create the native poller only for the complete Rust scheduling mode."""
+def create_controller_loop(
+    implementation: ControllerImplementation, *, prefetch: bool
+) -> "_PythonControllerLoop | ControllerPoller":
+    """Select the scheduler that supplies the worker's ordered operations."""
     if implementation != "rust":
-        return None
+        return _PythonControllerLoop(prefetch)
     try:
         # First Party
-        from lmcache.v1.distributed._rust_core import ControllerPoller as NativePoller
+        from lmcache.v1.distributed._rust_core import ControllerPoller
     except ImportError as exc:
         raise RuntimeError(
-            "Rust controller polling requires the LMCache Rust extension"
+            "Rust controllers require the LMCache Rust extension"
         ) from exc
-    return NativePoller(HAS_EVENTFD)
+    return ControllerPoller(HAS_EVENTFD, prefetch)
