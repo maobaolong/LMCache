@@ -12,10 +12,10 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
-from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.config import DRAML1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
-from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, DramL1Manager
+from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_manager
 import lmcache.v1.memory_management as memory_management
 
 ALIGN = 4096
@@ -55,21 +55,28 @@ class RecordingListener(L1ManagerListener):
         pass
 
 
-@pytest.fixture
-def l1(monkeypatch: pytest.MonkeyPatch) -> Iterator[L1ManagerInterface]:
+@pytest.fixture(params=["python", "rust"])
+def l1(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[L1ManagerInterface]:
+    if request.param == "rust":
+        pytest.importorskip("lmcache.v1.distributed._rust_core")
     monkeypatch.setattr(
         memory_management,
         "_allocate_cpu_memory",
         lambda size, *args, **kwargs: torch.empty(size, dtype=torch.uint8),
     )
     monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
-    embedded = DramL1Manager(
-        L1ManagerConfig(
-            L1MemoryManagerConfig(size_in_bytes=CAPACITY, use_lazy=False, shm_name="")
+    embedded = create_l1_manager(
+        DRAML1ManagerConfig(
+            L1MemoryManagerConfig(size_in_bytes=CAPACITY, use_lazy=False, shm_name=""),
+            implementation=request.param,
         )
     )
-    yield embedded
-    embedded.close()
+    try:
+        yield embedded
+    finally:
+        embedded.close()
 
 
 def test_write_commit_read_release(l1: L1ManagerInterface) -> None:
@@ -98,11 +105,15 @@ def test_write_commit_read_release(l1: L1ManagerInterface) -> None:
     error, view = l1.reserve_read([key(1)], read_locks=2)[key(1)]
     assert error is L1Error.SUCCESS and view is not None and view.tensor is not None
     assert torch.all(view.tensor == 7.0)
-    assert l1.unsafe_read([key(1)])[key(1)] == (L1Error.SUCCESS, view)
-    assert l1.finish_read([key(1)], read_locks=2) == {key(1): L1Error.SUCCESS}
+    error, second_view = l1.unsafe_read([key(1)])[key(1)]
+    assert error is L1Error.SUCCESS and second_view is not None
+    assert second_view.data_ptr == view.data_ptr
+    assert l1.finish_read([key(1)]) == {key(1): L1Error.SUCCESS}
+    assert l1.unsafe_read([key(1)])[key(1)][0] is L1Error.SUCCESS
+    assert l1.finish_read([key(1)]) == {key(1): L1Error.SUCCESS}
     assert l1.unsafe_read([key(1)])[key(1)][0] is not L1Error.SUCCESS
     assert listener.read_reserved == [key(1)]
-    assert listener.read_finished == [key(1)]
+    assert listener.read_finished == [key(1), key(1)]
 
 
 def test_unregister_waits_for_active_read_callback(l1: L1ManagerInterface) -> None:
@@ -195,6 +206,7 @@ def test_resident_key_needs_allow_resident_to_stage(l1: L1ManagerInterface) -> N
     l1.reserve_write([key(5)], [False], LAYOUT, tag="a")
     assert l1.finish_write([key(5)], tag="a") == {key(5): L1Error.SUCCESS}
     resident = l1.reserve_read([key(5)])[key(5)][1]
+    assert resident is not None
     l1.finish_read([key(5)])
 
     assert l1.reserve_write([key(5)], [False], LAYOUT, tag="b")[key(5)][0] is (
@@ -202,11 +214,13 @@ def test_resident_key_needs_allow_resident_to_stage(l1: L1ManagerInterface) -> N
     )
     staged = l1.reserve_write([key(5)], [False], LAYOUT, tag="b", allow_resident=True)
     assert staged[key(5)][0] is L1Error.SUCCESS
-    assert staged[key(5)][1] is not resident
+    assert (staged_obj := staged[key(5)][1]) is not None
+    assert staged_obj.data_ptr != resident.data_ptr
     assert l1.get_staging_memory_usage() > 0
 
-    admitted = l1.finish_write_and_reserve_read([key(5)], tag="b")
-    assert admitted[key(5)] == (L1Error.SUCCESS, resident)
+    error, admitted = l1.finish_write_and_reserve_read([key(5)], tag="b")[key(5)]
+    assert error is L1Error.SUCCESS and admitted is not None
+    assert admitted.data_ptr == resident.data_ptr
     assert l1.get_staging_memory_usage() == 0
     assert l1.is_key_evictable(key(5)) is False
     l1.finish_read([key(5)])

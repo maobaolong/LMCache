@@ -64,44 +64,8 @@ before admission. The MP server bridge uses the existing host pool allocation
 and registration. Rust handles the index, lock transitions, and pool offsets.
 A tensor or byte view keeps its allocation leased until the view is released.
 
-Select the Rust backend for a preallocated private DRAM L1 through the MP
-server configuration.
-
-```sh
-lmcache server --eviction-policy LRU \
-  --l1-manager '{"type":"DRAM","tag":"_default","size_gb":8,"implementation":"rust"}'
-```
-
-Python remains the default. The Rust option requires the extension and
-supports fixed-size private DRAM pools. It rejects lazy allocation, shared
-memory, hugepages, and mlock. Eviction, store and prefetch policies and L2
-adapters continue to use the Python L1 interface.
-
-For an L1 prefetch hit, Rust takes the read locks and accounts for them
-using one native batch. The controller receives the hit positions, and the
-read path creates the Python buffer views when it retrieves the data.
-Grouped keys that share one identity context use a packed batch. Heterogeneous
-keys retain the per-identity conversion.
-
-The Rust manager can reuse one bounded packed read batch when the same
-immutable identities arrive in the same order. Read results hold their own
-allocation lease and create tensor and metadata views on demand. A single-L1
-StorageManager can consume ordered views on an all-hit retrieval.
-
-Run the metadata-only hit comparison on an installed CPU wheel with the
-Rust extension enabled and built in release mode.
-
-```sh
-python benchmarks/microbenchmark/rust_dram_l1_benchmark.py --resident 4096 --iterations 250
-```
-
-Each sample includes read reservation, Python result conversion and release.
-It excludes construction of request keys, payload copies, and server RPCs.
-
-Pass `--through-manager` to compare the configured L1 read reservation and
-release APIs, or `--through-storage-manager` to compare the L1-hit prefetch,
-tensor view access and release path. Both modes include Python/Rust boundary
-work and run with automatic Python garbage collection enabled.
-Use `--backend python` and `--backend rust` in separate processes to isolate
-their GC heaps. Pass `--rotate-batches` to cycle through disjoint key groups
-with query keys constructed independently from the resident keys.
+The [MP server configuration](../../docs/source/mp/configuration.rst)
+describes how to select Rust DRAM. Prefetch reserves read locks through a
+native batch, and retrieval creates the Python buffer views on demand.
+Python continues to own the eviction, store and prefetch policies and L2
+adapters.

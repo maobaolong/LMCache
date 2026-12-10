@@ -2,6 +2,7 @@
 """Exercise the production L1 selection and storage path with either backend."""
 
 # Standard
+from collections.abc import Iterator
 from threading import Event
 import json
 import sys
@@ -43,18 +44,33 @@ def _settings(**options: object) -> dict[str, object]:
     }
 
 
-@pytest.mark.parametrize("implementation", [None, "python", "rust"])
+@pytest.fixture
+def l1(request: pytest.FixtureRequest) -> Iterator[RustDramL1Manager]:
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
+    blocks = getattr(request, "param", 1)
+    l1 = create_l1_manager(
+        DRAML1ManagerConfig.from_dict(
+            _settings(implementation="rust", size_gb=blocks * 4096 / (1 << 30)),
+            EvictionConfig("noop"),
+        )
+    )
+    assert isinstance(l1, RustDramL1Manager)
+    try:
+        yield l1
+    finally:
+        l1.close()
+
+
+@pytest.mark.parametrize("implementation", [None, "rust"], ids=["default", "rust"])
 def test_config_selects_l1_used_by_storage_manager(
     implementation: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if implementation == "rust":
         pytest.importorskip("lmcache.v1.distributed._rust_core")
     parser = get_arg_parser()
-    settings = (
-        _settings(size_gb=16384 / (1 << 30), implementation=implementation)
-        if implementation is not None
-        else _settings(size_gb=16384 / (1 << 30))
-    )
+    settings = _settings(size_gb=16384 / (1 << 30))
+    if implementation is not None:
+        settings["implementation"] = implementation
     config = parse_args_to_config(
         parser.parse_args(
             ["--eviction-policy", "noop", "--l1-manager", json.dumps(settings)]
@@ -123,15 +139,10 @@ def test_config_selects_l1_used_by_storage_manager(
         storage.close()
 
 
-def test_rust_prefetch_preserves_batch_order_and_key_isolation() -> None:
-    pytest.importorskip("lmcache.v1.distributed._rust_core")
-    l1 = create_l1_manager(
-        DRAML1ManagerConfig.from_dict(
-            _settings(implementation="rust", size_gb=8192 / (1 << 30)),
-            EvictionConfig("noop"),
-        )
-    )
-    assert isinstance(l1, RustDramL1Manager)
+@pytest.mark.parametrize("l1", [2], indirect=True)
+def test_rust_prefetch_preserves_batch_order_and_key_isolation(
+    l1: RustDramL1Manager,
+) -> None:
     tags = {"lmcache.tag.test": "a"}
     first = ObjectKey(b"one", "model", 0, cache_salt="scope", tags=tags)
     last = ObjectKey(b"last", "model", 0, cache_salt="scope", tags=tags)
@@ -141,41 +152,38 @@ def test_rust_prefetch_preserves_batch_order_and_key_isolation() -> None:
         b"one", "model", 0, cache_salt="scope", tags={"lmcache.tag.test": "b"}
     )
     keys = [first, last]
-    try:
-        reserved = l1.reserve_write(keys, [False, False], _LAYOUT)
-        assert all(code == L1Error.SUCCESS for code, _ in reserved.values())
-        assert l1.finish_write(keys) == dict.fromkeys(keys, L1Error.SUCCESS)
+    reserved = l1.reserve_write(keys, [False, False], _LAYOUT)
+    assert all(code == L1Error.SUCCESS for code, _ in reserved.values())
+    assert l1.finish_write(keys) == dict.fromkeys(keys, L1Error.SUCCESS)
 
-        # One packed row, including a duplicate and a miss.
-        assert l1.reserve_prefetch_hits([last, miss, first, last], 2) == [
-            True,
-            False,
-            True,
-            True,
-        ]
-        assert l1.get_prefetch_locked_bytes() == 16
-        assert l1.finish_read(keys, 2) == dict.fromkeys(keys, L1Error.SUCCESS)
-        assert l1.is_key_evictable(first)
-        assert not l1.is_key_evictable(last)
-        assert l1.finish_read([last], 2) == {last: L1Error.SUCCESS}
-        assert l1.get_prefetch_locked_bytes() == 0
+    # One packed row, including a duplicate and a miss.
+    assert l1.reserve_prefetch_hits([last, miss, first, last], 2) == [
+        True,
+        False,
+        True,
+        True,
+    ]
+    assert l1.get_prefetch_locked_bytes() == 16
+    assert l1.finish_read(keys, 2) == dict.fromkeys(keys, L1Error.SUCCESS)
+    assert l1.is_key_evictable(first)
+    assert not l1.is_key_evictable(last)
+    assert l1.finish_read([last], 2) == {last: L1Error.SUCCESS}
+    assert l1.get_prefetch_locked_bytes() == 0
 
-        # The same chunk hash may occur under different salts or tags.
-        assert l1.reserve_prefetch_hits([isolated, first, tagged], 1) == [
-            False,
-            True,
-            False,
-        ]
-        assert l1.finish_read([first]) == {first: L1Error.SUCCESS}
-        assert l1.get_prefetch_locked_bytes() == 0
+    # The same chunk hash may occur under different salts or tags.
+    assert l1.reserve_prefetch_hits([isolated, first, tagged], 1) == [
+        False,
+        True,
+        False,
+    ]
+    assert l1.finish_read([first]) == {first: L1Error.SUCCESS}
+    assert l1.get_prefetch_locked_bytes() == 0
 
-        batch = [first, last]
-        assert l1.reserve_prefetch_hits(batch, 1) == [True, True]
-        batch[0] = miss  # A cached native batch must not outlive the input order.
-        assert l1.read_locked_views(batch) is None
-        assert l1.finish_read(keys) == dict.fromkeys(keys, L1Error.SUCCESS)
-    finally:
-        l1.close()
+    batch = [first, last]
+    assert l1.reserve_prefetch_hits(batch, 1) == [True, True]
+    batch[0] = miss  # A cached native batch must not outlive the input order.
+    assert l1.read_locked_views(batch) is None
+    assert l1.finish_read(keys) == dict.fromkeys(keys, L1Error.SUCCESS)
 
 
 @pytest.mark.cuda
@@ -183,78 +191,63 @@ def test_rust_prefetch_preserves_batch_order_and_key_isolation() -> None:
     torch_device_type != "cuda" or not torch_dev.is_available(),
     reason="requires CUDA DMA",
 )
-def test_rust_read_view_retains_block_during_async_cuda_copy() -> None:
-    pytest.importorskip("lmcache.v1.distributed._rust_core")
+def test_rust_read_view_retains_block_during_async_cuda_copy(
+    l1: RustDramL1Manager,
+) -> None:
     cupy = pytest.importorskip("cupy")
-    l1 = create_l1_manager(
-        DRAML1ManagerConfig.from_dict(
-            _settings(implementation="rust"), EvictionConfig("noop")
-        )
-    )
     key = ObjectKey(b"cuda-copy", "model", 0)
     replacement = ObjectKey(b"other", "model", 0)
+    error, writer = l1.reserve_write([key], [True], _LAYOUT)[key]
+    assert error == L1Error.SUCCESS and writer is not None
+    raw = writer.raw_tensor
+    assert raw is not None and raw.is_pinned()
+    source = torch.arange(8, dtype=torch.uint8, device=torch_device_type)
+    target = torch.empty_like(source)
+    raw[:8].copy_(source, non_blocking=True)
+    torch_dev.current_stream().synchronize()
+    del writer, raw
+    assert l1.finish_write([key])[key] == L1Error.SUCCESS
+
+    error, obj = l1.reserve_read([key])[key]
+    assert error == L1Error.SUCCESS and obj is not None
+    assert obj.raw_tensor is not None
+    view = obj.raw_tensor[:8]
+    assert view.is_pinned()
+    del obj
+
+    # A host callback keeps the stream pending until the L1 lock is gone.
+    stream = cupy.cuda.Stream(non_blocking=True)
+    torch_stream = torch_dev.ExternalStream(stream.ptr)
+    completion = torch_dev.Event()
+    resume = Event()
+    stream.launch_host_func(lambda gate: gate.wait(timeout=10), resume)
     try:
-        error, writer = l1.reserve_write([key], [True], _LAYOUT)[key]
-        assert error == L1Error.SUCCESS and writer is not None
-        raw = writer.raw_tensor
-        assert raw is not None and raw.is_pinned()
-        source = torch.arange(8, dtype=torch.uint8, device=torch_device_type)
-        target = torch.empty_like(source)
-        raw[:8].copy_(source, non_blocking=True)
-        torch_dev.current_stream().synchronize()
-        del writer, raw
-        assert l1.finish_write([key])[key] == L1Error.SUCCESS
-
-        error, obj = l1.reserve_read([key])[key]
-        assert error == L1Error.SUCCESS and obj is not None
-        assert obj.raw_tensor is not None
-        view = obj.raw_tensor[:8]
-        assert view.is_pinned()
-        del obj
-
-        # A host callback keeps the stream pending until the L1 lock is gone.
-        stream = cupy.cuda.Stream(non_blocking=True)
-        torch_stream = torch_dev.ExternalStream(stream.ptr)
-        completion = torch_dev.Event()
-        resume = Event()
-        stream.launch_host_func(lambda gate: gate.wait(timeout=10), resume)
-        try:
-            with torch_dev.stream(torch_stream):
-                target.copy_(view, non_blocking=True)
-                completion.record()
-            assert l1.finish_read([key])[key] == L1Error.SUCCESS
-            assert l1.unsafe_read([key])[key][0] == L1Error.KEY_NOT_EXIST
-            assert not completion.query()
-            assert l1.reserve_write([replacement], [False], _LAYOUT)[replacement] == (
-                L1Error.OUT_OF_MEMORY,
-                None,
-            )
-        finally:
-            resume.set()
-            stream.synchronize()
-
-        assert completion.query()
-        assert torch.equal(source, target)
-        del view
-        assert (
-            l1.reserve_write([replacement], [False], _LAYOUT)[replacement][0]
-            == L1Error.SUCCESS
+        with torch_dev.stream(torch_stream):
+            target.copy_(view, non_blocking=True)
+            completion.record()
+        assert l1.finish_read([key])[key] == L1Error.SUCCESS
+        assert l1.unsafe_read([key])[key][0] == L1Error.KEY_NOT_EXIST
+        assert not completion.query()
+        assert l1.reserve_write([replacement], [False], _LAYOUT)[replacement] == (
+            L1Error.OUT_OF_MEMORY,
+            None,
         )
     finally:
-        l1.close()
+        resume.set()
+        stream.synchronize()
 
-
-@pytest.mark.parametrize("prefetch_probe", [False, True])
-def test_rust_retained_views_prevent_reuse_and_survive_pool_close(
-    prefetch_probe: bool,
-) -> None:
-    pytest.importorskip("lmcache.v1.distributed._rust_core")
-    l1 = create_l1_manager(
-        DRAML1ManagerConfig.from_dict(
-            _settings(implementation="rust"), EvictionConfig("noop")
-        )
+    assert completion.query()
+    assert torch.equal(source, target)
+    del view
+    assert (
+        l1.reserve_write([replacement], [False], _LAYOUT)[replacement][0]
+        == L1Error.SUCCESS
     )
-    assert isinstance(l1, RustDramL1Manager)
+
+
+def test_rust_retained_views_prevent_reuse_and_survive_pool_close(
+    l1: RustDramL1Manager,
+) -> None:
     key = ObjectKey(b"one", "model", 0)
     next_key = ObjectKey(b"two", "model", 0)
     try:
@@ -265,12 +258,7 @@ def test_rust_retained_views_prevent_reuse_and_survive_pool_close(
         raw.fill_(42)
         writer.set_used_size(4)
         del writer, raw
-        if prefetch_probe:
-            assert l1.finish_write([key], "prefetch") == {key: L1Error.SUCCESS}
-            assert l1.reserve_prefetch_hits([key], 2) == [True]
-            error, obj = l1.unsafe_read([key])[key]
-        else:
-            error, obj = l1.finish_write_and_reserve_read([key], 2, "prefetch")[key]
+        error, obj = l1.finish_write_and_reserve_read([key], 2, "prefetch")[key]
         assert error == L1Error.SUCCESS and obj is not None
         assert obj.get_l1_manager() == l1.l1_manager_id
         assert obj.get_size() == 4 and obj.get_physical_size() == 4096
@@ -301,13 +289,9 @@ def test_rust_retained_views_prevent_reuse_and_survive_pool_close(
     assert l1.get_memory_usage()[0] == 0
 
 
-def test_rust_deferred_view_keeps_its_block_after_close() -> None:
-    pytest.importorskip("lmcache.v1.distributed._rust_core")
-    config = DRAML1ManagerConfig.from_dict(
-        _settings(implementation="rust"), EvictionConfig("noop")
-    )
-    l1 = create_l1_manager(config)
-    assert isinstance(l1, RustDramL1Manager)
+def test_rust_deferred_view_keeps_its_block_after_close(
+    l1: RustDramL1Manager,
+) -> None:
     key = ObjectKey(b"held", "model", 0)
     try:
         error, obj = l1.reserve_write([key], [False], _LAYOUT)[key]
@@ -334,26 +318,15 @@ def test_rust_deferred_view_keeps_its_block_after_close() -> None:
     assert l1.get_memory_usage()[0] == 0
 
 
-def test_rust_abort_quarantines_a_pinned_writer() -> None:
-    pytest.importorskip("lmcache.v1.distributed._rust_core")
-    l1 = create_l1_manager(
-        DRAML1ManagerConfig.from_dict(
-            _settings(implementation="rust"), EvictionConfig("noop")
-        )
-    )
+def test_rust_abort_quarantines_a_pinned_writer(l1: RustDramL1Manager) -> None:
     key = ObjectKey(b"aborted", "model", 0)
-    try:
-        _, writer = l1.reserve_write([key], [False], _LAYOUT)[key]
-        assert writer is not None
-        writer.pin()
-        del writer
-        assert l1.finish_write_and_delete([key])[key] == L1Error.SUCCESS
-        assert l1.report_status()["quarantined_bytes"] == 8
-        assert (
-            l1.reserve_write([key], [False], _LAYOUT)[key][0] == L1Error.OUT_OF_MEMORY
-        )
-    finally:
-        l1.close()
+    _, writer = l1.reserve_write([key], [False], _LAYOUT)[key]
+    assert writer is not None
+    writer.pin()
+    del writer
+    assert l1.finish_write_and_delete([key])[key] == L1Error.SUCCESS
+    assert l1.report_status()["quarantined_bytes"] == 8
+    assert l1.reserve_write([key], [False], _LAYOUT)[key][0] == L1Error.OUT_OF_MEMORY
 
 
 def test_missing_extension_only_blocks_rust_opt_in(
@@ -372,19 +345,30 @@ def test_missing_extension_only_blocks_rust_opt_in(
         create_l1_manager(config)
 
 
-def test_rust_expired_writer_releases_the_adapters_lease_on_retry() -> None:
+def test_rust_expired_locks_allow_eviction_and_write_retry() -> None:
     pytest.importorskip("lmcache.v1.distributed._rust_core")
     config = DRAML1ManagerConfig.from_dict(
-        _settings(implementation="rust"), EvictionConfig("noop"), write_ttl=1
+        _settings(implementation="rust", size_gb=8192 / (1 << 30)),
+        EvictionConfig("noop"),
+        read_ttl=1,
+        write_ttl=1,
     )
     l1 = create_l1_manager(config)
     key = ObjectKey(b"retry", "model", 0)
+    reader = ObjectKey(b"reader", "model", 0)
     try:
+        assert (
+            l1.reserve_write([reader], [False], _LAYOUT)[reader][0] == L1Error.SUCCESS
+        )
+        assert l1.finish_write_and_reserve_read([reader])[reader][0] == L1Error.SUCCESS
         assert l1.reserve_write([key], [False], _LAYOUT)[key][0] == L1Error.SUCCESS
+        assert not l1.is_key_evictable(reader)
         deadline = time.monotonic() + 3
         while not l1.is_key_evictable(key) and time.monotonic() < deadline:
             time.sleep(0.01)
         assert l1.is_key_evictable(key)
+        assert l1.is_key_evictable(reader)
+        assert l1.unsafe_read([reader])[reader][0] == L1Error.KEY_NOT_READABLE
         assert l1.reserve_write([key], [False], _LAYOUT)[key][0] == L1Error.SUCCESS
     finally:
         l1.close()

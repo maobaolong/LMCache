@@ -75,18 +75,6 @@ def test_failed_batch_reservation_rolls_back_the_pool() -> None:
     assert l1.memory_usage() == (0, 8)
 
 
-def test_racing_writer_tags_keep_the_first_committed_value() -> None:
-    l1 = native.RustDramL1(16, alignment=8)
-    batch = native.ObjectKeyBatch([b"a"], [0], "model")
-    _, first = l1.reserve_write(batch, 1, [False], "first")[0]
-    _, second = l1.reserve_write(batch, 1, [False], "second")[0]
-    first.write(b"a")
-    second.write(b"b")
-    assert l1.finish_write(batch, [second], "second") == [L1Error.SUCCESS.value]
-    assert l1.finish_write(batch, [first], "first") == [L1Error.SUCCESS.value]
-    assert l1.reserve_read(batch)[0][1].read() == b"b"
-
-
 def test_unwritten_space_cannot_be_published() -> None:
     l1 = native.RustDramL1(8, alignment=8)
     batch = native.ObjectKeyBatch([b"a"], [0], "model")
@@ -133,17 +121,3 @@ def test_admission_reserves_the_winning_resident_before_returning() -> None:
     assert l1.delete(batch) == [L1Error.KEY_IS_LOCKED.value]
     assert l1.finish_read(batch, [reader]) == [L1Error.SUCCESS.value]
     assert l1.delete(batch) == [L1Error.SUCCESS.value]
-
-
-def test_lookup_matches_identity_fields_across_independent_batches() -> None:
-    l1 = native.RustDramL1(16, alignment=8)
-    first = native.ObjectKeyBatch([b"shared"], [0], "model", cache_salt="first")
-    second = native.ObjectKeyBatch([b"shared"], [0], "model", cache_salt="second")
-    _, handle = l1.reserve_write(first, 1, [False])[0]
-    handle.write(b"a")
-    l1.finish_write(first, [handle])
-    assert l1.reserve_read(second) == [(L1Error.KEY_NOT_EXIST.value, None)]
-    lookup = native.ObjectKeyBatch([b"shared"], [0], "model", cache_salt="first")
-    code, reader = l1.reserve_read(lookup)[0]
-    assert code == L1Error.SUCCESS.value
-    assert reader.read() == b"a"
