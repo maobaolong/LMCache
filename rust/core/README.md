@@ -53,3 +53,27 @@ the LMCache Python test dependencies installed:
     python -m pytest tests/v1/distributed/rust_core_contract
 )
 ```
+
+## Native DRAM L1
+
+The draft `RustDramL1` extension consumes `ObjectKeyBatch` directly. The index
+uses borrowed keys for hits and owns the key only when recording new state. Rust
+also owns the aligned arena, resident entries, staged writes, and read grants.
+
+A write handle must initialize its block before commit. Each completion
+identifies the grant it belongs to. Expiring, finishing, or evicting a key
+changes its index state. The allocation stays reserved until its last handle
+is dropped. The Python binding provides byte copies for this first CPU
+integration boundary. Connecting it to the server's `L1ManagerInterface` still
+requires a pinned backing pool, tensor views that retain their lease through
+async transfers, and compatibility with L1 listeners and result routing.
+
+Run the metadata-only hit comparison on an installed CPU wheel with the
+Rust extension enabled and built in release mode.
+
+```sh
+python benchmarks/microbenchmark/rust_dram_l1_benchmark.py --resident 4096 --iterations 250
+```
+
+Each sample includes read reservation, Python result conversion and release.
+It excludes construction of request keys, payload copies, and server RPCs.

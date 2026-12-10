@@ -57,21 +57,29 @@ impl ObjectKeyBatch {
         self.len as usize
     }
 
+    pub(super) fn keys(&self) -> impl ExactSizeIterator<Item = ObjectKeyRef<'_>> {
+        (0..self.len()).map(|index| self.key_at(index))
+    }
+
     /// Borrow a key without cloning its rank, hash bytes, or context.
     pub(super) fn get_key(&self, index: usize) -> Option<ObjectKeyRef<'_>> {
         if index >= self.len() {
             return None;
         }
+        Some(self.key_at(index))
+    }
+
+    fn key_at(&self, index: usize) -> ObjectKeyRef<'_> {
         let position = (self.start + index as isize * self.step) as usize;
         let chunk = position / self.data.kv_ranks.len();
         let rank = position % self.data.kv_ranks.len();
         let start = self.data.hash_offsets[chunk];
         let end = self.data.hash_offsets[chunk + 1];
-        Some(ObjectKeyRef {
+        ObjectKeyRef {
             chunk_hash: &self.data.hashes[start..end],
             kv_rank: &self.data.kv_ranks[rank],
             context: &self.data.context,
-        })
+        }
     }
 
     fn slice(&self, slice: &Bound<'_, PySlice>) -> PyResult<Self> {
