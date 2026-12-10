@@ -21,3 +21,10 @@ and retains the Python request specification for the worker.
 Policies, adapter calls, memory views and the lock cleanup maps remain
 on the Python side. Both modes use the same StorageManager and adapter
 contracts.
+
+
+In `rust` mode the notifier loop registers and unregisters adapter descriptors,
+polls and drains them without the GIL, and passes readiness batches to the
+Python worker. The worker routes ready operations through the existing policy
+and adapter interfaces. Stop wakes the loop before returning the worker's locks
+and closing notifiers.

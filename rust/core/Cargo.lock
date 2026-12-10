@@ -49,6 +49,7 @@ name = "lmcache-rust-core"
 version = "0.0.1"
 dependencies = [
  "hashbrown",
+ "libc",
  "num-bigint",
  "pyo3",
  "pyo3-build-config",

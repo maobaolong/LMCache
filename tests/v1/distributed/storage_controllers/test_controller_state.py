@@ -2,7 +2,9 @@
 """Shared controller state contracts independent of an accelerator or adapter."""
 
 # Standard
+from threading import Event, Thread
 from unittest.mock import Mock
+import select
 
 # Third Party
 import pytest
@@ -11,10 +13,12 @@ import pytest
 from lmcache.v1.distributed.api import ObjectKey, PrefetchTaskSpec
 from lmcache.v1.distributed.config import ControllerImplementation
 from lmcache.v1.distributed.storage_controllers.controller_state import (
+    create_native_poller,
     create_prefetch_queue,
     create_store_budget,
 )
 from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.platform import create_event_notifier
 
 
 @pytest.fixture(params=["python", "rust-state"])
@@ -57,3 +61,43 @@ def test_submission_batch_keeps_priority_then_fifo(
     assert queue.peek() == (ids[1], spec)
     assert [queue.pop() for _ in ids] == [(ids[i], spec) for i in (1, 3, 0, 2)]
     assert queue.sizes() == (0, 0, 0)
+
+
+def test_clear_releases_request_payload_outside_the_queue_lock(
+    implementation: ControllerImplementation,
+) -> None:
+    released = Event()
+    queue = create_prefetch_queue(implementation)
+
+    class ReleaseHook:
+        def __del__(self) -> None:
+            queue.sizes()
+            released.set()
+
+    payload = Mock(spec=PrefetchTaskSpec)
+    payload.release_hook = ReleaseHook()
+    queue.submit(queue.next_id(), payload, True)
+    del payload
+
+    worker = Thread(target=queue.clear, daemon=True)
+    worker.start()
+    worker.join(timeout=2)
+    assert released.is_set()
+
+
+def test_native_poll_drains_and_can_unregister_a_notifier() -> None:
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
+    poller = create_native_poller("rust")
+    assert poller is not None
+    notifier = create_event_notifier()
+    try:
+        fd = notifier.fileno()
+        poller.register(fd, select.POLLIN)
+        notifier.notify()
+        assert poller.poll(0) == [(fd, select.POLLIN)]
+        assert poller.poll(0) == []
+        poller.unregister(fd)
+        notifier.notify()
+        assert poller.poll(0) == []
+    finally:
+        notifier.close()

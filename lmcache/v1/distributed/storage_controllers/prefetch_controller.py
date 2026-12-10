@@ -56,6 +56,8 @@ from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     RemoveAdapterOp,
 )
 from lmcache.v1.distributed.storage_controllers.controller_state import (
+    ControllerPoller,
+    create_native_poller,
     create_prefetch_queue,
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
@@ -628,6 +630,7 @@ class PrefetchController(StorageControllerInterface):
     ) -> None:
         self._implementation = implementation
         self._queue = create_prefetch_queue(implementation)
+        self._native_poller = create_native_poller(implementation)
         self._l1_managers: dict[int, L1ManagerInterface] = {
             desc.index: mgr
             for desc, mgr in zip(l1_manager_descriptors, l1_managers, strict=True)
@@ -854,6 +857,7 @@ class PrefetchController(StorageControllerInterface):
             "is_healthy": is_healthy,
             "thread_alive": is_healthy,
             "implementation": self._implementation,
+            "loop_implementation": "python" if self._native_poller is None else "rust",
             "inflight_watermark": self._inflight_watermark,
             "submission_queue_size": submission_queue_size,
             "pending_queue_size": pending_count,
@@ -1037,7 +1041,8 @@ class PrefetchController(StorageControllerInterface):
         - Each L2 adapter's lookup eventfd (completed lookups).
         - Each L2 adapter's load eventfd (completed loads).
         """
-        poller = select.poll()
+        native_poller = self._native_poller
+        poller = select.poll() if native_poller is None else native_poller
         submission_fd = self._submission_efd.fileno()
         poller.register(submission_fd, select.POLLIN)
         poller.register(self._adapter_ctrl_efd.fileno(), select.POLLIN)
@@ -1051,6 +1056,8 @@ class PrefetchController(StorageControllerInterface):
             self._apply_pending_adapter_ops(poller)
 
             ready = poller.poll(PREFETCH_LOOP_POLL_TIMEOUT_MS)
+            if self._stop_flag.is_set():
+                break
 
             signaled_adapters: dict[PrefetchPhase, set[int]] = {
                 phase: set() for phase in PrefetchPhase
@@ -1059,10 +1066,11 @@ class PrefetchController(StorageControllerInterface):
                 if not (events & select.POLLIN):
                     continue
 
-                try:
-                    consume_fd(fd)
-                except (OSError, BlockingIOError):
-                    pass
+                if native_poller is None:
+                    try:
+                        consume_fd(fd)
+                    except OSError:
+                        pass
 
                 try:
                     if fd == submission_fd:
@@ -1132,7 +1140,9 @@ class PrefetchController(StorageControllerInterface):
     # Dynamic adapter add/remove ops
     # =========================================================================
 
-    def _apply_pending_adapter_ops(self, poller: "select.poll") -> None:
+    def _apply_pending_adapter_ops(
+        self, poller: "select.poll | ControllerPoller"
+    ) -> None:
         """Apply queued add/remove ops on the prefetch loop thread."""
         with self._adapter_ops_lock:
             ops = self._pending_adapter_ops
@@ -1181,7 +1191,9 @@ class PrefetchController(StorageControllerInterface):
                 return True
         return False
 
-    def _finalize_drained_adapters(self, poller: "select.poll") -> None:
+    def _finalize_drained_adapters(
+        self, poller: "select.poll | ControllerPoller"
+    ) -> None:
         """Detach draining adapters no longer referenced by any request."""
         for adapter_id in list(self._draining):
             if self._adapter_in_use(adapter_id):

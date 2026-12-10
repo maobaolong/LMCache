@@ -29,7 +29,7 @@ logger = init_logger(__name__)
 
 _L1ConfigT = TypeVar("_L1ConfigT", bound="L1ManagerConfig")
 L1EvictionImplementation = Literal["python", "queued", "rust"]
-ControllerImplementation = Literal["python", "rust-state"]
+ControllerImplementation = Literal["python", "rust-state", "rust"]
 
 
 def _l1_number(
@@ -850,7 +850,7 @@ class StorageManagerConfig:
     """Select the scheduling state implementation for store and prefetch."""
 
     def __post_init__(self) -> None:
-        if self.controller_implementation not in ("python", "rust-state"):
+        if self.controller_implementation not in ("python", "rust-state", "rust"):
             raise ValueError("Unknown storage controller implementation")
         if not self.l1_manager_configs:
             self.l1_manager_configs = [self.l1_manager_config]
@@ -1210,9 +1210,10 @@ def add_storage_manager_args(
     )
     policy_group.add_argument(
         "--storage-controllers",
-        choices=("python", "rust-state"),
+        choices=("python", "rust-state", "rust"),
         default="python",
-        help="Use Python or Rust store/prefetch scheduling state. Default: python.",
+        help="Use Python, Rust state with Python polling, or Rust state and polling "
+        "for store and prefetch. Default: python.",
     )
     policy_group.add_argument(
         "--l2-prefetch-inflight-watermark",

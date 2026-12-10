@@ -394,7 +394,7 @@ def test_storage_manager_evicts_request_suffix_first(
         storage.close()
 
 
-@pytest.mark.parametrize("implementation", ["python", "rust-state"])
+@pytest.mark.parametrize("implementation", ["python", "rust-state", "rust"])
 @pytest.mark.parametrize("tagged", [False, True], ids=["legacy", "tagged"])
 def test_storage_controllers_round_trip_through_l2(
     implementation: str, tagged: bool
@@ -409,7 +409,11 @@ def test_storage_controllers_round_trip_through_l2(
         '{"type":"mock","max_size_gb":0.01,"mock_bandwidth_gb":10.0}',
     ]
     if tagged:
-        args.extend(["--l1-manager", json.dumps(_settings(size_gb=0.001))])
+        settings = _settings(
+            size_gb=64 * 4096 / (1 << 30),
+            implementation="rust" if implementation != "python" else "python",
+        )
+        args.extend(["--l1-manager", json.dumps(settings)])
     else:
         args.extend(["--l1-size-gb", "0.001"])
     if implementation != "python":
@@ -417,6 +421,11 @@ def test_storage_controllers_round_trip_through_l2(
     config = parse_args_to_config(parser.parse_args(args))
     storage = StorageManager(config)
     try:
+        adapter_config = config.l2_adapter_config.adapters[0]
+        if implementation == "rust":
+            storage.delete_l2_adapter(0)
+            assert storage.report_status()["num_l2_adapters"] == 0
+            assert storage.add_l2_adapter(adapter_config) != 0
         (l1,) = storage.l1_managers()
         key = ObjectKey(b"stored", "model", 0)
         reservations = storage.reserve_write([key], _LAYOUT)
@@ -446,6 +455,9 @@ def test_storage_controllers_round_trip_through_l2(
         status = storage.report_status()
         assert status["store_controller"]["implementation"] == implementation
         assert status["prefetch_controller"]["implementation"] == implementation
+        loop = "rust" if implementation == "rust" else "python"
+        assert status["store_controller"]["loop_implementation"] == loop
+        assert status["prefetch_controller"]["loop_implementation"] == loop
         storage.finish_read_prefetched([key], l1_owners=result.l1_owners)
     finally:
         storage.close()

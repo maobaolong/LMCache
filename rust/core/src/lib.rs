@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod controller_loop;
 mod controller_state;
 mod dram_l1;
 mod eviction;
 mod object_key_batch;
 mod object_key_identity;
 
+use controller_loop::ControllerPoller;
 use controller_state::{PrefetchQueue, StoreBudget};
 use dram_l1::{MemoryHandle, RustDramL1};
 use object_key_batch::ObjectKeyBatch;
@@ -19,5 +21,6 @@ fn _rust_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<MemoryHandle>()?;
     module.add_class::<RustDramL1>()?;
     module.add_class::<PrefetchQueue>()?;
-    module.add_class::<StoreBudget>()
+    module.add_class::<StoreBudget>()?;
+    module.add_class::<ControllerPoller>()
 }

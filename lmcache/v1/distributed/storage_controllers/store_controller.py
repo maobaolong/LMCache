@@ -31,6 +31,8 @@ from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     RemoveAdapterOp,
 )
 from lmcache.v1.distributed.storage_controllers.controller_state import (
+    ControllerPoller,
+    create_native_poller,
     create_store_budget,
 )
 from lmcache.v1.distributed.storage_controllers.store_policy import (
@@ -259,6 +261,7 @@ class StoreController(StorageControllerInterface):
     ) -> None:
         self._implementation = implementation
         self._budget = create_store_budget(implementation)
+        self._native_poller = create_native_poller(implementation)
         self._l1_manager = l1_manager
         self._eviction_config = eviction_config
         self._l2_adapters: dict[int, L2AdapterInterface] = {
@@ -371,6 +374,7 @@ class StoreController(StorageControllerInterface):
             "is_healthy": is_healthy,
             "thread_alive": is_healthy,
             "implementation": self._implementation,
+            "loop_implementation": "python" if self._native_poller is None else "rust",
             "pending_keys_count": self._listener.pending_count(),
             "in_flight_task_count": self._status_in_flight_count,
             "queued_keys_count": len(self._queued_keys),
@@ -482,7 +486,8 @@ class StoreController(StorageControllerInterface):
 
         Exits when the stop flag is set.
         """
-        poller = select.poll()
+        native_poller = self._native_poller
+        poller = select.poll() if native_poller is None else native_poller
 
         listener_efd = self._listener.get_event_fd()
         poller.register(listener_efd, select.POLLIN)
@@ -496,6 +501,8 @@ class StoreController(StorageControllerInterface):
             self._apply_pending_adapter_ops(poller)
 
             ready = poller.poll(STORE_LOOP_POLL_TIMEOUT_MS)
+            if self._stop_flag.is_set():
+                break
 
             signaled_adapters: dict[StorePhase, set[int]] = {
                 phase: set() for phase in StorePhase
@@ -505,10 +512,11 @@ class StoreController(StorageControllerInterface):
                     continue
 
                 # Consume the notifier value
-                try:
-                    consume_fd(fd)
-                except (OSError, BlockingIOError):
-                    pass
+                if native_poller is None:
+                    try:
+                        consume_fd(fd)
+                    except OSError:
+                        pass
 
                 try:
                     if fd != listener_efd:
@@ -561,7 +569,9 @@ class StoreController(StorageControllerInterface):
             except Exception:
                 logger.exception("Unexpected error retrying deferred L1 deletions")
 
-    def _apply_pending_adapter_ops(self, poller: "select.poll") -> None:
+    def _apply_pending_adapter_ops(
+        self, poller: "select.poll | ControllerPoller"
+    ) -> None:
         """Apply queued add/remove ops on the store loop thread."""
         with self._adapter_ops_lock:
             ops = self._pending_adapter_ops
@@ -596,7 +606,9 @@ class StoreController(StorageControllerInterface):
                 return True
         return False
 
-    def _finalize_drained_adapters(self, poller: "select.poll") -> None:
+    def _finalize_drained_adapters(
+        self, poller: "select.poll | ControllerPoller"
+    ) -> None:
         """Detach draining adapters that no longer have in-flight tasks."""
         for adapter_id in list(self._draining):
             if self._adapter_in_use(adapter_id):

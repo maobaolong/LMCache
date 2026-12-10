@@ -10,6 +10,7 @@ import threading
 from lmcache.v1.distributed.api import ObjectKey, PrefetchTaskSpec
 from lmcache.v1.distributed.config import ControllerImplementation
 from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.platform.event_notifier import HAS_EVENTFD
 
 _Request = tuple[int, PrefetchTaskSpec]
 _TaskId = tuple[int, int]
@@ -80,9 +81,10 @@ class _PythonPrefetchQueue:
 
     def clear(self) -> None:
         with self._lock:
-            self._submissions.clear()
-            self._normal.clear()
-            self._high.clear()
+            retired = self._submissions, self._normal, self._high
+            self._submissions, self._normal, self._high = [], deque(), deque()
+        # A payload may run a destructor that re-enters the controller.
+        del retired
 
 
 class StoreBudget(Protocol):
@@ -205,3 +207,32 @@ def create_prefetch_queue(implementation: ControllerImplementation) -> PrefetchQ
             "Rust controllers require the LMCache Rust extension"
         ) from exc
     return NativeQueue()
+
+
+class ControllerPoller(Protocol):
+    """Poll and consume controller notifier I/O in the native implementation."""
+
+    def register(self, fd: int, flags: int) -> None:
+        """Register a notifier before waiting for readiness."""
+
+    def unregister(self, fd: int) -> None:
+        """Remove a notifier before the adapter closes it."""
+
+    def poll(self, timeout_ms: int) -> list[tuple[int, int]]:
+        """Wait for readiness and drain the readable notifiers."""
+
+
+def create_native_poller(
+    implementation: ControllerImplementation,
+) -> ControllerPoller | None:
+    """Create the native poller only for the complete Rust scheduling mode."""
+    if implementation != "rust":
+        return None
+    try:
+        # First Party
+        from lmcache.v1.distributed._rust_core import ControllerPoller as NativePoller
+    except ImportError as exc:
+        raise RuntimeError(
+            "Rust controller polling requires the LMCache Rust extension"
+        ) from exc
+    return NativePoller(HAS_EVENTFD)
