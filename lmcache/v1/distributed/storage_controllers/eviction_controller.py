@@ -20,6 +20,7 @@ from lmcache.v1.distributed.internal_api import (
     EvictionAction,
     EvictionDestination,
     L1ManagerInterface,
+    L1PolicyBoundary,
 )
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.storage_controller import StorageControllerInterface
@@ -89,9 +90,10 @@ class L1EvictionController(EvictionController):
     """
     Eviction controller for L1 cache.
 
-    Uses an L1EvictionPolicy bridge to keep the eviction policy up-to-date
-    with L1 manager events, and periodically triggers eviction based on
-    L1 memory usage.
+    Triggers eviction based on L1 memory usage. Python policies receive
+    synchronous listener events or pull batches from the native manager.
+    A native policy selects and discards entries when this controller
+    signals memory pressure.
     """
 
     def __init__(
@@ -103,8 +105,15 @@ class L1EvictionController(EvictionController):
         self._eviction_config = eviction_config
         self._eviction_policy = CreateEvictionPolicy(eviction_config)
         self._l1_manager = l1_manager
-        self._listener = L1EvictionPolicy(self._eviction_policy)
-        self._l1_manager.register_listener(self._listener)
+        self._policy_boundary = (
+            l1_manager
+            if isinstance(l1_manager, L1PolicyBoundary)
+            and l1_manager.eviction_implementation != "python"
+            else None
+        )
+        self._policy_versions: dict[ObjectKey, int] = {}
+        if self._policy_boundary is None:
+            self._l1_manager.register_listener(L1EvictionPolicy(self._eviction_policy))
         self._event_bus = get_event_bus()
         self._last_extra_log = time.monotonic()
 
@@ -113,6 +122,11 @@ class L1EvictionController(EvictionController):
             "is_healthy": self._thread.is_alive(),
             "thread_alive": self._thread.is_alive(),
             "eviction_policy": self._eviction_config.eviction_policy,
+            "eviction_implementation": (
+                self._policy_boundary.eviction_implementation
+                if self._policy_boundary is not None
+                else "python"
+            ),
             "trigger_watermark": self._eviction_config.trigger_watermark,
             "eviction_ratio": self._eviction_config.eviction_ratio,
         }
@@ -166,6 +180,11 @@ class L1EvictionController(EvictionController):
             used_bytes, total_bytes = self._l1_manager.get_memory_usage()
             if self._eviction_config.extra_logging_enabled:
                 self._maybe_log_memory_usage(used_bytes, total_bytes)
+            if (
+                self._policy_boundary is not None
+                and self._policy_boundary.eviction_implementation == "queued"
+            ):
+                self._drain_policy_events(self._policy_boundary)
             usage = 0 if total_bytes == 0 else used_bytes / total_bytes
             if usage < watermark:
                 logger.debug(
@@ -181,21 +200,53 @@ class L1EvictionController(EvictionController):
                 usage,
                 watermark,
             )
-            actions = self._eviction_policy.get_eviction_actions(
-                eviction_ratio,
-                key_eligible_filter=self._l1_manager.is_key_evictable,
-            )
-            for action in actions:
-                self.execute_eviction_action(action)
+            if (
+                self._policy_boundary is not None
+                and self._policy_boundary.eviction_implementation == "rust"
+            ):
+                self._policy_boundary.evict_lru(eviction_ratio)
+            else:
+                actions = self._eviction_policy.get_eviction_actions(
+                    eviction_ratio,
+                    key_eligible_filter=self._l1_manager.is_key_evictable,
+                )
+                for action in actions:
+                    self.execute_eviction_action(action)
             self._publish_triggered(usage, watermark)
 
-    def execute_eviction_action(self, action: EvictionAction):
-        if action.destination == EvictionDestination.DISCARD:
-            self._l1_manager.delete(action.keys)
-        else:
+    def execute_eviction_action(self, action: EvictionAction) -> None:
+        if action.destination != EvictionDestination.DISCARD:
             logger.error("Unsupported eviction destination: %s", action.destination)
             logger.error("Treating it as DISCARD.")
+        if self._policy_boundary is None:
             self._l1_manager.delete(action.keys)
+        else:
+            self._policy_boundary.apply_eviction(
+                [
+                    (key, self._policy_versions[key])
+                    for key in action.keys
+                    if key in self._policy_versions
+                ]
+            )
+
+    def _drain_policy_events(self, boundary: L1PolicyBoundary) -> None:
+        for kind, entries in boundary.poll_policy_events():
+            keys = [key for key, _ in entries]
+            if kind == "snapshot":
+                self._eviction_policy = CreateEvictionPolicy(self._eviction_config)
+                self._policy_versions.clear()
+            elif kind == "reserved":
+                self._eviction_policy.on_keys_reserved(keys)
+            elif kind == "created":
+                self._eviction_policy.on_keys_created(keys)
+            elif kind == "touched":
+                self._eviction_policy.on_keys_touched(keys)
+            elif kind == "removed":
+                self._eviction_policy.on_keys_removed(keys)
+                for key in keys:
+                    self._policy_versions.pop(key, None)
+                continue
+            self._policy_versions.update(entries)
 
 
 class L2AdapterEvictionState:

@@ -168,3 +168,29 @@ adapter checks, hot-plug through the `/reconfigure/dax/l1/*` routes),
 controller with the `borrowing_mock` adapter), `test_runtime_adapters.py`
 (borrowers added and removed under a configured shadow) and
 `test_multi_l1_serving.py` (the `SHADOW` configuration).
+
+## Rust DRAM eviction policy boundary
+
+The DRAM JSON field `eviction_implementation` defaults to `python`, which
+keeps the existing synchronous policy listener. The two opt-in modes require
+the Rust DRAM pool. In `rust` mode the L1 eviction controller detects pressure
+on its existing tick and asks Rust to select and discard LRU entries in one
+call. The least recent eligible suffix key goes first within a request batch.
+
+In `queued` mode the controller drains ordered reservation, admission, touch,
+and removal batches on its existing tick, even below the memory watermark.
+One consumer per pool feeds the Python policy and submits a batch of discard
+commands carrying each selected key and its observed version. Under the index
+lock, Rust revalidates the version and live readers and writers. A command
+based on a superseded version has no effect.
+
+Pending events are bounded at 16,384 key records per pool. On overflow the
+consumer receives a reset marker and a replay of current keys in recency
+order, including whether each key is resident or staged. Python policy
+history is rebuilt from this inventory. Native LRU maintains its recency
+index without buffering events for Python.
+
+Both modes report completed deletions through the existing L1 observer and
+metrics path. Memory views keep their existing leases, including after a
+successful discard. L2 eviction and the store and prefetch policy paths
+continue through their existing interfaces.

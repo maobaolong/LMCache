@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod dram_l1;
+mod eviction;
 mod object_key_batch;
 mod object_key_identity;
 
