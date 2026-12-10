@@ -7,6 +7,12 @@ name: Build CPU Artifacts
 # 3.12. It is built against the torch version pinned in pyproject.toml.
 
 on:
+    workflow_dispatch:
+        inputs:
+            macos_only:
+                description: Skip Linux CPU validation
+                type: boolean
+                default: true
     workflow_call:
         inputs:
             macos_only:
