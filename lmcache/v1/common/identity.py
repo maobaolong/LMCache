@@ -58,8 +58,9 @@ def identity_tags_match(
 
 
 def _use_rust_equality(cls: type["ObjectKeyIdentity"]) -> type["ObjectKeyIdentity"]:
-    """Use Rust equality when both identities have native representations."""
+    """Reuse the native identity for equality and the Python-compatible hash."""
     dataclass_eq = cls.__eq__
+    dataclass_hash = cls.__hash__
 
     def __eq__(self: object, other: object) -> bool:
         if (
@@ -67,13 +68,21 @@ def _use_rust_equality(cls: type["ObjectKeyIdentity"]) -> type["ObjectKeyIdentit
             and type(self) is ObjectKeyIdentity
             and type(other) is ObjectKeyIdentity
         ):
-            left = getattr(self, "_IdentityStorage__rust_identity", None)
-            right = getattr(other, "_IdentityStorage__rust_identity", None)
+            left = self.native_handle()
+            right = other.native_handle()
             if left is not None and right is not None:
-                return left[0] == right[0]
+                return left == right
         return dataclass_eq(self, other)
 
+    def __hash__(self: object) -> int:
+        if type(self) is ObjectKeyIdentity:
+            native = self.native_handle()
+            if native is not None:
+                return hash(native)
+        return dataclass_hash(self)
+
     cls.__eq__ = __eq__  # type: ignore[method-assign]
+    cls.__hash__ = __hash__  # type: ignore[method-assign]
     return cls
 
 
@@ -190,20 +199,21 @@ class ObjectKeyIdentity(_IdentityStorage):
             or any(type(k) is not str or type(v) is not str for k, v in tags.items())
         ):
             return
-        native = _rust_core.ObjectKeyIdentity(
-            chunk_hash, rank, model, group, salt, dict(tags)
-        )
-        # Mixed comparisons need the original Python operands.
-        object.__setattr__(self, "_IdentityStorage__rust_identity", (native, fields))
+        native = _rust_core.ObjectKeyIdentity.from_fields(fields)
+        object.__setattr__(self, "_IdentityStorage__rust_identity", native)
         for name in _IDENTITY_FIELDS:
             object.__delattr__(self, name)
+
+    def native_handle(self) -> object | None:
+        """Return the native identity if it can be used by a Rust index."""
+        return getattr(self, "_IdentityStorage__rust_identity", None)
 
     def __getattr__(self, name: str) -> object:
         """Read the original Python fields after their slots are cleared."""
         if name in _IDENTITY_FIELDS:
-            storage = getattr(self, "_IdentityStorage__rust_identity", None)
-            if storage is not None:
-                return storage[1][_IDENTITY_FIELDS.index(name)]
+            native = self.native_handle()
+            if native is not None:
+                return getattr(native, name)
         raise AttributeError(name)
 
     def __getstate__(

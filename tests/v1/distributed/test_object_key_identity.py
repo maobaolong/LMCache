@@ -335,8 +335,15 @@ def test_python_identity_uses_exported_rust_identity(
     comparisons = 0
 
     class TracedIdentity:
-        def __init__(self, *args: object) -> None:
-            self.identity = native_identity(*args)
+        def __init__(self, fields: tuple[object, ...]) -> None:
+            self.identity = native_identity.from_fields(fields)
+
+        @classmethod
+        def from_fields(cls, fields: tuple[object, ...]) -> "TracedIdentity":
+            return cls(fields)
+
+        def __hash__(self) -> int:
+            return hash(self.identity)
 
         def __getattr__(self, name: str) -> object:
             return getattr(self.identity, name)
@@ -365,7 +372,7 @@ def test_python_identity_uses_exported_rust_identity(
 
 
 def test_native_identity_retains_only_rust_storage() -> None:
-    pytest.importorskip("lmcache.v1.common._rust_core")
+    native = pytest.importorskip("lmcache.v1.common._rust_core")
     identity = ObjectKeyIdentity(
         b"chunk", 2**80, "model\ud800", 3, "salt", {"tenant": "a"}
     )
@@ -378,6 +385,7 @@ def test_native_identity_retains_only_rust_storage() -> None:
         "tags": {"tenant": "a"},
     }
     for instance in (identity, pickle.loads(pickle.dumps(identity))):
+        assert type(instance.native_handle()) is native.ObjectKeyIdentity
         for field_name, value in values.items():
             assert getattr(instance, field_name) == value
             # Inspect storage without invoking the public attribute fallback.
@@ -402,7 +410,7 @@ def test_identity_pickle_uses_same_state_with_and_without_rust(
 
     restored = pickle.loads(pickle.dumps(python_identity))
     assert restored == identity
-    backing, _ = restored._IdentityStorage__rust_identity
+    backing = restored.native_handle()
     assert type(backing) is native.ObjectKeyIdentity
 
 

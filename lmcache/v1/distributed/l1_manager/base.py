@@ -27,6 +27,7 @@ from lmcache.v1.distributed.internal_api import (
     L1ObjectMeta,
     L1OperationResult,
 )
+from lmcache.v1.distributed.l1_manager.resident_index import ResidentIndex
 from lmcache.v1.distributed.memory_manager import L1MemoryManagerProtocol
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
@@ -220,7 +221,8 @@ class BaseL1Manager(L1ManagerInterface):
         self._lock = threading.Lock()
 
         # Resident objects: readable, never write-locked.
-        self._objects: dict[ObjectKey, L1ObjectState] = {}
+        self._objects: dict[ObjectKey, L1ObjectState] | ResidentIndex[L1ObjectState]
+        self._objects = ResidentIndex() if ResidentIndex.supported() else {}
         # Staging objects: key -> writer tag -> write-locked object that is
         # invisible to readers until it is admitted by finish_write.
         self._staging: dict[ObjectKey, dict[str, L1ObjectState]] = {}
@@ -351,8 +353,13 @@ class BaseL1Manager(L1ManagerInterface):
         total = validate_read_locks(read_locks)
         ret: dict[ObjectKey, L1OperationResult] = {}
         successful_keys: list[ObjectKey] = []
-        for key in keys:
-            entry = self._objects.get(key, None)
+        objects = self._objects
+        entries = (
+            objects.lookup_many(keys)
+            if isinstance(objects, ResidentIndex)
+            else map(objects.get, keys)
+        )
+        for key, entry in zip(keys, entries, strict=True):
             if entry is None:
                 ret[key] = (L1Error.KEY_NOT_EXIST, None)
                 continue
