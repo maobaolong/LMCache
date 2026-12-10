@@ -5,27 +5,39 @@
 # Standard
 from argparse import ArgumentParser
 from collections.abc import Callable
+from functools import partial
 from statistics import median
 from time import perf_counter_ns
+import gc
 import json
+import logging
 
 # Third Party
 import torch
 
 # First Party
 from lmcache.v1.distributed._rust_core import ObjectKeyBatch, RustDramL1
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
+    MemoryLayoutDesc,
+    ObjectKey,
+    PrefetchTaskSpec,
+)
 from lmcache.v1.distributed.config import (
     DRAML1ManagerConfig,
+    EvictionConfig,
     L1ManagerConfig,
     L1MemoryManagerConfig,
+    StorageManagerConfig,
 )
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.l1_manager import DramL1Manager, create_l1_manager
+from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 
 
 def sample(operation: Callable[[], None], iterations: int) -> list[float]:
     """Time repeated calls in microseconds after warming up the operation."""
+    gc.collect()
     for _ in range(50):
         operation()
     samples = []
@@ -49,6 +61,7 @@ def report_hits(
         "resident": len(keys),
         "batch": batch_size,
         "path": path,
+        "gc_enabled": gc.isenabled(),
     }
     samples: dict[str, list[float]] = {"python": [], "rust": []}
     operations = (("python", python_hit), ("rust", rust_hit))
@@ -111,28 +124,100 @@ def benchmark_managers(
         python.close()
 
 
+def benchmark_storage(
+    keys: list[ObjectKey],
+    memory: L1MemoryManagerConfig,
+    layout: MemoryLayoutDesc,
+    iterations: int,
+) -> None:
+    """Measure L1 prefetch hits, tensor access and release via StorageManager."""
+    eviction = EvictionConfig("noop", trigger_watermark=1.0)
+    managers: list[StorageManager] = []
+    log_level = logging.root.manager.disable
+    logging.disable(logging.INFO)
+    try:
+        for implementation in ("python", "rust"):
+            config = DRAML1ManagerConfig(
+                memory, implementation="rust" if implementation == "rust" else "python"
+            )
+            storage = StorageManager(StorageManagerConfig(config, eviction))
+            managers.append(storage)
+            for begin in range(0, len(keys), 256):
+                group = keys[begin : begin + 256]
+                reservations = storage.reserve_write(group, layout)
+                if len(reservations) != len(group):
+                    raise RuntimeError("StorageManager could not seed the cache")
+                for obj in reservations.values():
+                    tensor = obj.raw_tensor
+                    if tensor is None:
+                        raise RuntimeError("Expected a tensor-backed reservation")
+                    tensor.zero_()
+                storage.finish_write(group, l1_owners_of(reservations))
+
+        def hit(storage: StorageManager, spec: PrefetchTaskSpec) -> None:
+            group = spec.key_groups[0].keys
+            task = storage.submit_prefetch_task(spec)
+            result = storage.query_prefetch_status(task)
+            if result is None or result.l1_hit_count != len(group):
+                raise RuntimeError("StorageManager L1 probe missed")
+            with storage.read_prefetched_results(group, result.l1_owners) as objects:
+                if objects is None or len(objects) != len(group):
+                    raise RuntimeError("Expected every reserved memory object")
+                for obj in objects:
+                    tensor = obj.raw_tensor
+                    if tensor is None or tensor.data_ptr() == 0:
+                        raise RuntimeError("Expected a valid tensor view")
+            storage.finish_read_prefetched(group, l1_owners=result.l1_owners)
+
+        for size in (1, 16, 128, 1024):
+            spec = PrefetchTaskSpec(
+                key_groups=[GroupedObjectKeys(keys[:size], 0, layout)],
+                allowed_l2_memory_tags=frozenset(),
+            )
+            report_hits(
+                keys,
+                size,
+                iterations,
+                partial(hit, managers[0], spec),
+                partial(hit, managers[1], spec),
+                "storage_manager",
+            )
+    finally:
+        for storage in reversed(managers):
+            storage.close()
+        logging.disable(log_level)
+
+
 def main() -> None:
     """Seed both arenas and measure batches of L1 hits."""
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--resident", type=int, default=4096)
     parser.add_argument("--iterations", type=int, default=250)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--through-manager",
         action="store_true",
         help="Use both configured L1 managers with the same Python keys.",
     )
+    mode.add_argument(
+        "--through-storage-manager",
+        action="store_true",
+        help="Measure prefetch hits and retrieval through StorageManager.",
+    )
     args = parser.parse_args()
     if args.resident < 1024 or args.iterations < 1:
         parser.error("use at least 1024 resident objects and one iteration")
+    gc.enable()
 
     allocation = 4096
     capacity = allocation * args.resident
     layout = MemoryLayoutDesc([torch.Size([allocation])], [torch.uint8])
     hashes = [index.to_bytes(8, "big") for index in range(args.resident)]
     keys = [ObjectKey(chunk_hash, "bench", 0) for chunk_hash in hashes]
-    if args.through_manager:
+    if args.through_manager or args.through_storage_manager:
         memory = L1MemoryManagerConfig(capacity, use_lazy=False, shm_name="")
-        benchmark_managers(keys, memory, layout, args.iterations)
+        benchmark = benchmark_managers if args.through_manager else benchmark_storage
+        benchmark(keys, memory, layout, args.iterations)
         return
     rust_keys = ObjectKeyBatch(hashes, [0], "bench")
     python_l1 = DramL1Manager(

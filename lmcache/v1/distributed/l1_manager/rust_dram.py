@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 import torch
 
 # First Party
+from lmcache.v1.common.frozen_dict import FrozenDict
+from lmcache.v1.common.identity import ObjectKeyIdentity
 from lmcache.v1.distributed.api import (
     L1BackendType,
     MemoryLayoutDesc,
@@ -26,6 +28,7 @@ from lmcache.v1.distributed.internal_api import (
     L1MemoryDesc,
     L1ObjectMeta,
     L1OperationResult,
+    L1PrefetchProbe,
 )
 from lmcache.v1.distributed.l1_manager.base import (
     BaseL1Manager,
@@ -102,7 +105,7 @@ class _RustMemoryObj(TensorMemoryObj):
         return memoryview(self._exporter)[: self.get_size()]
 
 
-class RustDramL1Manager(L1ManagerInterface):
+class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe):
     """Use the Rust state machine with the existing Python L1 interface.
 
     Only staging buffers need a Python table for write completion and pin
@@ -167,7 +170,60 @@ class RustDramL1Manager(L1ManagerInterface):
         self._listeners.remove(listener)
 
     def _batch(self, keys: Iterable[ObjectKey]) -> "ObjectKeyBatch":
-        return self._batch_type.from_identities([key.identity for key in keys])
+        identities = [key.identity for key in keys]
+        if identities and self._can_pack(identities):
+            first = identities[0]
+            return self._batch_type(
+                [identity.chunk_hash for identity in identities],
+                [first.kv_rank],
+                first.model_name,
+                first.object_group_id,
+                first.cache_salt,
+                first.tags,
+            )
+        return self._batch_type.from_identities(identities)
+
+    @staticmethod
+    def _can_pack(identities: list[ObjectKeyIdentity]) -> bool:
+        """Recognize rows whose keys share one validated identity context."""
+        first = identities[0]
+        tags = first.tags
+        if type(first) is not ObjectKeyIdentity or type(tags) is not FrozenDict:
+            return False
+        if any(type(k) is not str or type(v) is not str for k, v in tags.items()):
+            return False
+        model, rank, group, salt = (
+            first.model_name,
+            first.kv_rank,
+            first.object_group_id,
+            first.cache_salt,
+        )
+        for identity in identities:
+            if (
+                type(identity) is not ObjectKeyIdentity
+                or identity.model_name is not model
+                or identity.kv_rank is not rank
+                or identity.object_group_id is not group
+                or identity.cache_salt is not salt
+            ):
+                return False
+            other_tags = identity.tags
+            if other_tags is tags:
+                continue
+            if type(other_tags) is not FrozenDict:
+                return False
+            # Compare only plain strings so user-defined equality cannot
+            # collapse distinct serialized tag values into one context.
+            if tags or other_tags:
+                if (
+                    any(
+                        type(k) is not str or type(v) is not str
+                        for k, v in other_tags.items()
+                    )
+                    or tags != other_tags
+                ):
+                    return False
+        return True
 
     def _memory_obj(self, handle: "MemoryHandle") -> _RustMemoryObj:
         if self._pool is None:
@@ -218,6 +274,19 @@ class RustDramL1Manager(L1ManagerInterface):
 
     def _report_read_reserved(self, keys: list[ObjectKey]) -> None:
         self._notify("on_l1_keys_reserved_read", EventType.L1_READ_RESERVED, keys)
+
+    @l1_mgr_synchronized
+    def reserve_prefetch_hits(
+        self, keys: list[ObjectKey], read_locks: int
+    ) -> list[bool]:
+        """Reserve and account for prefetch hits using a single native batch."""
+        hits = self._core.reserve_prefetch_hits(
+            self._batch(keys), validate_read_locks(read_locks)
+        )
+        self._report_read_reserved(
+            [key for key, hit in zip(keys, hits, strict=True) if hit]
+        )
+        return hits
 
     @l1_mgr_synchronized
     def reserve_read(

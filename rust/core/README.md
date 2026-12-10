@@ -77,6 +77,12 @@ supports fixed-size private DRAM pools. It rejects lazy allocation, shared
 memory, hugepages, and mlock. Eviction, store and prefetch policies and L2
 adapters continue to use the Python L1 interface.
 
+For an L1 prefetch hit, Rust takes the read locks and accounts for them
+using one native batch. The controller receives the hit positions, and the
+read path creates the Python buffer views when it retrieves the data.
+Grouped keys that share one identity context use a packed batch. Heterogeneous
+keys retain the per-identity conversion.
+
 Run the metadata-only hit comparison on an installed CPU wheel with the
 Rust extension enabled and built in release mode.
 
@@ -86,3 +92,8 @@ python benchmarks/microbenchmark/rust_dram_l1_benchmark.py --resident 4096 --ite
 
 Each sample includes read reservation, Python result conversion and release.
 It excludes construction of request keys, payload copies, and server RPCs.
+
+Pass `--through-manager` to compare the configured L1 read reservation and
+release APIs, or `--through-storage-manager` to compare the L1-hit prefetch,
+tensor view access and release path. Both modes include Python/Rust boundary
+work and run with automatic Python garbage collection enabled.

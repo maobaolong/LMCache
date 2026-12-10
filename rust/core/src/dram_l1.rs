@@ -257,7 +257,7 @@ impl Resident {
         }
     }
 
-    fn reserve(&mut self, now: Instant, ttl: Duration, count: usize) -> MemoryHandle {
+    fn lock_read(&mut self, now: Instant, ttl: Duration, count: usize) {
         if !self.is_locked(now) {
             self.readers = 0;
             self.epoch += 1;
@@ -265,7 +265,6 @@ impl Resident {
         }
         self.readers += count;
         self.deadline = now + ttl;
-        self.read_handle(count)
     }
 
     fn finish(&mut self, handle: Option<&MemoryHandle>, now: Instant, count: usize) -> Code {
@@ -593,10 +592,8 @@ impl RustDramL1 {
                     }
                     // Successful admission leaves this key resident under the same guard.
                     let resident = state.resident.get_mut(&key).expect("committed resident");
-                    (
-                        Code::Success as u32,
-                        Some(resident.reserve(now, self.read_ttl, count)),
-                    )
+                    resident.lock_read(now, self.read_ttl, count);
+                    (Code::Success as u32, Some(resident.read_handle(count)))
                 })
                 .collect()
         }))
@@ -630,13 +627,44 @@ impl RustDramL1 {
                 .keys()
                 .map(|key| {
                     if let Some(entry) = state.resident.get_mut(&key) {
-                        (
-                            Code::Success as u32,
-                            Some(entry.reserve(now, self.read_ttl, count)),
-                        )
+                        entry.lock_read(now, self.read_ttl, count);
+                        (Code::Success as u32, Some(entry.read_handle(count)))
                     } else {
                         outcome(Code::Missing)
                     }
+                })
+                .collect()
+        })
+    }
+
+    /// Acquire and track the prefetch locks without exporting memory handles.
+    fn reserve_prefetch_hits(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        read_locks: usize,
+    ) -> Vec<bool> {
+        let count = read_locks.clamp(1, 128);
+        py.detach(|| {
+            let mut state = self.state.lock().unwrap();
+            let Index {
+                resident,
+                prefetch_locks,
+                ..
+            } = &mut *state;
+            let now = Instant::now();
+            batch
+                .keys()
+                .map(|key| {
+                    let Some(entry) = resident.get_mut(&key) else {
+                        return false;
+                    };
+                    entry.lock_read(now, self.read_ttl, count);
+                    entry.prefetched = true;
+                    if !prefetch_locks.contains_key(&key) {
+                        prefetch_locks.insert(key.into_owned(), ());
+                    }
+                    true
                 })
                 .collect()
         })

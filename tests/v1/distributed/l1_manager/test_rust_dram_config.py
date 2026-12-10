@@ -42,7 +42,9 @@ def _settings(**options: object) -> dict[str, object]:
 
 
 @pytest.mark.parametrize("implementation", [None, "python", "rust"])
-def test_config_selects_l1_used_by_storage_manager(implementation: str | None) -> None:
+def test_config_selects_l1_used_by_storage_manager(
+    implementation: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     if implementation == "rust":
         pytest.importorskip("lmcache.v1.distributed._rust_core")
     parser = get_arg_parser()
@@ -70,16 +72,23 @@ def test_config_selects_l1_used_by_storage_manager(implementation: str | None) -
             tensor.fill_(value)
         owners = l1_owners_of(reservations)
         storage.finish_write([key, other], owners)
-        task = storage.submit_prefetch_task(
-            PrefetchTaskSpec(
-                key_groups=[
-                    GroupedObjectKeys([key], 0, _LAYOUT, num_kv_readers=2),
-                    GroupedObjectKeys([other], 1, _LAYOUT, num_kv_readers=2),
-                ],
-                allowed_l2_memory_tags=frozenset(),
+        with monkeypatch.context() as probe:
+            if isinstance(l1, RustDramL1Manager):
+
+                def unexpected_materialization(*args: object) -> None:
+                    pytest.fail("The prefetch hit probe must only take read locks")
+
+                probe.setattr(l1, "_memory_obj", unexpected_materialization)
+            task = storage.submit_prefetch_task(
+                PrefetchTaskSpec(
+                    key_groups=[
+                        GroupedObjectKeys([key], 0, _LAYOUT, num_kv_readers=2),
+                        GroupedObjectKeys([other], 1, _LAYOUT, num_kv_readers=2),
+                    ],
+                    allowed_l2_memory_tags=frozenset(),
+                )
             )
-        )
-        result = storage.query_prefetch_status(task)
+            result = storage.query_prefetch_status(task)
         assert result is not None and result.l1_hit_count == 2
         assert result.l1_owners == owners
         assert l1.get_prefetch_locked_bytes() == 16
@@ -97,13 +106,66 @@ def test_config_selects_l1_used_by_storage_manager(implementation: str | None) -
         storage.close()
 
 
-def test_rust_retained_views_prevent_reuse_and_survive_pool_close() -> None:
+def test_rust_prefetch_preserves_batch_order_and_key_isolation() -> None:
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
+    l1 = create_l1_manager(
+        DRAML1ManagerConfig.from_dict(
+            _settings(implementation="rust", size_gb=8192 / (1 << 30)),
+            EvictionConfig("noop"),
+        )
+    )
+    assert isinstance(l1, RustDramL1Manager)
+    tags = {"lmcache.tag.test": "a"}
+    first = ObjectKey(b"one", "model", 0, cache_salt="scope", tags=tags)
+    last = ObjectKey(b"last", "model", 0, cache_salt="scope", tags=tags)
+    miss = ObjectKey(b"miss", "model", 0, cache_salt="scope", tags=tags)
+    isolated = ObjectKey(b"one", "model", 0, cache_salt="other", tags=tags)
+    tagged = ObjectKey(
+        b"one", "model", 0, cache_salt="scope", tags={"lmcache.tag.test": "b"}
+    )
+    keys = [first, last]
+    try:
+        reserved = l1.reserve_write(keys, [False, False], _LAYOUT)
+        assert all(code == L1Error.SUCCESS for code, _ in reserved.values())
+        assert l1.finish_write(keys) == dict.fromkeys(keys, L1Error.SUCCESS)
+
+        # One packed row, including a duplicate and a miss.
+        assert l1.reserve_prefetch_hits([last, miss, first, last], 2) == [
+            True,
+            False,
+            True,
+            True,
+        ]
+        assert l1.get_prefetch_locked_bytes() == 16
+        assert l1.finish_read(keys, 2) == dict.fromkeys(keys, L1Error.SUCCESS)
+        assert l1.is_key_evictable(first)
+        assert not l1.is_key_evictable(last)
+        assert l1.finish_read([last], 2) == {last: L1Error.SUCCESS}
+        assert l1.get_prefetch_locked_bytes() == 0
+
+        # The same chunk hash may occur under different salts or tags.
+        assert l1.reserve_prefetch_hits([isolated, first, tagged], 1) == [
+            False,
+            True,
+            False,
+        ]
+        assert l1.finish_read([first]) == {first: L1Error.SUCCESS}
+        assert l1.get_prefetch_locked_bytes() == 0
+    finally:
+        l1.close()
+
+
+@pytest.mark.parametrize("prefetch_probe", [False, True])
+def test_rust_retained_views_prevent_reuse_and_survive_pool_close(
+    prefetch_probe: bool,
+) -> None:
     pytest.importorskip("lmcache.v1.distributed._rust_core")
     l1 = create_l1_manager(
         DRAML1ManagerConfig.from_dict(
             _settings(implementation="rust"), EvictionConfig("noop")
         )
     )
+    assert isinstance(l1, RustDramL1Manager)
     key = ObjectKey(b"one", "model", 0)
     next_key = ObjectKey(b"two", "model", 0)
     try:
@@ -114,7 +176,12 @@ def test_rust_retained_views_prevent_reuse_and_survive_pool_close() -> None:
         raw.fill_(42)
         writer.set_used_size(4)
         del writer, raw
-        error, obj = l1.finish_write_and_reserve_read([key], 2, "prefetch")[key]
+        if prefetch_probe:
+            assert l1.finish_write([key], "prefetch") == {key: L1Error.SUCCESS}
+            assert l1.reserve_prefetch_hits([key], 2) == [True]
+            error, obj = l1.unsafe_read([key])[key]
+        else:
+            error, obj = l1.finish_write_and_reserve_read([key], 2, "prefetch")[key]
         assert error == L1Error.SUCCESS and obj is not None
         buf = obj.byte_array
         tensor = obj.raw_tensor
