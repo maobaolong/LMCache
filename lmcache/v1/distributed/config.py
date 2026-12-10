@@ -28,6 +28,7 @@ from lmcache.v1.platform import current_device_spec
 logger = init_logger(__name__)
 
 _L1ConfigT = TypeVar("_L1ConfigT", bound="L1ManagerConfig")
+L1EvictionImplementation = Literal["python", "queued", "rust"]
 
 
 def _l1_number(
@@ -511,6 +512,7 @@ class DRAML1ManagerConfig(L1ManagerConfig):
     """DRAM configuration parsed from a tagged --l1-manager JSON object."""
 
     implementation: Literal["python", "rust"] = "python"
+    eviction_implementation: L1EvictionImplementation = "python"
 
     @staticmethod
     def _validate_rust_pool(
@@ -559,12 +561,16 @@ class DRAML1ManagerConfig(L1ManagerConfig):
                 "use_hugepages",
                 "mlock",
                 "implementation",
+                "eviction_implementation",
             },
         )
         implementation = values.get("implementation", "python")
         if implementation != "python" and implementation != "rust":
             raise ValueError("DRAM implementation must be 'python' or 'rust'")
         config.implementation = "rust" if implementation == "rust" else "python"
+        config.eviction_implementation = cast(
+            L1EvictionImplementation, values.get("eviction_implementation", "python")
+        )
         use_lazy = _l1_bool(values, "use_lazy", implementation == "python")
         hugepages = _l1_bool(values, "use_hugepages", False)
         shm_name = values.get("shm_name", "")
@@ -585,10 +591,12 @@ class DRAML1ManagerConfig(L1ManagerConfig):
         )
         if hugepages:
             _check_hugepage_availability(config.memory_config.size_in_bytes)
+        config._validate_eviction_implementation()
         return config
 
     def validate_implementation(self) -> None:
-        """Check the pool options supported by the selected implementation."""
+        """Check that the DRAM pool and eviction implementations are compatible."""
+        self._validate_eviction_implementation()
         if self.implementation == "python":
             return
         if self.implementation != "rust":
@@ -599,6 +607,19 @@ class DRAML1ManagerConfig(L1ManagerConfig):
         self._validate_rust_pool(
             memory.use_lazy, memory.shm_name, memory.use_hugepages, memory.mlock
         )
+
+    def _validate_eviction_implementation(self) -> None:
+        mode = self.eviction_implementation
+        if mode not in ("python", "queued", "rust"):
+            raise ValueError("eviction_implementation must be python, queued or rust")
+        if mode != "python" and self.implementation != "rust":
+            raise ValueError("Native eviction state requires a Rust DRAM pool")
+        if mode == "rust" and (
+            self.eviction is None or self.eviction.eviction_policy != "LRU"
+        ):
+            raise ValueError(
+                "Rust eviction implementation requires eviction_policy LRU"
+            )
 
 
 @dataclass

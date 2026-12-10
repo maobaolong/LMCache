@@ -62,7 +62,9 @@ impl ObjectKeyBatch {
         self.len as usize
     }
 
-    pub(super) fn keys(&self) -> impl ExactSizeIterator<Item = ObjectKeyRef<'_>> {
+    pub(super) fn keys(
+        &self,
+    ) -> impl ExactSizeIterator<Item = ObjectKeyRef<'_>> + DoubleEndedIterator {
         (0..self.len()).map(|index| self.key_at(index))
     }
 

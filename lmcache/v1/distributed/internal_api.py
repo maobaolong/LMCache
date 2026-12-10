@@ -21,7 +21,7 @@ from lmcache.v1.memory_management import MemoryObj
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.distributed.config import L1ManagerConfig
+    from lmcache.v1.distributed.config import L1EvictionImplementation, L1ManagerConfig
 
 L1OperationResult = tuple[L1Error, "MemoryObj | None"]
 
@@ -264,6 +264,36 @@ class L1PrefetchProbe(Protocol):
         self, keys: list[ObjectKey], read_locks: int
     ) -> list[int]:
         """Acquire and track read locks, returning hit positions in input order."""
+        ...
+
+
+L1PolicyEvent = tuple[str, list[tuple[ObjectKey, int]]]
+
+
+@runtime_checkable
+class L1PolicyBoundary(Protocol):
+    """Optional pull-based policy interface for L1 eviction."""
+
+    @property
+    def eviction_implementation(self) -> "L1EvictionImplementation":
+        """Identify the configured eviction implementation."""
+        ...
+
+    def poll_policy_events(self) -> list[L1PolicyEvent]:
+        """Drain ordered reserved, created, touched and removed batches.
+
+        Each key carries a version to use in a discard command. A snapshot
+        marker after overflow resets policy state before the replay batches.
+        A single consumer owns the event stream for each L1.
+        """
+        ...
+
+    def apply_eviction(self, commands: list[tuple[ObjectKey, int]]) -> None:
+        """Discard current, unlocked versions from a Python policy's batch."""
+        ...
+
+    def evict_lru(self, ratio: float) -> None:
+        """Run the built-in native LRU policy for the given key fraction."""
         ...
 
 

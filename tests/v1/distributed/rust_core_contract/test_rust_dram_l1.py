@@ -121,3 +121,74 @@ def test_admission_reserves_the_winning_resident_before_returning() -> None:
     assert l1.delete(batch) == [L1Error.KEY_IS_LOCKED.value]
     assert l1.finish_read(batch, [reader]) == [L1Error.SUCCESS.value]
     assert l1.delete(batch) == [L1Error.SUCCESS.value]
+
+
+def test_queued_eviction_rejects_stale_and_locked_commands() -> None:
+    l1 = native.RustDramL1(32, alignment=8, eviction="queued")
+    batch = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    handles = [handle for _, handle in l1.reserve_write(batch, 1, [False, False])]
+    for handle in handles:
+        handle.write(b"x")
+    l1.finish_write(batch, handles)
+    (created,) = [
+        events for kind, events in l1.poll_policy_events() if kind == "created"
+    ]
+    versions = [version for _, version in created]
+
+    _, reader = l1.reserve_read(batch[1:])[0]
+    l1.touch_policy_keys(batch[:1])
+    assert l1.apply_eviction(batch, versions) == []
+    l1.finish_read(batch[1:], [reader])
+
+    ((_, touched),) = l1.poll_policy_events()
+    assert len(l1.apply_eviction(batch[:1], [touched[0][1]])) == 1
+    _, replacement = l1.reserve_write(batch[:1], 1, [False])[0]
+    replacement.write(b"y")
+    l1.finish_write(batch[:1], [replacement])
+    assert l1.apply_eviction(batch[:1], [touched[0][1]]) == []
+    assert l1.residents(batch) == [1, 1]
+
+
+def test_queued_snapshot_preserves_staging_and_latest_versions() -> None:
+    l1 = native.RustDramL1(32, alignment=8, eviction="queued")
+    batch = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    handles = [handle for _, handle in l1.reserve_write(batch, 1, [False, False])]
+    handles[0].write(b"x")
+    l1.finish_write(batch[:1], handles[:1])
+    l1.poll_policy_events()
+
+    duplicate = native.ObjectKeyBatch([b"a", b"a"], [0], "model")
+    l1.touch_policy_keys(duplicate)
+    ((kind, touched),) = l1.poll_policy_events()
+    assert kind == "touched"
+    assert len({version for _, version in touched}) == 1
+
+    l1.touch_policy_keys(native.ObjectKeyBatch([b"a"] * 16_385, [0], "model"))
+    marker, reserved, created = l1.poll_policy_events()
+    assert marker == ("snapshot", [])
+    assert reserved[0] == "reserved"
+    assert [key.chunk_hash for key, _ in reserved[1]] == [b"b"]
+    assert created[0] == "created"
+    assert [key.chunk_hash for key, _ in created[1]] == [b"a"]
+    assert l1.poll_policy_events() == []
+
+
+@pytest.mark.parametrize("mode", ["queued", "rust"])
+def test_policy_reaps_expired_staging_without_deleting_a_live_read(mode: str) -> None:
+    l1 = native.RustDramL1(32, alignment=8, write_ttl_ms=80, eviction=mode)
+    key = native.ObjectKeyBatch([b"key"], [0], "model")
+    _, writer = l1.reserve_write(key, 1, [False])[0]
+    writer.write(b"x")
+    assert l1.finish_write(key, [writer]) == [L1Error.SUCCESS.value]
+    _, reader = l1.reserve_read(key)[0]
+    _, staging = l1.reserve_write(key, 1, [False], tag="other", allow_resident=True)[0]
+    time.sleep(0.1)
+    if mode == "queued":
+        _, events = l1.poll_policy_events()[-1]
+        l1.apply_eviction(key, [events[0][1]])
+    else:
+        l1.evict_lru(1.0)
+    assert not staging.writer_is_active()
+    assert l1.staging_bytes() == 0
+    assert reader.read() == b"x"
+    assert l1.residents(key) == [1]

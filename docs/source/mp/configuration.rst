@@ -472,6 +472,13 @@ requires a wheel with the Rust core extension or a source build using
 Rust DRAM does not support lazy allocation, shared memory, hugepages, or
 ``mlock``.
 
+A Rust DRAM pool also accepts ``"eviction_implementation": "rust"`` for
+native LRU. This requires the pool's effective eviction policy to be
+``LRU``. Use ``"queued"`` to drive the selected Python eviction policy
+from native event batches, or leave the default ``"python"`` for
+synchronous policy events. All three use the same watermark and eviction
+ratio. The choice is local to that L1 pool.
+
 .. list-table::
    :header-rows: 1
    :widths: 30 15 55

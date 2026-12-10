@@ -36,8 +36,10 @@ def create_l1_manager(config: L1ManagerConfig) -> L1ManagerInterface:
     """
     if isinstance(config, ShadowL1ManagerConfig):
         return ShadowL1Manager(config)
-    if isinstance(config, DRAML1ManagerConfig) and config.implementation != "python":
-        return RustDramL1Manager(config)
+    if isinstance(config, DRAML1ManagerConfig):
+        if config.implementation != "python":
+            return RustDramL1Manager(config)
+        config.validate_implementation()
     if config.gds_l1_config is not None:
         if config.memory_config.devdax_path:
             raise ValueError("GDS and Device-DAX require separate L1 managers")
