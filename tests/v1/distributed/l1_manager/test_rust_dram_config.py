@@ -394,10 +394,19 @@ def test_storage_manager_evicts_request_suffix_first(
         storage.close()
 
 
-@pytest.mark.parametrize("implementation", ["python", "rust-state", "rust"])
-@pytest.mark.parametrize("tagged", [False, True], ids=["legacy", "tagged"])
+@pytest.mark.parametrize(
+    ("implementation", "tagged", "storage_implementation"),
+    [
+        pytest.param(
+            mode, tagged, "python", id=f"{mode}-{'tagged' if tagged else 'legacy'}"
+        )
+        for mode in ("python", "rust-state", "rust")
+        for tagged in (False, True)
+    ]
+    + [pytest.param("rust", True, "rust", id="native-orchestration")],
+)
 def test_storage_controllers_round_trip_through_l2(
-    implementation: str, tagged: bool
+    implementation: str, tagged: bool, storage_implementation: str
 ) -> None:
     if implementation != "python":
         pytest.importorskip("lmcache.v1.distributed._rust_core")
@@ -418,6 +427,8 @@ def test_storage_controllers_round_trip_through_l2(
         args.extend(["--l1-size-gb", "0.001"])
     if implementation != "python":
         args.extend(["--storage-controllers", implementation])
+    if storage_implementation != "python":
+        args.extend(["--storage-manager", storage_implementation])
     config = parse_args_to_config(parser.parse_args(args))
     storage = StorageManager(config)
     try:
@@ -453,6 +464,7 @@ def test_storage_controllers_round_trip_through_l2(
         assert result is not None
         assert result.l1_hit_count == 0 and result.l2_hit_count == 1
         status = storage.report_status()
+        assert status["implementation"] == storage_implementation
         assert status["store_controller"]["implementation"] == implementation
         assert status["prefetch_controller"]["implementation"] == implementation
         loop = "rust" if implementation == "rust" else "python"
