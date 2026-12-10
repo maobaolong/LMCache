@@ -4,8 +4,10 @@
 
 # Standard
 from argparse import ArgumentParser
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from functools import partial
+from itertools import cycle
 from statistics import median
 from time import perf_counter_ns
 import gc
@@ -31,6 +33,7 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l1_manager import DramL1Manager, create_l1_manager
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 
@@ -52,20 +55,21 @@ def report_hits(
     keys: list[ObjectKey],
     batch_size: int,
     iterations: int,
-    python_hit: Callable[[], None],
-    rust_hit: Callable[[], None],
+    operations: dict[str, Callable[[], None]],
     path: str,
+    rotating: bool = False,
 ) -> None:
     """Measure identical hit batches in both orders and print their timings."""
     result: dict[str, int | float | str] = {
         "resident": len(keys),
         "batch": batch_size,
         "path": path,
+        "rotating": rotating,
         "gc_enabled": gc.isenabled(),
     }
-    samples: dict[str, list[float]] = {"python": [], "rust": []}
-    operations = (("python", python_hit), ("rust", rust_hit))
-    for order in (operations, operations[::-1]):
+    samples: dict[str, list[float]] = {name: [] for name in operations}
+    items = tuple(operations.items())
+    for order in (items, items[::-1]):
         for name, op in order:
             samples[name].extend(sample(op, iterations))
     for name, measurements in samples.items():
@@ -74,54 +78,73 @@ def report_hits(
     print(json.dumps(result))
 
 
+def read_groups(
+    keys: list[ObjectKey], size: int, rotating: bool
+) -> list[list[ObjectKey]]:
+    """Prepare either a fixed group or distinct query keys for disjoint groups."""
+    if not rotating:
+        return [keys[:size]]
+    return [
+        [ObjectKey(key.chunk_hash, "bench", 0) for key in keys[begin : begin + size]]
+        for begin in range(0, len(keys) - size + 1, size)
+    ]
+
+
 def benchmark_managers(
     keys: list[ObjectKey],
     memory: L1MemoryManagerConfig,
     layout: MemoryLayoutDesc,
     iterations: int,
+    backends: tuple[str, ...],
+    rotating: bool,
 ) -> None:
-    """Measure both factory-selected L1s as used by the Python server."""
-    python = create_l1_manager(DRAML1ManagerConfig(memory))
-    try:
-        rust = create_l1_manager(DRAML1ManagerConfig(memory, implementation="rust"))
-        try:
-            for manager in (python, rust):
-                for begin in range(0, len(keys), 256):
-                    group = keys[begin : begin + 256]
-                    for status, obj in manager.reserve_write(
-                        group, [False] * len(group), layout
-                    ).values():
-                        if (
-                            status != L1Error.SUCCESS
-                            or obj is None
-                            or obj.tensor is None
-                        ):
-                            raise RuntimeError("Could not seed the cache")
-                        obj.tensor.zero_()
-                    manager.finish_write(group)
-            for size in (1, 16, 128, 1024):
-                group = keys[:size]
+    """Measure factory-selected L1s as used by the Python server."""
+    with ExitStack() as cleanup:
+        managers = {}
+        for backend in backends:
+            config = DRAML1ManagerConfig(
+                memory, implementation="rust" if backend == "rust" else "python"
+            )
+            manager = create_l1_manager(config)
+            cleanup.callback(manager.close)
+            managers[backend] = manager
+            for begin in range(0, len(keys), 256):
+                group = keys[begin : begin + 256]
+                for status, obj in manager.reserve_write(
+                    group, [False] * len(group), layout
+                ).values():
+                    if status != L1Error.SUCCESS or obj is None or obj.tensor is None:
+                        raise RuntimeError("Could not seed the cache")
+                    obj.tensor.zero_()
+                manager.finish_write(group)
+        for size in (1, 16, 128, 1024):
+            groups = read_groups(keys, size, rotating)
+            for manager in managers.values():
+                if any(
+                    code != L1Error.SUCCESS
+                    for code, _ in manager.reserve_read(groups[0]).values()
+                ):
+                    raise RuntimeError("A configured L1 probe missed")
+                manager.finish_read(groups[0])
 
-                def python_hit(group: list[ObjectKey] = group) -> None:
-                    python.reserve_read(group)
-                    python.finish_read(group)
+            def hit(
+                manager: L1ManagerInterface, sequence: Iterator[list[ObjectKey]]
+            ) -> None:
+                group = next(sequence)
+                manager.reserve_read(group)
+                manager.finish_read(group)
 
-                def rust_hit(group: list[ObjectKey] = group) -> None:
-                    rust.reserve_read(group)
-                    rust.finish_read(group)
-
-                for manager in (python, rust):
-                    if any(
-                        code != L1Error.SUCCESS
-                        for code, _ in manager.reserve_read(group).values()
-                    ):
-                        raise RuntimeError("A configured L1 probe missed")
-                    manager.finish_read(group)
-                report_hits(keys, size, iterations, python_hit, rust_hit, "manager")
-        finally:
-            rust.close()
-    finally:
-        python.close()
+            report_hits(
+                keys,
+                size,
+                iterations,
+                {
+                    name: partial(hit, manager, cycle(groups))
+                    for name, manager in managers.items()
+                },
+                "manager",
+                rotating,
+            )
 
 
 def benchmark_storage(
@@ -129,19 +152,21 @@ def benchmark_storage(
     memory: L1MemoryManagerConfig,
     layout: MemoryLayoutDesc,
     iterations: int,
+    backends: tuple[str, ...],
+    rotating: bool,
 ) -> None:
     """Measure L1 prefetch hits, tensor access and release via StorageManager."""
     eviction = EvictionConfig("noop", trigger_watermark=1.0)
-    managers: list[StorageManager] = []
+    managers: dict[str, StorageManager] = {}
     log_level = logging.root.manager.disable
     logging.disable(logging.INFO)
     try:
-        for implementation in ("python", "rust"):
+        for implementation in backends:
             config = DRAML1ManagerConfig(
                 memory, implementation="rust" if implementation == "rust" else "python"
             )
             storage = StorageManager(StorageManagerConfig(config, eviction))
-            managers.append(storage)
+            managers[implementation] = storage
             for begin in range(0, len(keys), 256):
                 group = keys[begin : begin + 256]
                 reservations = storage.reserve_write(group, layout)
@@ -154,7 +179,8 @@ def benchmark_storage(
                     tensor.zero_()
                 storage.finish_write(group, l1_owners_of(reservations))
 
-        def hit(storage: StorageManager, spec: PrefetchTaskSpec) -> None:
+        def hit(storage: StorageManager, sequence: Iterator[PrefetchTaskSpec]) -> None:
+            spec = next(sequence)
             group = spec.key_groups[0].keys
             task = storage.submit_prefetch_task(spec)
             result = storage.query_prefetch_status(task)
@@ -170,20 +196,26 @@ def benchmark_storage(
             storage.finish_read_prefetched(group, l1_owners=result.l1_owners)
 
         for size in (1, 16, 128, 1024):
-            spec = PrefetchTaskSpec(
-                key_groups=[GroupedObjectKeys(keys[:size], 0, layout)],
-                allowed_l2_memory_tags=frozenset(),
-            )
+            specs = [
+                PrefetchTaskSpec(
+                    key_groups=[GroupedObjectKeys(group, 0, layout)],
+                    allowed_l2_memory_tags=frozenset(),
+                )
+                for group in read_groups(keys, size, rotating)
+            ]
             report_hits(
                 keys,
                 size,
                 iterations,
-                partial(hit, managers[0], spec),
-                partial(hit, managers[1], spec),
+                {
+                    name: partial(hit, storage, cycle(specs))
+                    for name, storage in managers.items()
+                },
                 "storage_manager",
+                rotating,
             )
     finally:
-        for storage in reversed(managers):
+        for storage in reversed(tuple(managers.values())):
             storage.close()
         logging.disable(log_level)
 
@@ -193,6 +225,16 @@ def main() -> None:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--resident", type=int, default=4096)
     parser.add_argument("--iterations", type=int, default=250)
+    parser.add_argument(
+        "--backend",
+        choices=("python", "rust"),
+        help="Run one configured backend in isolation.",
+    )
+    parser.add_argument(
+        "--rotate-batches",
+        action="store_true",
+        help="Rotate through disjoint batches of independently constructed query keys.",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--through-manager",
@@ -217,8 +259,11 @@ def main() -> None:
     if args.through_manager or args.through_storage_manager:
         memory = L1MemoryManagerConfig(capacity, use_lazy=False, shm_name="")
         benchmark = benchmark_managers if args.through_manager else benchmark_storage
-        benchmark(keys, memory, layout, args.iterations)
+        backends = (args.backend,) if args.backend else ("python", "rust")
+        benchmark(keys, memory, layout, args.iterations, backends, args.rotate_batches)
         return
+    if args.backend or args.rotate_batches:
+        parser.error("--backend and --rotate-batches require a configured L1 benchmark")
     rust_keys = ObjectKeyBatch(hashes, [0], "bench")
     python_l1 = DramL1Manager(
         L1ManagerConfig(L1MemoryManagerConfig(capacity, use_lazy=False, shm_name=""))
@@ -272,7 +317,13 @@ def main() -> None:
                 raise RuntimeError("a Rust L1 probe missed")
             rust_l1.finish_read(rust_group, [handle for _, handle in hits])
 
-            report_hits(keys, batch_size, args.iterations, python_hit, rust_hit, "core")
+            report_hits(
+                keys,
+                batch_size,
+                args.iterations,
+                {"python": python_hit, "rust": rust_hit},
+                "core",
+            )
     finally:
         python_l1.close()
 

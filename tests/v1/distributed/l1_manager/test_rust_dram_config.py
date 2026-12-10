@@ -78,7 +78,7 @@ def test_config_selects_l1_used_by_storage_manager(
                 def unexpected_materialization(*args: object) -> None:
                     pytest.fail("The prefetch hit probe must only take read locks")
 
-                probe.setattr(l1, "_memory_obj", unexpected_materialization)
+                probe.setattr(l1, "reserve_read", unexpected_materialization)
             task = storage.submit_prefetch_task(
                 PrefetchTaskSpec(
                     key_groups=[
@@ -92,16 +92,31 @@ def test_config_selects_l1_used_by_storage_manager(
         assert result is not None and result.l1_hit_count == 2
         assert result.l1_owners == owners
         assert l1.get_prefetch_locked_bytes() == 16
-        with storage.read_prefetched_results([key, other], owners) as objects:
-            assert objects is not None
-            assert [bytes(obj.byte_array) for obj in objects] == [
-                bytes([7]) * 8,
-                bytes([8]) * 8,
-            ]
+        with monkeypatch.context() as retrieval:
+            if isinstance(l1, RustDramL1Manager):
+
+                def unexpected_read_dict(*args: object) -> None:
+                    pytest.fail("A single-manager hit should return ordered views")
+
+                retrieval.setattr(l1, "unsafe_read", unexpected_read_dict)
+            with storage.read_prefetched_results([key, other], owners) as objects:
+                assert objects is not None
+                assert [bytes(obj.byte_array) for obj in objects] == [
+                    bytes([7]) * 8,
+                    bytes([8]) * 8,
+                ]
         assert all(not l1.is_key_evictable(k) for k in owners)
         storage.finish_read_prefetched([key, other], read_locks=2, l1_owners=owners)
         assert l1.get_prefetch_locked_bytes() == 0
         assert all(l1.is_key_evictable(k) for k in owners)
+
+        missing = ObjectKey(b"absent", "model", 0)
+        assert l1.reserve_read([key])[key][0] == L1Error.SUCCESS
+        with storage.read_prefetched_results(
+            [key, missing], {key: l1.l1_manager_id, missing: l1.l1_manager_id}
+        ) as objects:
+            assert objects is None
+        assert l1.is_key_evictable(key)
     finally:
         storage.close()
 
@@ -151,6 +166,12 @@ def test_rust_prefetch_preserves_batch_order_and_key_isolation() -> None:
         ]
         assert l1.finish_read([first]) == {first: L1Error.SUCCESS}
         assert l1.get_prefetch_locked_bytes() == 0
+
+        batch = [first, last]
+        assert l1.reserve_prefetch_hits(batch, 1) == [True, True]
+        batch[0] = miss  # A cached native batch must not outlive the input order.
+        assert l1.read_locked_views(batch) is None
+        assert l1.finish_read(keys) == dict.fromkeys(keys, L1Error.SUCCESS)
     finally:
         l1.close()
 
@@ -183,6 +204,11 @@ def test_rust_retained_views_prevent_reuse_and_survive_pool_close(
         else:
             error, obj = l1.finish_write_and_reserve_read([key], 2, "prefetch")[key]
         assert error == L1Error.SUCCESS and obj is not None
+        assert obj.get_l1_manager() == l1.l1_manager_id
+        assert obj.get_size() == 4 and obj.get_physical_size() == 4096
+        assert obj.pin() and obj.is_pinned
+        assert obj.unpin() and not obj.is_pinned
+        assert obj.tensor is not None and obj.tensor.tolist() == [42] * 4
         buf = obj.byte_array
         tensor = obj.raw_tensor
         assert len(buf) == 4 and tensor is not None
@@ -204,6 +230,39 @@ def test_rust_retained_views_prevent_reuse_and_survive_pool_close(
         l1.close()
     assert bytes(buf) == bytes([42]) * 4
     del buf
+    assert l1.get_memory_usage()[0] == 0
+
+
+def test_rust_deferred_view_keeps_its_block_after_close() -> None:
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
+    config = DRAML1ManagerConfig.from_dict(
+        _settings(implementation="rust"), EvictionConfig("noop")
+    )
+    l1 = create_l1_manager(config)
+    assert isinstance(l1, RustDramL1Manager)
+    key = ObjectKey(b"held", "model", 0)
+    try:
+        error, obj = l1.reserve_write([key], [False], _LAYOUT)[key]
+        assert error == L1Error.SUCCESS and obj is not None
+        assert obj.raw_tensor is not None
+        obj.raw_tensor.fill_(19)
+        del obj
+        assert l1.finish_write([key]) == {key: L1Error.SUCCESS}
+        assert l1.reserve_prefetch_hits([key], 1) == [True]
+        views = l1.read_locked_views([key])
+        assert views is not None and len(views) == 1
+        assert l1.finish_read([key]) == {key: L1Error.SUCCESS}
+    finally:
+        l1.close()
+    assert l1.get_memory_usage()[0] == 4096
+    (obj,) = views
+    raw = obj.raw_tensor
+    assert raw is not None
+    derived = raw[1:4]
+    del views, obj, raw
+    assert derived.tolist() == [19, 19, 19]
+    assert l1.get_memory_usage()[0] == 4096
+    del derived
     assert l1.get_memory_usage()[0] == 0
 
 

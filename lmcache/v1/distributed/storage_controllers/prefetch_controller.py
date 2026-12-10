@@ -1380,9 +1380,12 @@ class PrefetchController(StorageControllerInterface):
                         hits = l1_manager.reserve_prefetch_hits(
                             row.keys, row.num_kv_readers
                         )
-                        for column, hit in enumerate(hits):
-                            if hit:
-                                bitmap.set(column)
+                        if all(hits):
+                            bitmap.set_range(0, num_cols)
+                        else:
+                            bitmap.batched_set(
+                                [column for column, hit in enumerate(hits) if hit]
+                            )
                     request.found_cells += found
                     continue
                 result = {

@@ -3,8 +3,10 @@
 
 # Standard
 from collections.abc import Iterable
-from threading import RLock
+from functools import cached_property, lru_cache
+from threading import Lock, RLock
 from typing import TYPE_CHECKING
+import ctypes
 
 # Third Party
 import torch
@@ -28,6 +30,7 @@ from lmcache.v1.distributed.internal_api import (
     L1MemoryDesc,
     L1ObjectMeta,
     L1OperationResult,
+    L1OrderedReadViews,
     L1PrefetchProbe,
 )
 from lmcache.v1.distributed.l1_manager.base import (
@@ -38,6 +41,7 @@ from lmcache.v1.distributed.l1_manager.base import (
 )
 from lmcache.v1.memory_management import (
     MemoryFormat,
+    MemoryObj,
     MemoryObjMetadata,
     TensorMemoryObj,
     _get_cached_ubyte_array_type,
@@ -53,6 +57,24 @@ if TYPE_CHECKING:
     # First Party
     from lmcache.v1.distributed._rust_core import MemoryHandle, ObjectKeyBatch
 
+_READ_ERRORS = {error.value: error for error in L1Error}
+_READ_SUCCESS = L1Error.SUCCESS.value
+_MAX_REUSABLE_BATCH_KEYS = 4096
+
+
+@lru_cache(maxsize=128)
+def _leased_exporter_type(size: int) -> type[ctypes.Array]:
+    """Build a byte exporter with slots for the pool and native allocation."""
+    return type(
+        "_LeasedBytes",
+        (ctypes.Array,),
+        {
+            "_type_": ctypes.c_ubyte,
+            "_length_": size,
+            "__slots__": ("pool", "lease"),
+        },
+    )
+
 
 class _PinnedPool:
     """Keep the pinned allocation registered while any buffer view exists."""
@@ -60,6 +82,7 @@ class _PinnedPool:
     def __init__(self, allocator: MixedMemoryAllocator) -> None:
         self.allocator = allocator
         self.ptr = self.allocator.buffer.data_ptr()
+        self.view_lock = RLock()
 
     def __del__(self) -> None:
         self.allocator.close()
@@ -105,7 +128,71 @@ class _RustMemoryObj(TensorMemoryObj):
         return memoryview(self._exporter)[: self.get_size()]
 
 
-class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe):
+class _RustReadMemoryObj(_RustMemoryObj):
+    """Hold a read lease and create compatibility metadata or views on access."""
+
+    __slots__ = ("_pool", "handle", "_l1_manager_id")
+    valid = True
+    parent_allocator = None
+    is_temporary = False
+
+    def __init__(self, pool: _PinnedPool, handle: "MemoryHandle", owner: int) -> None:
+        self._pool = pool
+        self.handle = handle
+        self._l1_manager_id = owner
+
+    def __getattr__(self, name: str) -> object:
+        if name not in ("meta", "lock", "group_prefix_sum", "_used_size_override"):
+            raise AttributeError(name)
+        with self._pool.view_lock:
+            if "meta" not in self.__dict__:
+                layout = self.handle.layout
+                prefix = [0]
+                for shape, dtype in zip(layout.shapes, layout.dtypes, strict=True):
+                    prefix.append(prefix[-1] + shape.numel() * dtype.itemsize)
+                used = self.handle.used_size
+                self.group_prefix_sum = prefix
+                self._used_size_override = used if used != prefix[-1] else None
+                self.lock = Lock()
+                self.meta = MemoryObjMetadata(
+                    shape=layout.shapes[0],
+                    dtype=layout.dtypes[0],
+                    address=self.handle.offset,
+                    phy_size=self.handle.extent,
+                    ref_count=1,
+                    fmt=MemoryFormat.KV_2LTD,
+                    shapes=list(layout.shapes),
+                    dtypes=list(layout.dtypes),
+                )
+            return self.__dict__[name]
+
+    @cached_property
+    def _read_exporter(self) -> ctypes.Array:
+        exporter = _leased_exporter_type(self.handle.extent).from_address(self.data_ptr)
+        exporter.pool = self._pool  # type: ignore[attr-defined]
+        exporter.lease = self.handle  # type: ignore[attr-defined]
+        return exporter
+
+    @cached_property
+    def raw_data(self) -> torch.Tensor:
+        return torch.frombuffer(self._read_exporter, dtype=torch.uint8)
+
+    @property
+    def byte_array(self) -> memoryview:
+        return memoryview(self._read_exporter)[: self.get_size()]
+
+    @property
+    def data_ptr(self) -> int:
+        return self._pool.ptr + self.handle.offset
+
+    def get_size(self) -> int:
+        return self.handle.used_size
+
+    def get_physical_size(self) -> int:
+        return self.handle.extent
+
+
+class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe, L1OrderedReadViews):
     """Use the Rust state machine with the existing Python L1 interface.
 
     Only staging buffers need a Python table for write completion and pin
@@ -144,6 +231,9 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe):
         self._event_bus = get_event_bus()
         self._staging: dict[ObjectKey, dict[str, _RustMemoryObj]] = {}
         self._quarantine: list[_RustMemoryObj] = []
+        self._last_read_batch: (
+            tuple[list[ObjectKeyIdentity], "ObjectKeyBatch"] | None
+        ) = None
         BaseL1Manager.register_gauges(self)
 
     @property
@@ -169,11 +259,25 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe):
     def unregister_listener(self, listener: L1ManagerListener) -> None:
         self._listeners.remove(listener)
 
-    def _batch(self, keys: Iterable[ObjectKey]) -> "ObjectKeyBatch":
+    def _batch(
+        self, keys: Iterable[ObjectKey], *, reuse_read_batch: bool = False
+    ) -> "ObjectKeyBatch":
         identities = [key.identity for key in keys]
+        # Only synchronized read operations opt into reuse. Compare the
+        # immutable identities in order so slicing, sorting and replacing
+        # keys cannot accidentally reuse a batch for another request.
+        reusable = reuse_read_batch and 0 < len(identities) <= _MAX_REUSABLE_BATCH_KEYS
+        cached = self._last_read_batch if reusable else None
+        if cached is not None:
+            previous, batch = cached
+            if len(identities) == len(previous) and all(
+                current is prior
+                for current, prior in zip(identities, previous, strict=True)
+            ):
+                return batch
         if identities and self._can_pack(identities):
             first = identities[0]
-            return self._batch_type(
+            batch = self._batch_type(
                 [identity.chunk_hash for identity in identities],
                 [first.kv_rank],
                 first.model_name,
@@ -181,6 +285,9 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe):
                 first.cache_salt,
                 first.tags,
             )
+            if reusable:
+                self._last_read_batch = (identities, batch)
+            return batch
         return self._batch_type.from_identities(identities)
 
     @staticmethod
@@ -233,14 +340,19 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe):
     def _read_results(
         self,
         keys: list[ObjectKey],
-        outcomes: list[tuple[int, "MemoryHandle | None"]],
+        codes: Iterable[int],
+        handles: Iterable["MemoryHandle | None"],
     ) -> dict[ObjectKey, L1OperationResult]:
+        pool = self._pool
+        if pool is None:
+            return dict.fromkeys(keys, (L1Error.KEY_NOT_EXIST, None))
+        owner = self._l1_manager_id
         return {
             key: (
-                L1Error(code),
-                self._memory_obj(handle) if handle is not None else None,
+                _READ_ERRORS[code],
+                _RustReadMemoryObj(pool, handle, owner) if handle is not None else None,
             )
-            for key, (code, handle) in zip(keys, outcomes, strict=True)
+            for key, code, handle in zip(keys, codes, handles, strict=True)
         }
 
     def _notify(
@@ -281,21 +393,24 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe):
     ) -> list[bool]:
         """Reserve and account for prefetch hits using a single native batch."""
         hits = self._core.reserve_prefetch_hits(
-            self._batch(keys), validate_read_locks(read_locks)
+            self._batch(keys, reuse_read_batch=True), validate_read_locks(read_locks)
         )
-        self._report_read_reserved(
-            [key for key, hit in zip(keys, hits, strict=True) if hit]
+        reserved = (
+            keys.copy()
+            if all(hits)
+            else [key for key, hit in zip(keys, hits, strict=True) if hit]
         )
+        self._report_read_reserved(reserved)
         return hits
 
     @l1_mgr_synchronized
     def reserve_read(
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1OperationResult]:
-        outcomes = self._core.reserve_read(
-            self._batch(keys), validate_read_locks(read_locks)
+        codes, handles = self._core.read_arrays(
+            self._batch(keys, reuse_read_batch=True), validate_read_locks(read_locks)
         )
-        results = self._read_results(keys, outcomes)
+        results = self._read_results(keys, codes, handles)
         self._report_read_reserved(
             [key for key, (_, obj) in results.items() if obj is not None]
         )
@@ -303,27 +418,43 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe):
 
     @l1_mgr_synchronized
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
-        return self._read_results(keys, self._core.unsafe_read(self._batch(keys)))
+        codes, handles = self._core.read_arrays(
+            self._batch(keys, reuse_read_batch=True)
+        )
+        return self._read_results(keys, codes, handles)
+
+    @l1_mgr_synchronized
+    def read_locked_views(self, keys: list[ObjectKey]) -> list[MemoryObj] | None:
+        """Return ordered views when every key holds a live read lock."""
+        pool = self._pool
+        if pool is None:
+            return None
+        leases = self._core.read_locked_leases(self._batch(keys, reuse_read_batch=True))
+        if leases is None:
+            return None
+        owner = self._l1_manager_id
+        return [_RustReadMemoryObj(pool, handle, owner) for handle in leases]
 
     @l1_mgr_synchronized
     def finish_read(
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1Error]:
-        outcomes = self._core.finish_read_by_key(
-            self._batch(keys), validate_read_locks(read_locks)
+        codes, removed = self._core.finish_read_arrays(
+            self._batch(keys, reuse_read_batch=True), validate_read_locks(read_locks)
         )
-        results = {}
-        deleted = {}
-        for key, (code, size) in zip(keys, outcomes, strict=True):
-            results[key] = L1Error(code)
-            if size is not None:
-                deleted[key] = size
+        results = dict(zip(keys, map(_READ_ERRORS.__getitem__, codes), strict=True))
+        successful = (
+            list(results)
+            if codes.count(_READ_SUCCESS) == len(codes)
+            else [key for key, result in results.items() if result == L1Error.SUCCESS]
+        )
         self._notify(
             "on_l1_keys_read_finished",
             EventType.L1_READ_FINISHED,
-            [key for key, result in results.items() if result == L1Error.SUCCESS],
+            successful,
         )
-        self._report_deleted(deleted)
+        if removed:
+            self._report_deleted({keys[position]: size for position, size in removed})
         return results
 
     def _discard(self, obj: _RustMemoryObj) -> None:
@@ -458,7 +589,8 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe):
         outcomes = self._core.finish_write_and_reserve_read(
             batch, self._writers(keys, tag), validate_read_locks(read_locks), tag
         )
-        results = self._read_results(keys, outcomes)
+        codes, handles = zip(*outcomes, strict=True) if outcomes else ((), ())
+        results = self._read_results(keys, codes, handles)
         stored, resident_hits = {}, []
         for key, old_size in zip(keys, resident, strict=True):
             if results[key][0] != L1Error.SUCCESS:
@@ -560,7 +692,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe):
 
     @l1_mgr_synchronized
     def track_prefetch_locked(self, keys: list[ObjectKey]) -> None:
-        self._core.track_prefetch_locked(self._batch(keys))
+        self._core.track_prefetch_locked(self._batch(keys, reuse_read_batch=True))
 
     def get_prefetch_locked_bytes(self) -> int:
         return self._core.prefetch_locked_bytes()
@@ -606,5 +738,6 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe):
             self._core.reset()
             self._staging.clear()
             self._quarantine.clear()
+            self._last_read_batch = None
             self._pool = None
             BaseL1Manager.unregister_gauges(self._l1_manager_id)

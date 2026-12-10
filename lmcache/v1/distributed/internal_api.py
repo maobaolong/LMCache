@@ -247,6 +247,15 @@ class QuotaEntry:
 
 
 @runtime_checkable
+class L1OrderedReadViews(Protocol):
+    """Optional ordered retrieval for callers that only need all-hit results."""
+
+    def read_locked_views(self, keys: list[ObjectKey]) -> list[MemoryObj] | None:
+        """Return a view per key, or None if any key has no live read lock."""
+        ...
+
+
+@runtime_checkable
 class L1PrefetchProbe(Protocol):
     """Optional L1 operation for prefetch callers that only need hits."""
 

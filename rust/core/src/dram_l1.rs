@@ -25,6 +25,7 @@ enum Code {
 }
 
 type Outcome = (u32, Option<MemoryHandle>);
+type ReleasedReads = (Vec<u32>, Vec<(usize, usize)>);
 
 fn outcome(code: Code) -> Outcome {
     (code as u32, None)
@@ -127,6 +128,7 @@ struct ReadGrant {
 enum Access {
     Write(Arc<WriteGrant>),
     Read(Arc<ReadGrant>),
+    ExternalRead,
 }
 
 /// Keeps the backing bytes reserved even after the index removes the key.
@@ -210,7 +212,7 @@ impl MemoryHandle {
 
     /// Copy the bytes from a read handle while retaining its allocation.
     fn read<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        if !matches!(self.access, Access::Read(_)) {
+        if !matches!(self.access, Access::Read(_) | Access::ExternalRead) {
             return Err(PyRuntimeError::new_err("a read handle is required"));
         }
         PyBytes::new_with(py, self.block.size, |output| {
@@ -248,12 +250,17 @@ impl Resident {
     }
 
     fn read_handle(&self, count: usize) -> MemoryHandle {
-        MemoryHandle {
-            block: Arc::clone(&self.block),
-            access: Access::Read(Arc::new(ReadGrant {
+        let access = if self.block.layout.is_some() {
+            Access::ExternalRead
+        } else {
+            Access::Read(Arc::new(ReadGrant {
                 epoch: self.epoch,
                 remaining: Mutex::new(count),
-            })),
+            }))
+        };
+        MemoryHandle {
+            block: Arc::clone(&self.block),
+            access,
         }
     }
 
@@ -619,22 +626,7 @@ impl RustDramL1 {
         batch: &ObjectKeyBatch,
         read_locks: usize,
     ) -> Vec<Outcome> {
-        let count = read_locks.clamp(1, 128);
-        py.detach(|| {
-            let mut state = self.state.lock().unwrap();
-            let now = Instant::now();
-            batch
-                .keys()
-                .map(|key| {
-                    if let Some(entry) = state.resident.get_mut(&key) {
-                        entry.lock_read(now, self.read_ttl, count);
-                        (Code::Success as u32, Some(entry.read_handle(count)))
-                    } else {
-                        outcome(Code::Missing)
-                    }
-                })
-                .collect()
-        })
+        self.read_outcomes(py, batch, Some(read_locks.clamp(1, 128)))
     }
 
     /// Acquire and track the prefetch locks without exporting memory handles.
@@ -672,17 +664,35 @@ impl RustDramL1 {
 
     /// Borrow a buffer already protected by a read reservation.
     fn unsafe_read(&self, py: Python<'_>, batch: &ObjectKeyBatch) -> Vec<Outcome> {
+        self.read_outcomes(py, batch, None)
+    }
+
+    /// Export read results as two arrays to avoid a Python tuple per key.
+    #[pyo3(signature = (batch, read_locks=None))]
+    fn read_arrays(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        read_locks: Option<usize>,
+    ) -> (Vec<u32>, Vec<Option<MemoryHandle>>) {
+        let count = read_locks.map(|count| count.clamp(1, 128));
+        self.read_outcomes(py, batch, count).into_iter().unzip()
+    }
+
+    /// Export ordered leases only when the entire batch is read locked.
+    fn read_locked_leases(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+    ) -> Option<Vec<MemoryHandle>> {
         py.detach(|| {
             let state = self.state.lock().unwrap();
             let now = Instant::now();
             batch
                 .keys()
-                .map(|key| match state.resident.get(&key) {
-                    Some(entry) if entry.is_locked(now) => {
-                        (Code::Success as u32, Some(entry.read_handle(0)))
-                    }
-                    Some(_) => outcome(Code::NotReadable),
-                    None => outcome(Code::Missing),
+                .map(|key| {
+                    let entry = state.resident.get(&key)?;
+                    entry.is_locked(now).then(|| entry.read_handle(0))
                 })
                 .collect()
         })
@@ -715,22 +725,38 @@ impl RustDramL1 {
                         return (Code::WrongState as u32, None);
                     }
                     entry.readers = entry.readers.saturating_sub(count);
-                    let mut removed = None;
-                    if entry.readers == 0 && entry.temporary {
-                        removed = Some(entry.block.used_size.load(Ordering::Relaxed));
-                        state.resident.remove(&key);
-                    }
-                    if state
-                        .resident
-                        .get(&key)
-                        .is_none_or(|entry| !entry.is_locked(now))
-                    {
+                    let unlocked = entry.readers == 0;
+                    let removed = (unlocked && entry.temporary)
+                        .then(|| entry.block.used_size.load(Ordering::Relaxed));
+                    if unlocked {
                         state.prefetch_locks.remove(&key);
+                    }
+                    if removed.is_some() {
+                        state.resident.remove(&key);
                     }
                     (Code::Success as u32, removed)
                 })
                 .collect()
         }))
+    }
+
+    /// Return dense status codes and the positions and sizes of deleted objects.
+    fn finish_read_arrays(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        read_locks: usize,
+    ) -> PyResult<ReleasedReads> {
+        let outcomes = self.finish_read_by_key(py, batch, read_locks)?;
+        let mut codes = Vec::with_capacity(outcomes.len());
+        let mut deleted = Vec::new();
+        for (position, (code, size)) in outcomes.into_iter().enumerate() {
+            codes.push(code);
+            if let Some(size) = size {
+                deleted.push((position, size));
+            }
+        }
+        Ok((codes, deleted))
     }
 
     fn residents(&self, py: Python<'_>, batch: &ObjectKeyBatch) -> Vec<Option<usize>> {
@@ -927,6 +953,35 @@ impl RustDramL1 {
 }
 
 impl RustDramL1 {
+    fn read_outcomes(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        count: Option<usize>,
+    ) -> Vec<Outcome> {
+        py.detach(|| {
+            let mut state = self.state.lock().unwrap();
+            let now = Instant::now();
+            batch
+                .keys()
+                .map(|key| {
+                    let Some(entry) = state.resident.get_mut(&key) else {
+                        return outcome(Code::Missing);
+                    };
+                    if let Some(count) = count {
+                        entry.lock_read(now, self.read_ttl, count);
+                    } else if !entry.is_locked(now) {
+                        return outcome(Code::NotReadable);
+                    }
+                    (
+                        Code::Success as u32,
+                        Some(entry.read_handle(count.unwrap_or(0))),
+                    )
+                })
+                .collect()
+        })
+    }
+
     fn complete_write(
         &self,
         py: Python<'_>,
