@@ -43,6 +43,7 @@ from lmcache.v1.distributed.internal_api import (
     L2AdapterListener,
 )
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_managers
+from lmcache.v1.distributed.l1_manager.rust_dram import RustDramL1Manager
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
@@ -73,6 +74,7 @@ from lmcache.v1.distributed.storage_controllers.utils import (
     resolve_l1_affinity,
 )
 from lmcache.v1.distributed.storage_controllers.write_policy import (
+    DefaultWritePolicy,
     create_write_policy,
 )
 from lmcache.v1.memory_management import MemoryObj
@@ -93,7 +95,8 @@ from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.distributed._rust_core import StoragePlanner
+    from lmcache.v1.distributed._rust_core import ObjectKeyBatch, StoragePlanner
+    from lmcache.v1.distributed.l1_manager.rust_dram import _RustMemoryObj
 
 logger = init_logger(__name__)
 
@@ -170,6 +173,8 @@ class StorageManager:
                 cleanup.callback(manager.close)
 
             self._l1_managers_by_id = {m.l1_manager_id: m for m in self._l1_managers}
+            self._native_request_keys = config.native_request_keys
+            self._default_prefetch_policy = config.prefetch_policy == "default"
             self._planner = _create_native_planner(
                 config, list(self._l1_managers_by_id)
             )
@@ -307,6 +312,64 @@ class StorageManager:
             cleanup.pop_all()
 
     # External APIs for serving engine integration code to call
+    def native_request_l1(self) -> RustDramL1Manager | None:
+        """Return the sole native owner for requests with positional leases."""
+        if self._native_request_keys and len(self._l1_managers) == 1:
+            manager = self._l1_managers[0]
+            if isinstance(manager, RustDramL1Manager):
+                return manager
+        return None
+
+    def native_request_read_l1(self) -> RustDramL1Manager | None:
+        manager = self.native_request_l1()
+        with self._adapters_lock:
+            has_adapters = bool(self._l2_adapters)
+        if (
+            manager is None
+            or is_tracing_enabled()
+            or not self._default_prefetch_policy
+            or has_adapters
+            or self._event_bus.has_subscribers(EventType.SM_READ_PREFETCHED_FINISHED)
+            or not manager.can_read_native_requests()
+        ):
+            return None
+        return manager
+
+    def native_request_write_l1(self) -> RustDramL1Manager | None:
+        """Use positions when policy and observers can consume a native write."""
+        manager = self.native_request_l1()
+        if (
+            manager is None
+            or type(self._write_policy) is not DefaultWritePolicy
+            or is_tracing_enabled()
+            or self._event_bus.has_subscribers(EventType.SM_WRITE_RESERVED)
+            or self._event_bus.has_subscribers(EventType.SM_WRITE_FINISHED)
+            or self._event_bus.has_subscribers(EventType.L1_ALLOCATION_FAILED)
+            or not manager.can_write_native_requests()
+        ):
+            return None
+        return manager
+
+    def reserve_native_write(
+        self,
+        manager: RustDramL1Manager,
+        batch: "ObjectKeyBatch",
+        layout: MemoryLayoutDesc,
+    ) -> "list[_RustMemoryObj | None]":
+        return manager.reserve_write_batch(batch, layout, _L1_WRITE_TAG)
+
+    def finish_native_write(
+        self,
+        manager: RustDramL1Manager,
+        batch: "ObjectKeyBatch",
+        objects: "list[_RustMemoryObj | None]",
+        commit: bool,
+        extra_attributes: dict[str, object] | None,
+    ) -> None:
+        manager.finish_write_batch(
+            batch, objects, _L1_WRITE_TAG, commit, extra_attributes
+        )
+
     @enable_tracing()
     def reserve_write(
         self,

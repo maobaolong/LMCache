@@ -7,6 +7,7 @@ from functools import cached_property, lru_cache
 from threading import Lock, RLock
 from typing import TYPE_CHECKING
 import ctypes
+import time
 
 # Third Party
 import torch
@@ -77,7 +78,9 @@ def _leased_exporter_type(size: int) -> type[ctypes.Array]:
     )
 
 
-def _policy_key(identity: ObjectKeyIdentity) -> ObjectKey:
+def _policy_key(
+    identity: ObjectKeyIdentity, extra_attributes: dict[str, object] | None = None
+) -> ObjectKey:
     return ObjectKey(
         chunk_hash=identity.chunk_hash,
         model_name=identity.model_name,
@@ -85,6 +88,7 @@ def _policy_key(identity: ObjectKeyIdentity) -> ObjectKey:
         object_group_id=identity.object_group_id,
         cache_salt=identity.cache_salt,
         tags=identity.tags,
+        extra_attributes=extra_attributes,
     )
 
 
@@ -271,6 +275,10 @@ class RustDramL1Manager(
     def unregister_listener(self, listener: L1ManagerListener) -> None:
         self._listeners.remove(listener)
 
+    def batch_from_keys(self, keys: list[ObjectKey]) -> "ObjectKeyBatch":
+        """Map compatibility keys to positions in a native request capture."""
+        return self._batch(keys)
+
     def _batch(self, keys: Iterable[ObjectKey]) -> "ObjectKeyBatch":
         identities = [key.identity for key in keys]
         if identities and self._can_pack(identities):
@@ -402,6 +410,85 @@ class RustDramL1Manager(
             raise
         self._core.track_prefetch_locked(batch, None if all_hit else hits)
         return hits
+
+    @l1_mgr_synchronized
+    def can_read_native_requests(self) -> bool:
+        return not any(
+            self._event_bus.has_subscribers(event)
+            for event in (
+                EventType.L1_READ_RESERVED,
+                EventType.L1_READ_FINISHED,
+                EventType.L1_KEYS_ACCESSED,
+            )
+        ) and all(
+            not listener.wants_key_batch(method)
+            for listener in self._listeners
+            for method in (
+                "on_l1_keys_reserved_read",
+                "on_l1_keys_read_finished",
+                "on_l1_keys_accessed",
+            )
+        )
+
+    @l1_mgr_synchronized
+    def lookup_native_prefix(self, batch: "ObjectKeyBatch", covered: int) -> int:
+        """Retain the contiguous prefix past the engine-covered chunks."""
+        pending = batch[covered:]
+        found = self._core.reserve_read_prefix(pending)
+        if found:
+            self._core.track_prefetch_locked(pending[:found])
+        self._touch_native_batch(batch[: covered + found])
+        return found
+
+    def _touch_native_batch(self, batch: "ObjectKeyBatch") -> None:
+        if len(batch) and self.eviction_implementation != "python":
+            self._core.touch_policy_keys(batch)
+
+    @l1_mgr_synchronized
+    def touch_native_batch(self, batch: "ObjectKeyBatch") -> None:
+        self._touch_native_batch(batch)
+
+    @l1_mgr_synchronized
+    def read_native_batch(
+        self, batch: "ObjectKeyBatch", deadline: float
+    ) -> list[MemoryObj] | None:
+        if time.monotonic() >= deadline:
+            return None
+        pool = self._pool
+        if pool is None:
+            return None
+        leases = self._core.read_locked_leases(batch)
+        if leases is None:
+            return None
+        return [
+            _RustReadMemoryObj(pool, handle, self.l1_manager_id) for handle in leases
+        ]
+
+    @l1_mgr_synchronized
+    def finish_native_read(self, batch: "ObjectKeyBatch", deadline: float) -> None:
+        if not len(batch) or time.monotonic() >= deadline:
+            return
+        codes, removed = self._core.finish_read_arrays(batch, 1)
+        method, event = "on_l1_keys_read_finished", EventType.L1_READ_FINISHED
+        if self._event_bus.has_subscribers(event) or any(
+            listener.wants_key_batch(method) for listener in self._listeners
+        ):
+            self._notify(
+                method,
+                event,
+                [
+                    _policy_key(batch[pos])
+                    for pos, code in enumerate(codes)
+                    if code == _READ_SUCCESS
+                ],
+            )
+        else:
+            for listener in self._listeners:
+                listener.on_native_key_count(method, codes.count(_READ_SUCCESS))
+        if removed:
+            self._report_deleted(
+                {_policy_key(batch[pos]): size for pos, size in removed}
+            )
 
     @l1_mgr_synchronized
     def reserve_read(
@@ -536,6 +623,88 @@ class RustDramL1Manager(
             tag=tag,
         )
         return results
+
+    @l1_mgr_synchronized
+    def can_write_native_requests(self) -> bool:
+        return not self._event_bus.has_subscribers(EventType.L1_WRITE_RESERVED) and all(
+            not listener.wants_key_batch("on_l1_keys_reserved_write")
+            for listener in self._listeners
+        )
+
+    @l1_mgr_synchronized
+    def reserve_write_batch(
+        self, batch: "ObjectKeyBatch", layout_desc: MemoryLayoutDesc, tag: str
+    ) -> list[_RustMemoryObj | None]:
+        """Return positional writers whose native handles identify their generation."""
+        size = sum(
+            shape.numel() * dtype.itemsize
+            for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
+        )
+        outcomes = self._core.reserve_write(
+            batch,
+            size,
+            [False] * len(batch),
+            tag,
+            layout=layout_desc,
+        )
+        try:
+            return [
+                self._memory_obj(handle) if handle is not None else None
+                for _, handle in outcomes
+            ]
+        except Exception:
+            self._core.finish_write_and_delete(
+                batch, [handle for _, handle in outcomes], tag
+            )
+            raise
+
+    @l1_mgr_synchronized
+    def finish_write_batch(
+        self,
+        batch: "ObjectKeyBatch",
+        objects: list[_RustMemoryObj | None],
+        tag: str,
+        commit: bool,
+        extra_attributes: dict[str, object] | None,
+    ) -> list[int]:
+        """Commit or abort the exact writers held by the stream completion."""
+        handles = [obj.handle if obj is not None else None for obj in objects]
+        if commit:
+            method = "on_l1_keys_write_finished"
+            event = EventType.L1_WRITE_FINISHED
+            observe = self._event_bus.has_subscribers(event) or any(
+                listener.wants_key_batch(method) for listener in self._listeners
+            )
+            resident = self._core.residents(batch) if observe else []
+            codes = self._core.finish_write(batch, handles, tag)
+            if observe:
+                stored = {
+                    _policy_key(batch[pos], extra_attributes): obj.get_size()
+                    for pos, obj in enumerate(objects)
+                    if obj is not None
+                    and codes[pos] == L1Error.SUCCESS.value
+                    and resident[pos] is None
+                }
+                self._notify_sizes(method, event, stored)
+            else:
+                for listener in self._listeners:
+                    listener.on_native_key_count(
+                        method, codes.count(L1Error.SUCCESS.value)
+                    )
+            return codes
+        codes = self._core.finish_write_and_delete(batch, handles, tag)
+        for listener in self._listeners:
+            listener.on_native_key_count(
+                "on_l1_keys_deleted_by_manager", codes.count(L1Error.SUCCESS.value)
+            )
+        for obj in objects:
+            if obj is not None:
+                self._discard(obj)
+        return codes
+
+    @l1_mgr_synchronized
+    def quarantine_batch_writes(self, objects: list[_RustMemoryObj | None]) -> None:
+        self._quarantine.extend(obj for obj in objects if obj is not None)
 
     def _writers(self, keys: list[ObjectKey], tag: str) -> list["MemoryHandle | None"]:
         return [

@@ -70,6 +70,13 @@ class L1ManagerListener(EventListener):
     Listener for L1 manager events
     """
 
+    def wants_key_batch(self, method: str) -> bool:
+        """Whether a native path should materialize keys for this callback."""
+        return True
+
+    def on_native_key_count(self, method: str, count: int) -> None:
+        """Observe a native operation whose keys this listener does not use."""
+
     @abstractmethod
     def on_l1_keys_reserved_read(self, keys: list[ObjectKey]):
         """

@@ -898,6 +898,16 @@ and L2-to-L1 affinity. The default ``--storage-manager python`` restores Python
 planning. User policies, adapter calls, and buffer leases use the same APIs
 in both modes.
 
+Use ``--native-request-keys`` to opt into native packed key batches in MP.
+The current fast path uses a single Rust DRAM L1. Configure its
+``eviction_implementation`` as ``"rust"`` to avoid per-key Python eviction
+callbacks. STORE supports multiple
+object groups with the default write policy. LOOKUP, RETRIEVE and lock
+release use native positions for packed, single-rank, full-attention
+requests with one object group, the default prefetch policy and no L2
+prefetch. Token-byte requests and unsupported configurations retain the
+existing paths. Python policies and observers may require materialized keys.
+
 L2 adapters are configured via repeatable ``--l2-adapter <JSON>`` arguments.
 Each JSON object must include a ``"type"`` field that selects the adapter type.
 Each adapter stores from and reloads into an L1 chosen automatically; see

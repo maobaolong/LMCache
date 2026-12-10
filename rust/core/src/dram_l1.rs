@@ -697,6 +697,23 @@ impl RustDramL1 {
         self.read_outcomes(py, batch, Some(read_locks.clamp(1, 128)))
     }
 
+    /// Acquire one read lock per key up to the first unavailable object.
+    fn reserve_read_prefix(&self, py: Python<'_>, batch: &ObjectKeyBatch) -> usize {
+        py.detach(|| {
+            let mut state = self.state.lock().unwrap();
+            let now = Instant::now();
+            let mut count = 0;
+            for key in batch.keys() {
+                let Some(entry) = state.resident.get_mut(&key) else {
+                    break;
+                };
+                entry.lock_read(now, self.read_ttl, 1);
+                count += 1;
+            }
+            count
+        })
+    }
+
     /// Acquire prefetch read locks and return the hit positions in input order.
     fn reserve_prefetch_hits(
         &self,
