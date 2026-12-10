@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::object_key_identity::{ObjectKeyContext, ObjectKeyIdentity, ObjectKeyRef};
+use super::object_key_identity::{
+    ObjectKeyContext, ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef,
+};
 use num_bigint::BigInt;
 use pyo3::exceptions::{PyIndexError, PyOverflowError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyMapping, PySlice, PyString};
 use std::sync::Arc;
 
-struct ObjectKeyBatchData {
-    hashes: Vec<u8>,
-    hash_offsets: Vec<usize>,
-    kv_ranks: Vec<BigInt>,
-    context: Arc<ObjectKeyContext>,
+enum ObjectKeyBatchData {
+    Grid {
+        hashes: Vec<u8>,
+        hash_offsets: Vec<usize>,
+        kv_ranks: Vec<BigInt>,
+        context: Arc<ObjectKeyContext>,
+    },
+    Keys(Vec<ObjectKeyData>),
 }
 
 /// A batch for one group, ordered by chunk hash then by KV rank.
@@ -41,7 +46,7 @@ impl ObjectKeyBatch {
             hash_offsets.push(hashes.len());
         }
         Some(Self {
-            data: Arc::new(ObjectKeyBatchData {
+            data: Arc::new(ObjectKeyBatchData::Grid {
                 hashes,
                 hash_offsets,
                 kv_ranks,
@@ -71,14 +76,22 @@ impl ObjectKeyBatch {
 
     fn key_at(&self, index: usize) -> ObjectKeyRef<'_> {
         let position = (self.start + index as isize * self.step) as usize;
-        let chunk = position / self.data.kv_ranks.len();
-        let rank = position % self.data.kv_ranks.len();
-        let start = self.data.hash_offsets[chunk];
-        let end = self.data.hash_offsets[chunk + 1];
-        ObjectKeyRef {
-            chunk_hash: &self.data.hashes[start..end],
-            kv_rank: &self.data.kv_ranks[rank],
-            context: &self.data.context,
+        match self.data.as_ref() {
+            ObjectKeyBatchData::Grid {
+                hashes,
+                hash_offsets,
+                kv_ranks,
+                context,
+            } => {
+                let chunk = position / kv_ranks.len();
+                let rank = position % kv_ranks.len();
+                ObjectKeyRef {
+                    chunk_hash: &hashes[hash_offsets[chunk]..hash_offsets[chunk + 1]],
+                    kv_rank: &kv_ranks[rank],
+                    context,
+                }
+            }
+            ObjectKeyBatchData::Keys(keys) => keys[position].as_key(),
         }
     }
 
@@ -104,6 +117,41 @@ impl ObjectKeyBatch {
 
 #[pymethods]
 impl ObjectKeyBatch {
+    /// Snapshot heterogeneous Python ObjectKeyIdentity values in input order.
+    #[staticmethod]
+    fn from_identities(identities: Vec<Bound<'_, PyAny>>) -> PyResult<Self> {
+        let len = isize::try_from(identities.len())
+            .map_err(|_| PyOverflowError::new_err("too many keys in batch"))?;
+        let keys = identities
+            .into_iter()
+            .map(|identity| {
+                let model_name = identity.getattr("model_name")?;
+                let salt = identity.getattr("cache_salt")?;
+                let tags = identity.getattr("tags")?;
+                let context = Arc::new(ObjectKeyContext::new(
+                    model_name.cast()?,
+                    identity.getattr("object_group_id")?.extract()?,
+                    Some(salt.cast()?),
+                    Some(tags.cast()?),
+                )?);
+                let hash = identity.getattr("chunk_hash")?;
+                let rank = identity.getattr("kv_rank")?.extract()?;
+                Ok(ObjectKeyRef {
+                    chunk_hash: hash.cast::<PyBytes>()?.as_bytes(),
+                    kv_rank: &rank,
+                    context: &context,
+                }
+                .into_owned())
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(Self {
+            data: Arc::new(ObjectKeyBatchData::Keys(keys)),
+            start: 0,
+            step: 1,
+            len,
+        })
+    }
+
     /// Snapshot the hashes, ranks and one group's common identity fields.
     #[new]
     #[pyo3(signature = (chunk_hashes, kv_ranks, model_name, object_group_id=BigInt::ZERO, cache_salt=None, tags=None))]

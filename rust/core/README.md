@@ -1,8 +1,7 @@
 # LMCache Rust core
 
-The extension `lmcache.v1.distributed._rust_core` exports `ObjectKeyIdentity` and
-`ObjectKeyBatch`. The existing Python dataclass and server keep their current
-implementation.
+The extension `lmcache.v1.distributed._rust_core` exports `ObjectKeyIdentity`,
+`ObjectKeyBatch`, and `RustDramL1`. The MP server uses Python DRAM L1 by default.
 
 `ObjectKeyBatch(chunk_hashes, kv_ranks, model_name, object_group_id=0,
 cache_salt=None, tags=None)` holds the identities for one object group. It
@@ -16,9 +15,9 @@ or rank. Only consumers that retain a key need to convert it to an owned key.
 The Rust batch represents identity fields. Callers still own request metadata
 such as `ObjectKey.extra_attributes`. Equality and hashing apply within
 each identity type. An L1 implementation must convert incoming keys to one
-representation before indexing. Native DRAM L1 memory handles must retain
-buffers through async use and prevent reuse until those accesses finish.
-The L1 implementation will test this boundary alongside its locks and allocator.
+representation before indexing. The MP server bridge snapshots heterogeneous
+Python identities with `ObjectKeyBatch.from_identities` and leaves request
+metadata with the Python callers.
 
 The main Linux CUDA and Apple Silicon CPU release wheels bundle the prebuilt
 extension. A regular source install uses Python and needs no Rust toolchain.
@@ -60,13 +59,23 @@ The draft `RustDramL1` extension consumes `ObjectKeyBatch` directly. The index
 uses borrowed keys for hits and owns the key only when recording new state. Rust
 also owns the aligned arena, resident entries, staged writes, and read grants.
 
-A write handle must initialize its block before commit. Each completion
-identifies the grant it belongs to. Expiring, finishing, or evicting a key
-changes its index state. The allocation stays reserved until its last handle
-is dropped. The Python binding provides byte copies for this first CPU
-integration boundary. Connecting it to the server's `L1ManagerInterface` still
-requires a pinned backing pool, tensor views that retain their lease through
-async transfers, and compatibility with L1 listeners and result routing.
+The stand-alone core uses a byte-copy binding and requires initialization
+before admission. The MP server bridge uses the existing host pool allocation
+and registration. Rust handles the index, lock transitions, and pool offsets.
+A tensor or byte view keeps its allocation leased until the view is released.
+
+Select the Rust backend for a preallocated private DRAM L1 through the MP
+server configuration.
+
+```sh
+lmcache server --eviction-policy LRU \
+  --l1-manager '{"type":"DRAM","tag":"_default","size_gb":8,"implementation":"rust"}'
+```
+
+Python remains the default. The Rust option requires the extension and
+supports fixed-size private DRAM pools. It rejects lazy allocation, shared
+memory, hugepages, and mlock. Eviction, store and prefetch policies and L2
+adapters continue to use the Python L1 interface.
 
 Run the metadata-only hit comparison on an installed CPU wheel with the
 Rust extension enabled and built in release mode.

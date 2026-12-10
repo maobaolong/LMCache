@@ -1,0 +1,541 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Bridge the distributed storage manager to an opt-in Rust DRAM index."""
+
+# Standard
+from collections.abc import Iterable
+from threading import RLock
+from typing import TYPE_CHECKING
+
+# Third Party
+import torch
+
+# First Party
+from lmcache.v1.distributed.api import (
+    L1BackendType,
+    MemoryLayoutDesc,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+    ObjectKey,
+)
+from lmcache.v1.distributed.config import DRAML1ManagerConfig
+from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.internal_api import (
+    L1ManagerInterface,
+    L1ManagerListener,
+    L1MemoryDesc,
+    L1ObjectMeta,
+    L1OperationResult,
+)
+from lmcache.v1.distributed.l1_manager.base import (
+    BaseL1Manager,
+    l1_mgr_synchronized,
+    next_l1_manager_id,
+    validate_read_locks,
+)
+from lmcache.v1.memory_management import (
+    MemoryFormat,
+    MemoryObjMetadata,
+    TensorMemoryObj,
+    _get_cached_ubyte_array_type,
+    pinned_pool_segment_bytes,
+)
+from lmcache.v1.mp_observability.event import Event, EventType
+from lmcache.v1.mp_observability.event_bus import get_event_bus
+from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
+    MixedMemoryAllocator,
+)
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed._rust_core import MemoryHandle, ObjectKeyBatch
+
+
+class _PinnedPool:
+    """Keep the pinned allocation registered while any buffer view exists."""
+
+    def __init__(self, allocator: MixedMemoryAllocator) -> None:
+        self.allocator = allocator
+        self.ptr = self.allocator.buffer.data_ptr()
+
+    def __del__(self) -> None:
+        self.allocator.close()
+
+
+class _RustMemoryObj(TensorMemoryObj):
+    """A tensor whose storage retains both the pool and the native block."""
+
+    def __init__(self, pool: _PinnedPool, handle: "MemoryHandle", owner: int) -> None:
+        layout = handle.layout
+        self.handle = handle
+        self.is_temporary = False
+        self._exporter = _get_cached_ubyte_array_type(handle.extent).from_address(
+            pool.ptr + handle.offset
+        )
+        # torch.frombuffer retains the exporter for the life of its storage.
+        # An independent tensor view or byte_array therefore holds the lease too.
+        self._exporter.lease = (pool, handle)  # type: ignore[attr-defined]
+        super().__init__(
+            torch.frombuffer(self._exporter, dtype=torch.uint8),
+            MemoryObjMetadata(
+                shape=layout.shapes[0],
+                dtype=layout.dtypes[0],
+                address=handle.offset,
+                phy_size=handle.extent,
+                ref_count=1,
+                fmt=MemoryFormat.KV_2LTD,
+                shapes=list(layout.shapes),
+                dtypes=list(layout.dtypes),
+            ),
+            parent_allocator=None,
+        )
+        if handle.used_size != self.get_size():
+            super().set_used_size(handle.used_size)
+        self.set_l1_manager(owner)
+
+    def set_used_size(self, n: int) -> None:
+        self.handle.set_used_size(n)
+        super().set_used_size(n)
+
+    @property
+    def byte_array(self) -> memoryview:
+        return memoryview(self._exporter)[: self.get_size()]
+
+
+class RustDramL1Manager(L1ManagerInterface):
+    """Use the Rust state machine with the existing Python L1 interface.
+
+    Only staging buffers need a Python table for write completion and pin
+    tracking. Resident keys, locks, and allocation leases live in Rust.
+    """
+
+    def __init__(self, config: DRAML1ManagerConfig) -> None:
+        config.validate_implementation()
+        # The extension is optional on the default Python path.
+        try:
+            # First Party
+            from lmcache.v1.distributed._rust_core import ObjectKeyBatch, RustDramL1
+        except ImportError as exc:
+            raise RuntimeError(
+                "Rust DRAM requires an LMCache build with LMCACHE_BUILD_RUST_CORE=1"
+            ) from exc
+
+        memory = config.memory_config
+        size, alignment = memory.size_in_bytes, memory.align_bytes
+        self._config = config
+        self._l1_manager_id = next_l1_manager_id()
+        self._batch_type = ObjectKeyBatch
+        self._core = RustDramL1(
+            size,
+            alignment,
+            config.write_ttl_seconds * 1000,
+            config.read_ttl_seconds * 1000,
+            external=True,
+            segment=pinned_pool_segment_bytes(size),
+        )
+        self._pool: _PinnedPool | None = _PinnedPool(
+            MixedMemoryAllocator(size, align_bytes=alignment)
+        )
+        self._lock = RLock()
+        self._listeners: list[L1ManagerListener] = []
+        self._event_bus = get_event_bus()
+        self._staging: dict[ObjectKey, dict[str, _RustMemoryObj]] = {}
+        self._quarantine: list[_RustMemoryObj] = []
+        BaseL1Manager.register_gauges(self)
+
+    @property
+    def l1_manager_id(self) -> int:
+        return self._l1_manager_id
+
+    @property
+    def config(self) -> DRAML1ManagerConfig:
+        return self._config
+
+    @property
+    def backend_type(self) -> L1BackendType:
+        return L1BackendType.DRAM
+
+    def get_memory_tags(self) -> MemoryTags:
+        return MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.LOCAL)
+
+    @l1_mgr_synchronized
+    def register_listener(self, listener: L1ManagerListener) -> None:
+        self._listeners.append(listener)
+
+    @l1_mgr_synchronized
+    def unregister_listener(self, listener: L1ManagerListener) -> None:
+        self._listeners.remove(listener)
+
+    def _batch(self, keys: Iterable[ObjectKey]) -> "ObjectKeyBatch":
+        return self._batch_type.from_identities([key.identity for key in keys])
+
+    def _memory_obj(self, handle: "MemoryHandle") -> _RustMemoryObj:
+        if self._pool is None:
+            raise RuntimeError("Rust DRAM pool is closed")
+        return _RustMemoryObj(self._pool, handle, self.l1_manager_id)
+
+    def _read_results(
+        self,
+        keys: list[ObjectKey],
+        outcomes: list[tuple[int, "MemoryHandle | None"]],
+    ) -> dict[ObjectKey, L1OperationResult]:
+        return {
+            key: (
+                L1Error(code),
+                self._memory_obj(handle) if handle is not None else None,
+            )
+            for key, (code, handle) in zip(keys, outcomes, strict=True)
+        }
+
+    def _notify(
+        self,
+        method: str,
+        event: EventType | None,
+        keys: list[ObjectKey],
+        **metadata: object,
+    ) -> None:
+        if not keys:
+            return
+        for listener in self._listeners:
+            getattr(listener, method)(keys)
+        if event is not None:
+            self._event_bus.publish(
+                Event(
+                    event_type=event,
+                    metadata={"l1_tag": self.config.tag, "keys": keys, **metadata},
+                )
+            )
+
+    def _notify_sizes(
+        self, method: str, event: EventType, sizes: dict[ObjectKey, int]
+    ) -> None:
+        self._notify(
+            method,
+            event,
+            list(sizes),
+            meta=[L1ObjectMeta(size, self.backend_type) for size in sizes.values()],
+        )
+
+    def _report_read_reserved(self, keys: list[ObjectKey]) -> None:
+        self._notify("on_l1_keys_reserved_read", EventType.L1_READ_RESERVED, keys)
+
+    @l1_mgr_synchronized
+    def reserve_read(
+        self, keys: list[ObjectKey], read_locks: int = 1
+    ) -> dict[ObjectKey, L1OperationResult]:
+        outcomes = self._core.reserve_read(
+            self._batch(keys), validate_read_locks(read_locks)
+        )
+        results = self._read_results(keys, outcomes)
+        self._report_read_reserved(
+            [key for key, (_, obj) in results.items() if obj is not None]
+        )
+        return results
+
+    @l1_mgr_synchronized
+    def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
+        return self._read_results(keys, self._core.unsafe_read(self._batch(keys)))
+
+    @l1_mgr_synchronized
+    def finish_read(
+        self, keys: list[ObjectKey], read_locks: int = 1
+    ) -> dict[ObjectKey, L1Error]:
+        outcomes = self._core.finish_read_by_key(
+            self._batch(keys), validate_read_locks(read_locks)
+        )
+        results = {}
+        deleted = {}
+        for key, (code, size) in zip(keys, outcomes, strict=True):
+            results[key] = L1Error(code)
+            if size is not None:
+                deleted[key] = size
+        self._notify(
+            "on_l1_keys_read_finished",
+            EventType.L1_READ_FINISHED,
+            [key for key, result in results.items() if result == L1Error.SUCCESS],
+        )
+        self._report_deleted(deleted)
+        return results
+
+    def _discard(self, obj: _RustMemoryObj) -> None:
+        if obj.is_pinned:
+            self._quarantine.append(obj)
+
+    def _prune_staging(self, key: ObjectKey, tag: str | None = None) -> None:
+        writers = self._staging.get(key)
+        if writers is None:
+            return
+        tags = tuple(writers) if tag is None else (tag,)
+        for name in tags:
+            obj = writers.get(name)
+            if obj is not None and not obj.handle.writer_is_active():
+                self._discard(writers.pop(name))
+        if not writers:
+            del self._staging[key]
+
+    @l1_mgr_synchronized
+    def reserve_write(
+        self,
+        keys: list[ObjectKey],
+        is_temporary: list[bool],
+        layout_desc: MemoryLayoutDesc,
+        tag: str = "",
+        *,
+        allow_resident: bool = False,
+    ) -> dict[ObjectKey, L1OperationResult]:
+        if self._pool is None:
+            raise RuntimeError("Rust DRAM pool is closed")
+        if len(keys) != len(is_temporary):
+            raise ValueError("One temporary flag is required per key")
+        temporary = dict(zip(keys, is_temporary, strict=True))
+        keys = list(temporary)
+        size = sum(
+            shape.numel() * dtype.itemsize
+            for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
+        )
+        if not keys:
+            return {}
+        layout = MemoryLayoutDesc(list(layout_desc.shapes), list(layout_desc.dtypes))
+        batch = self._batch(keys)
+        if any(tag in self._staging.get(key, {}) for key in keys):
+            # Release the adapter's own reference before retrying allocation.
+            # Exposed views and quarantined writers still retain their leases.
+            self._core.reap_expired_writers(batch, tag)
+            for key in keys:
+                self._prune_staging(key, tag)
+        outcomes = self._core.reserve_write(
+            batch,
+            size,
+            list(temporary.values()),
+            tag,
+            allow_resident=allow_resident,
+            layout=layout,
+        )
+        results: dict[ObjectKey, L1OperationResult] = {}
+        successful = []
+        try:
+            for key, (code, handle) in zip(keys, outcomes, strict=True):
+                self._prune_staging(key, tag)
+                if handle is None:
+                    results[key] = (L1Error(code), None)
+                    continue
+                obj = self._memory_obj(handle)
+                obj.is_temporary = temporary[key]
+                self._staging.setdefault(key, {})[tag] = obj
+                results[key] = (L1Error.SUCCESS, obj)
+                successful.append(key)
+        except Exception:
+            self._core.finish_write_and_delete(
+                batch, [handle for _, handle in outcomes], tag
+            )
+            for key in successful:
+                self._prune_staging(key, tag)
+            raise
+        self._notify(
+            "on_l1_keys_reserved_write",
+            EventType.L1_WRITE_RESERVED,
+            successful,
+            tag=tag,
+        )
+        return results
+
+    def _writers(self, keys: list[ObjectKey], tag: str) -> list["MemoryHandle | None"]:
+        return [
+            obj.handle
+            if (obj := self._staging.get(key, {}).get(tag)) is not None
+            else None
+            for key in keys
+        ]
+
+    def _consume_staging(
+        self, key: ObjectKey, tag: str, admitted: bool
+    ) -> _RustMemoryObj:
+        writers = self._staging[key]
+        obj = writers.pop(tag)
+        if not writers:
+            del self._staging[key]
+        if not admitted:
+            self._discard(obj)
+        return obj
+
+    @l1_mgr_synchronized
+    def finish_write(
+        self, keys: list[ObjectKey], tag: str = ""
+    ) -> dict[ObjectKey, L1Error]:
+        keys = list(dict.fromkeys(keys))
+        batch = self._batch(keys)
+        resident = self._core.residents(batch)
+        codes = self._core.finish_write(batch, self._writers(keys, tag), tag)
+        results = dict(zip(keys, map(L1Error, codes), strict=True))
+        stored = {}
+        for key, old_size in zip(keys, resident, strict=True):
+            if results[key] != L1Error.SUCCESS:
+                continue
+            obj = self._consume_staging(key, tag, old_size is None)
+            if old_size is None and not obj.is_temporary:
+                stored[key] = obj.get_size()
+        self._notify_sizes(
+            "on_l1_keys_write_finished", EventType.L1_WRITE_FINISHED, stored
+        )
+        return results
+
+    @l1_mgr_synchronized
+    def finish_write_and_reserve_read(
+        self, keys: list[ObjectKey], read_locks: int = 1, tag: str = ""
+    ) -> dict[ObjectKey, L1OperationResult]:
+        keys = list(dict.fromkeys(keys))
+        batch = self._batch(keys)
+        resident = self._core.residents(batch)
+        outcomes = self._core.finish_write_and_reserve_read(
+            batch, self._writers(keys, tag), validate_read_locks(read_locks), tag
+        )
+        results = self._read_results(keys, outcomes)
+        stored, resident_hits = {}, []
+        for key, old_size in zip(keys, resident, strict=True):
+            if results[key][0] != L1Error.SUCCESS:
+                continue
+            obj = self._consume_staging(key, tag, old_size is None)
+            if old_size is None:
+                stored[key] = obj.get_size()
+            else:
+                resident_hits.append(key)
+        self._report_read_reserved(resident_hits)
+        self._notify_sizes(
+            "on_l1_keys_finish_write_and_reserve_read",
+            EventType.L1_WRITE_FINISHED_AND_READ_RESERVED,
+            stored,
+        )
+        return results
+
+    @l1_mgr_synchronized
+    def finish_write_and_delete(
+        self, keys: list[ObjectKey], tag: str = ""
+    ) -> dict[ObjectKey, L1Error]:
+        keys = list(dict.fromkeys(keys))
+        batch = self._batch(keys)
+        resident = self._core.residents(batch)
+        codes = self._core.finish_write_and_delete(batch, self._writers(keys, tag), tag)
+        results = dict(zip(keys, map(L1Error, codes), strict=True))
+        gone = []
+        for key, old_size in zip(keys, resident, strict=True):
+            if results[key] == L1Error.SUCCESS:
+                self._consume_staging(key, tag, admitted=False)
+                if old_size is None and key not in self._staging:
+                    gone.append(key)
+        self._notify("on_l1_keys_deleted_by_manager", None, gone)
+        return results
+
+    def _report_deleted(self, sizes: dict[ObjectKey, int]) -> None:
+        self._notify_sizes(
+            "on_l1_keys_deleted_by_manager", EventType.L1_KEYS_EVICTED, sizes
+        )
+
+    def _delete(
+        self, keys: list[ObjectKey], *, force: bool, clear: bool
+    ) -> dict[ObjectKey, L1Error]:
+        batch = self._batch(keys)
+        before = self._core.residents(batch)
+        codes = self._core.delete(batch, force, clear=clear)
+        after = self._core.residents(batch) if clear else [None] * len(keys)
+        results = dict(zip(keys, map(L1Error, codes), strict=True))
+        removed, gone = {}, []
+        for key, old_size, new_size in zip(keys, before, after, strict=True):
+            self._prune_staging(key)
+            if results[key] != L1Error.SUCCESS:
+                continue
+            if old_size is not None and new_size is None:
+                removed[key] = old_size
+            if old_size is None and key not in self._staging:
+                gone.append(key)
+        self._report_deleted(removed)
+        self._notify("on_l1_keys_deleted_by_manager", None, gone)
+        return results
+
+    @l1_mgr_synchronized
+    def delete(
+        self, keys: list[ObjectKey], force: bool = False
+    ) -> dict[ObjectKey, L1Error]:
+        return self._delete(list(dict.fromkeys(keys)), force=force, clear=False)
+
+    @l1_mgr_synchronized
+    def touch_keys(self, keys: list[ObjectKey]) -> None:
+        self._notify("on_l1_keys_accessed", EventType.L1_KEYS_ACCESSED, keys)
+
+    @l1_mgr_synchronized
+    def clear(self, force: bool = False) -> None:
+        keys = dict.fromkeys(
+            ObjectKey(
+                chunk_hash=identity.chunk_hash,
+                model_name=identity.model_name,
+                kv_rank=identity.kv_rank,
+                object_group_id=identity.object_group_id,
+                cache_salt=identity.cache_salt,
+                tags=identity.tags,
+            )
+            for identity in self._core.keys()
+        )
+        self._delete(list(keys), force=force, clear=True)
+
+    def is_key_evictable(self, key: ObjectKey) -> bool:
+        return self._core.is_evictable(self._batch([key]))
+
+    def get_memory_usage(self) -> tuple[int, int]:
+        return self._core.memory_usage()
+
+    def get_staging_memory_usage(self) -> int:
+        return self._core.staging_bytes()
+
+    @l1_mgr_synchronized
+    def get_quarantined_memory_usage(self) -> int:
+        return sum(obj.get_size() for obj in self._quarantine)
+
+    @l1_mgr_synchronized
+    def track_prefetch_locked(self, keys: list[ObjectKey]) -> None:
+        self._core.track_prefetch_locked(self._batch(keys))
+
+    def get_prefetch_locked_bytes(self) -> int:
+        return self._core.prefetch_locked_bytes()
+
+    def get_capacity_bytes(self) -> int:
+        return self.config.memory_config.size_in_bytes
+
+    @l1_mgr_synchronized
+    def get_l1_memory_desc(self) -> L1MemoryDesc | None:
+        if self._pool is None:
+            return None
+        return L1MemoryDesc(
+            ptr=self._pool.ptr,
+            size=self.get_capacity_bytes(),
+            align_bytes=self.config.memory_config.align_bytes,
+            stable_registration_size=self.get_capacity_bytes(),
+        )
+
+    @l1_mgr_synchronized
+    def report_status(self) -> dict[str, object]:
+        used, total = self.get_memory_usage()
+        return {
+            **self._core.status(),
+            "is_healthy": self.memcheck(),
+            "implementation": "rust",
+            "backend": self.backend_type.value,
+            "quarantined_object_count": len(self._quarantine),
+            "quarantined_bytes": self.get_quarantined_memory_usage(),
+            "memory_used_bytes": used,
+            "memory_total_bytes": total,
+            "memory_configured_bytes": self.get_capacity_bytes(),
+            "memory_usage_ratio": used / total,
+            "write_ttl_seconds": self.config.write_ttl_seconds,
+            "read_ttl_seconds": self.config.read_ttl_seconds,
+        }
+
+    def memcheck(self) -> bool:
+        return self._core.memcheck()
+
+    @l1_mgr_synchronized
+    def close(self) -> None:
+        if self._pool is not None:
+            self._core.reset()
+            self._staging.clear()
+            self._quarantine.clear()
+            self._pool = None
+            BaseL1Manager.unregister_gauges(self._l1_manager_id)
