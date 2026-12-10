@@ -7,12 +7,12 @@ in the multiprocess cache server.
 # Standard
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Optional, overload
+from typing import TYPE_CHECKING, Any, Optional, overload
 import threading
 import time
 
 # First Party
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import CHUNK_HASH_BYTES, IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.periodic_thread import (
     PeriodicThread,
@@ -24,6 +24,57 @@ from lmcache.v1.common.periodic_thread import (
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, num_packed_tokens
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import ObjectKey
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed._rust_core import ObjectKeyBatch
+    from lmcache.v1.distributed.l1_manager.rust_dram import RustDramL1Manager
+
+
+@dataclass
+class NativeReadCapture:
+    owner: "RustDramL1Manager"
+    batch: "ObjectKeyBatch"
+    start_chunk: int
+    lookup_key: IPCCacheServerKey
+    deadline: float
+    _claimed: bytearray = field(init=False, repr=False)
+    _claim_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def __post_init__(self) -> None:
+        self._claimed = bytearray(len(self.batch))
+
+    def match(self, batch: "ObjectKeyBatch", start_chunk: int) -> bool:
+        pos = start_chunk - self.start_chunk
+        return 0 <= pos <= len(self.batch) - len(batch) and self.batch[
+            pos : pos + len(batch)
+        ].matches(batch)
+
+    def claim(
+        self, start_chunk: int, length: int, *, whole: bool = False
+    ) -> "ObjectKeyBatch":
+        """Transfer this reader's positions at most once, before their TTL."""
+        start = start_chunk - self.start_chunk
+        stop = start + length
+        if start < 0 or stop > len(self.batch):
+            raise ValueError("Requested positions are outside the native read capture")
+        with self._claim_lock:
+            if time.monotonic() >= self.deadline or (
+                whole and any(self._claimed[start:stop])
+            ):
+                return self.batch[:0]
+            if self._claimed.find(1, start, stop) < 0:
+                selected = self.batch[start:stop]
+            else:
+                selected = self.batch.select(
+                    [i for i in range(start, stop) if not self._claimed[i]]
+                )
+            self._claimed[start:stop] = b"\x01" * length
+            return selected
+
+    def finish(self, batch: "ObjectKeyBatch") -> None:
+        self.owner.finish_native_read(batch, self.deadline)
+
 
 logger = init_logger(__name__)
 
@@ -53,6 +104,11 @@ class Session:
     lookup_ipc_key: Optional[IPCCacheServerKey] = None
     prefetch_hit_chunks: int = -1
     prefetch_locked_gids: tuple = ()
+    _packed_hashes: bytes = field(default=b"", init=False, repr=False)
+    _native_read: NativeReadCapture | None = field(default=None, init=False, repr=False)
+    _retired_native_reads: list[NativeReadCapture] = field(
+        default_factory=list, init=False, repr=False
+    )
     _prefetch_owners: dict[ObjectKey, int] = field(default_factory=dict, repr=False)
     extras: dict[str, Any] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -87,6 +143,7 @@ class Session:
             return
         hashes = self.hasher.client_chunk_hashes(key)
         with self._lock:
+            self._materialize_packed_prefix()
             if len(hashes) > self.num_chunks_processed:
                 self.chunk_hashes.extend(hashes[self.num_chunks_processed :])
                 self.num_chunks_processed = len(hashes)
@@ -94,6 +151,34 @@ class Session:
             self.client_hashed_tokens = max(
                 self.client_hashed_tokens, len(hashes) * self.hasher.chunk_size
             )
+
+    def ingest_packed_hashes(self, key: IPCCacheServerKey) -> bytes:
+        """Return the session's contiguous hashes, preserving its prior prefix."""
+        self.hasher.validate_client_chunk_hashes()
+        with self._lock:
+            if self.chunk_hashes:
+                self._packed_hashes = b"".join(self.chunk_hashes)
+                self.chunk_hashes.clear()
+            hashes = key.chunk_hashes
+            prior_len = len(self._packed_hashes)
+            if len(hashes) > prior_len:
+                self._packed_hashes = (
+                    self._packed_hashes + hashes[prior_len:] if prior_len else hashes
+                )
+                self.num_chunks_processed = len(self._packed_hashes) // CHUNK_HASH_BYTES
+                self.last_prefix_hash = self._packed_hashes[-CHUNK_HASH_BYTES:]
+            self.client_hashed_tokens = max(
+                self.client_hashed_tokens,
+                len(hashes) // CHUNK_HASH_BYTES * self.hasher.chunk_size,
+            )
+            return self._packed_hashes
+
+    def get_packed_hashes(self) -> bytes:
+        """Snapshot the cached packed prefix, if it covers the prompt."""
+        with self._lock:
+            if self.tokens:
+                return b""
+            return self._packed_hashes
 
     @overload
     def get_hashes(self, start: int, end: int) -> list: ...
@@ -200,6 +285,16 @@ class Session:
                 prefix,
             )
 
+    def _materialize_packed_prefix(self) -> None:
+        """Expand the retained prefix only when a compatibility caller needs it."""
+        if self._packed_hashes:
+            packed = self._packed_hashes
+            self.chunk_hashes.extend(
+                packed[i : i + CHUNK_HASH_BYTES]
+                for i in range(0, len(packed), CHUNK_HASH_BYTES)
+            )
+            self._packed_hashes = b""
+
     def _compute_hash(self, end_chunk: int) -> None:
         """Compute rolling hashes up to end_chunk.
 
@@ -208,6 +303,7 @@ class Session:
         Args:
             end_chunk: Compute hashes up to (but not including) this chunk.
         """
+        self._materialize_packed_prefix()
         stride = self.hasher.chunk_size * TOKEN_STRIDE
         # Slicing a memoryview does not copy; slicing the bytes would.
         view = memoryview(self.tokens)
@@ -229,22 +325,41 @@ class Session:
     def begin_lookup(self, key: IPCCacheServerKey) -> None:
         """Record a new lookup and reset the previous lookup's result."""
         with self._lock:
+            if self._native_read is not None and len(self._native_read.batch):
+                self._retired_native_reads.append(self._native_read)
             self.lookup_ipc_key = key
             self.prefetch_hit_chunks = -1
             self.prefetch_locked_gids = ()
             self._prefetch_owners.clear()
+            self._native_read = None
 
     def record_prefetch_result(
         self,
         hit_chunks: int,
         locked_gids: tuple[int, ...],
         l1_owners: dict[ObjectKey, int] | None = None,
+        native_read: NativeReadCapture | None = None,
     ) -> None:
         """Record the lock set acquired by the current lookup."""
         with self._lock:
+            if (
+                native_read is not None
+                and self.lookup_ipc_key is not native_read.lookup_key
+            ):
+                self._retired_native_reads.append(native_read)
+                return
             self.prefetch_hit_chunks = hit_chunks
             self.prefetch_locked_gids = locked_gids
             self._prefetch_owners = dict(l1_owners) if l1_owners is not None else {}
+            self._native_read = native_read
+
+    def get_native_read(self) -> NativeReadCapture | None:
+        with self._lock:
+            return self._native_read
+
+    def get_retired_native_reads(self) -> tuple[NativeReadCapture, ...]:
+        with self._lock:
+            return tuple(self._retired_native_reads)
 
     def get_prefetch_owners(self) -> dict[ObjectKey, int]:
         """Snapshot the L1 owners whose read locks this session's lookup retained."""

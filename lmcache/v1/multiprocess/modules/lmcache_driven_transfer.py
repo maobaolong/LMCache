@@ -2,10 +2,12 @@
 """LMCache-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import Any, Sequence
+from functools import partial
+from itertools import count
+from typing import TYPE_CHECKING, Any, Sequence
 import threading
 import time
 
@@ -73,6 +75,22 @@ from lmcache.v1.platform.fd_channel import (
 )
 from lmcache.v1.transport.errors import InvalidRequestError
 import lmcache.lmcache_native as lmcache_native
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed._rust_core import ObjectKeyBatch
+    from lmcache.v1.distributed.l1_manager.rust_dram import (
+        RustDramL1Manager,
+        _RustMemoryObj,
+    )
+
+
+@dataclass
+class _NativeWrites:
+    owner: "RustDramL1Manager"
+    groups: "list[tuple[ObjectKeyBatch, list[_RustMemoryObj | None]]]"
+    extra_attributes: dict[str, object] | None
+
 
 logger = init_logger(__name__)
 
@@ -307,6 +325,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             self._release_imported_event,
             payload_type=tuple[int, int],
         )
+        self._native_completion_ids = count()
+        self._native_completions: dict[int, Callable[[], None]] = {}
+        self._device_host_func_dispatcher.register(
+            "finish_native_request", self._finish_native_request, payload_type=int
+        )
         self._device_host_func_dispatcher.start()
 
         # None when no path is configured, the platform is unsupported, or
@@ -340,6 +363,26 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         entry = self.get_and_touch_context_entry(instance_id)
         if entry is not None:
             entry.cache_context.release_imported_event(import_token)
+
+    def _finish_native_request(self, ticket: int) -> None:
+        with self._lock:
+            complete = self._native_completions.pop(ticket, None)
+        if complete is not None:
+            complete()
+
+    def _schedule_native_completion(
+        self, stream: Any, complete: Callable[[], None]
+    ) -> None:
+        with self._lock:
+            ticket = next(self._native_completion_ids)
+            self._native_completions[ticket] = complete
+        submit_callback_to_stream(stream, "finish_native_request", ticket)
+
+    def _complete_native_writes(self, writes: _NativeWrites, commit: bool) -> None:
+        for batch, objects in writes.groups:
+            self._ctx.storage_manager.finish_native_write(
+                writes.owner, batch, objects, commit, writes.extra_attributes
+            )
 
     def _finish_write(self, l1_owners: dict[ObjectKey, int]) -> None:
         """Admit a store's reserved objects once their device copies landed.
@@ -540,6 +583,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             entries = list(self._cache_contexts.values())
             self._cache_contexts.clear()
         self._release_entries(entries)
+        with self._lock:
+            self._native_completions.clear()
         if self._fd_channel is not None:
             set_fd_resolver(None)
             self._fd_channel.close()
@@ -892,8 +937,26 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             raise RuntimeError("Registered cache context has no event backend")
 
         num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
-        obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
-            key, list(range(num_object_groups)), entry.token_hasher
+        gids = list(range(num_object_groups))
+        native_owner = (
+            self._ctx.storage_manager.native_request_write_l1()
+            if isinstance(key, IPCCacheServerKey) and key.chunk_hashes
+            else None
+        )
+        native_batches = (
+            self._ctx.resolve_native_obj_keys(key, gids, entry.token_hasher)
+            if native_owner
+            else None
+        )
+        # Repeated wire hashes use the legacy store's dictionary semantics.
+        if native_batches is not None and any(
+            batch.has_duplicates() for batch in native_batches
+        ):
+            native_batches = None
+        obj_keys_per_obj_group = (
+            self._ctx.resolve_obj_keys(key, gids, entry.token_hasher)
+            if native_batches is None
+            else []
         )
         unfull_obj_keys = (
             self._ctx.resolve_unfull_chunk_obj_keys(
@@ -902,7 +965,17 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             if key.has_unfull_chunk(chunk_size)
             else []
         )
-        num_chunks = len(obj_keys_per_obj_group[0])
+        num_chunks = len(
+            native_batches[0]
+            if native_batches is not None
+            else obj_keys_per_obj_group[0]
+        )
+        native_writes = (
+            _NativeWrites(native_owner, [], key.request_configs)
+            if native_batches is not None and native_owner is not None
+            else None
+        )
+        native_stored: list[list[bool]] = []
 
         # NOTE: different engine groups may have different block sizes, so
         # ``blocks_per_chunk[i]`` is the number of blocks in one chunk for
@@ -994,8 +1067,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             # report covers every rank's keys. Published before finish_write
             # is enqueued so the token bindings precede the write-finished
             # events on the bus.
-            if key.worker_id == 0 and self._ctx.event_bus.has_subscribers(
-                EventType.MP_TOKENS
+            if (
+                native_batches is None
+                and key.worker_id == 0
+                and self._ctx.event_bus.has_subscribers(EventType.MP_TOKENS)
             ):
                 self._publish_token_bindings(key, obj_keys_per_obj_group[0], chunk_size)
 
@@ -1022,37 +1097,50 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             store_succeeded = False
             try:
                 for obj_group_id in range(num_object_groups):
-                    obj_keys = obj_keys_per_obj_group[obj_group_id]
                     skip_mask = skipped_chunks[obj_group_id]
                     if skip_chunks is not None:
                         skip_mask = [
                             s or (i < len(skip_chunks) and skip_chunks[i])
                             for i, s in enumerate(skip_mask)
                         ]
-                    keys_to_reserve = [
-                        k for i, k in enumerate(obj_keys) if not skip_mask[i]
-                    ]
                     layout_desc = get_layout_desc(
                         cache_context,
                         chunk_size,
                         object_group_id=obj_group_id,
                     )
-                    reserved_dict = self._ctx.storage_manager.reserve_write(
-                        keys_to_reserve, layout_desc
-                    )
-                    all_dict.update(reserved_dict)
-                    l1_owners.update(l1_owners_of(reserved_dict))
-                    if reserved_dict:
-                        total_bytes += next(
-                            iter(reserved_dict.values())
-                        ).get_size() * len(reserved_dict)
-
-                    # Keys not in reserved_dict (all-null chunks skipped above, or
-                    # skipped by the storage manager) become None entries; the
-                    # helper skips them for D2H.
-                    memory_objs: list[MemoryObj | None] = [
-                        reserved_dict.get(obj_key) for obj_key in obj_keys
-                    ]
+                    memory_objs: list[MemoryObj | None]
+                    if native_batches is not None and native_writes is not None:
+                        positions = [i for i, skip in enumerate(skip_mask) if not skip]
+                        memory_objs = [None] * num_chunks
+                        if positions:
+                            batch = native_batches[obj_group_id].select(positions)
+                            objects = self._ctx.storage_manager.reserve_native_write(
+                                native_writes.owner, batch, layout_desc
+                            )
+                            native_writes.groups.append((batch, objects))
+                            for pos, obj in zip(positions, objects, strict=True):
+                                memory_objs[pos] = obj
+                                if obj is not None:
+                                    total_bytes += obj.get_size()
+                        native_stored.append([obj is not None for obj in memory_objs])
+                    else:
+                        obj_keys = obj_keys_per_obj_group[obj_group_id]
+                        keys_to_reserve = [
+                            k for i, k in enumerate(obj_keys) if not skip_mask[i]
+                        ]
+                        reserved_dict = self._ctx.storage_manager.reserve_write(
+                            keys_to_reserve, layout_desc
+                        )
+                        all_dict.update(reserved_dict)
+                        l1_owners.update(l1_owners_of(reserved_dict))
+                        if reserved_dict:
+                            total_bytes += next(
+                                iter(reserved_dict.values())
+                            ).get_size() * len(reserved_dict)
+                        # Leave absent positions in place for block indexing.
+                        memory_objs = [
+                            reserved_dict.get(obj_key) for obj_key in obj_keys
+                        ]
 
                     # NOTE: batch_size must stay 1 for store.
                     cache_context.transfer_object_group(
@@ -1086,6 +1174,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 # A write may still land in the reserved slab space: keep the
                 # reservations rather than abort them.
                 l1_owners = {}
+                if native_writes is not None:
+                    for _, objects in native_writes.groups:
+                        native_writes.owner.quarantine_batch_writes(objects)
+                    native_writes.groups.clear()
                 raise
             except Exception:
                 logger.exception("Cannot store keys due to exception")
@@ -1093,30 +1185,40 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 event_backend.record_event(event, cache_context.stream)
                 # Fail closed: commit the reserved objects only when every chunk
                 # copied successfully; otherwise the whole store is skipped.
-                stored_count = len(all_dict) if store_succeeded else 0
-                if stored_count:
-                    submit_callback_to_stream(
-                        cache_context.cupy_stream,
-                        "finish_write",
-                        l1_owners,
-                    )
+                stored_count = 0
+                if native_writes is not None:
+                    if store_succeeded:
+                        stored_count = sum(sum(row) for row in native_stored)
+                    if native_writes.groups:
+                        self._schedule_native_completion(
+                            cache_context.cupy_stream,
+                            partial(
+                                self._complete_native_writes,
+                                native_writes,
+                                store_succeeded,
+                            ),
+                        )
                 else:
-                    total_bytes = 0
-                    if l1_owners:
+                    stored_count = len(all_dict) if store_succeeded else 0
+                    if stored_count:
+                        submit_callback_to_stream(
+                            cache_context.cupy_stream, "finish_write", l1_owners
+                        )
+                    elif l1_owners:
                         # Abort after the partial copies drain, not at write TTL.
                         submit_callback_to_stream(
                             cache_context.cupy_stream, "abort_write", l1_owners
                         )
-                # Report only chunks that actually stored, plus the unfull
-                # chunk's tokens when every object group stored it.
-                stored_chunks = (
-                    sum(
+                if not stored_count:
+                    total_bytes = 0
+                    stored_chunks = 0
+                elif native_writes is not None:
+                    stored_chunks = sum(map(any, zip(*native_stored, strict=True)))
+                else:
+                    stored_chunks = sum(
                         any(keys[i] in all_dict for keys in obj_keys_per_obj_group)
                         for i in range(num_chunks)
                     )
-                    if stored_count
-                    else 0
-                )
                 num_tokens = stored_chunks * chunk_size
                 if (
                     stored_count
@@ -1158,11 +1260,17 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             if mask_object_groups is None
             else [g for g in mask_object_groups if 0 <= g < num_object_groups]
         )
-        stored_mask = [
-            store_succeeded
-            and all(obj_keys_per_obj_group[g][i] in all_dict for g in mask_gids)
-            for i in range(num_chunks)
-        ]
+        if native_writes is not None:
+            stored_mask = [
+                store_succeeded and all(native_stored[g][i] for g in mask_gids)
+                for i in range(num_chunks)
+            ]
+        else:
+            stored_mask = [
+                store_succeeded
+                and all(obj_keys_per_obj_group[g][i] in all_dict for g in mask_gids)
+                for i in range(num_chunks)
+            ]
         if unfull_obj_keys:
             stored_mask.append(
                 store_succeeded
@@ -1278,8 +1386,28 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             raise RuntimeError("Registered cache context has no event backend")
 
         num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
-        obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
-            key, list(range(num_object_groups)), entry.token_hasher
+        session = (
+            self._ctx.session_manager.get(key.request_id)
+            if isinstance(key, IPCCacheServerKey)
+            else None
+        )
+        capture = session.get_native_read() if session is not None else None
+        native_batch = None
+        if capture is not None and num_object_groups == 1:
+            batches = self._ctx.resolve_native_obj_keys(key, [0], entry.token_hasher)
+            if batches is None and not key.chunk_hashes:
+                (legacy,) = self._ctx.resolve_obj_keys(key, [0], entry.token_hasher)
+                batches = [capture.owner.batch_from_keys(legacy)]
+            start = key.start // chunk_size
+            if batches is None or not capture.match(batches[0], start):
+                raise InvalidRequestError("RETRIEVE does not match the native lookup")
+            native_batch = batches[0]
+        obj_keys_per_obj_group = (
+            self._ctx.resolve_obj_keys(
+                key, list(range(num_object_groups)), entry.token_hasher
+            )
+            if native_batch is None
+            else []
         )
         unfull_obj_keys = (
             self._ctx.resolve_unfull_chunk_obj_keys(
@@ -1288,7 +1416,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             if key.has_unfull_chunk(chunk_size)
             else []
         )
-        num_chunks = len(obj_keys_per_obj_group[0])
+        num_chunks = len(
+            native_batch if native_batch is not None else obj_keys_per_obj_group[0]
+        )
 
         # CPU-synchronous sentinel: a GPU retrieve is about to be enqueued.
         # Must be published via publish() (not publish_on_stream) so the
@@ -1395,34 +1525,51 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 if g not in skipped_groups
             )
 
-            prefetched_keys: list[ObjectKey] = []
-            read_owners = self._ctx.get_read_owners(key.request_id)
-            retained_keys = [
-                obj_key
-                for group, keys in enumerate(obj_keys_per_obj_group)
-                if group not in skipped_groups
-                for obj_key in keys[group_skips[group] :]
-            ] + unfull_retained_keys
-            # Capture every retained lock before enqueuing GPU work, including
-            # groups that a later transfer failure may leave unvisited.
-            read_completion = self._ctx.storage_manager.prepare_read_completion(
-                retained_keys, read_owners
-            )
+            retrieved_count = 0
+            read_completion = []
+            read_owners = None
+            if native_batch is None:
+                read_owners = self._ctx.get_read_owners(key.request_id)
+                retained_keys = [
+                    obj_key
+                    for group, keys in enumerate(obj_keys_per_obj_group)
+                    if group not in skipped_groups
+                    for obj_key in keys[group_skips[group] :]
+                ] + unfull_retained_keys
+                # Capture all retained locks even when a later copy fails.
+                read_completion = self._ctx.storage_manager.prepare_read_completion(
+                    retained_keys, read_owners
+                )
             total_bytes = 0
             retrieve_succeeded = True
+            native_release = (
+                capture.claim(key.start // chunk_size, len(native_batch), whole=True)
+                if native_batch is not None and capture is not None
+                else None
+            )
             try:
                 for obj_group_id in range(num_object_groups):
                     if obj_group_id in skipped_groups:
                         continue
                     skip = group_skips[obj_group_id]
-                    in_window_keys = obj_keys_per_obj_group[obj_group_id][skip:]
-                    # Only an unfull chunk: no full chunk to read.
-                    if unfull_obj_keys and (not in_window_keys):
-                        continue
-                    found_keys, window_objs = self._ctx.storage_manager.unsafe_read(
-                        in_window_keys, l1_owners=read_owners
-                    )
-                    if not window_objs or found_keys != in_window_keys:
+                    if native_batch is not None and capture is not None:
+                        window_objs = (
+                            capture.owner.read_native_batch(
+                                native_release, capture.deadline
+                            )
+                            if native_release is not None and len(native_release)
+                            else None
+                        )
+                    else:
+                        in_window_keys = obj_keys_per_obj_group[obj_group_id][skip:]
+                        if unfull_obj_keys and not in_window_keys:
+                            continue
+                        found_keys, window_objs = self._ctx.storage_manager.unsafe_read(
+                            in_window_keys, l1_owners=read_owners
+                        )
+                        if found_keys != in_window_keys:
+                            window_objs = None
+                    if not window_objs:
                         logger.error("Some keys not found during retrieve!")
                         retrieve_succeeded = False
                         break
@@ -1440,7 +1587,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         transfer_key=transfer_key,
                         block_ids_host=gpu_block_ids,
                     )
-                    prefetched_keys.extend(in_window_keys)
+                    retrieved_count += len(window_objs)
                 if retrieve_succeeded and unfull_retained_keys:
                     total_bytes += self._retrieve_unfull_chunk_objects(
                         cache_context,
@@ -1455,18 +1602,28 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         max(0, skip_first_n_tokens - num_chunks * chunk_size),
                         chunk_size,
                     )
-                    prefetched_keys.extend(unfull_retained_keys)
+                    retrieved_count += len(unfull_retained_keys)
             except UnconfirmedDMAError:
                 # The copy may still run: keep the read locks, and raise so
                 # the engine gets an error, not the completion event.
-                retained_keys = []
+                read_completion = []
+                native_release = None
                 raise
             except Exception:
                 logger.exception("Cannot retrieve keys due to exception")
                 retrieve_succeeded = False
             finally:
                 event_backend.record_event(event, cache_context.stream)
-                if retained_keys:
+                if (
+                    native_release is not None
+                    and len(native_release)
+                    and capture is not None
+                ):
+                    self._schedule_native_completion(
+                        cache_context.cupy_stream,
+                        partial(capture.finish, native_release),
+                    )
+                elif read_completion:
                     submit_callback_to_stream(
                         cache_context.cupy_stream,
                         "finish_read_by_owner",
@@ -1475,7 +1632,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 num_tokens = (
                     num_chunks * chunk_size
                     + (key.end % chunk_size if unfull_obj_keys else 0)
-                    if len(prefetched_keys) == expected_retained
+                    if retrieved_count == expected_retained
                     else 0
                 )
                 self._ctx.event_bus.publish_on_stream(
@@ -1484,7 +1641,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         event_type=EventType.MP_RETRIEVE_END,
                         session_id=key.request_id,
                         metadata={
-                            "retrieved_count": len(prefetched_keys),
+                            "retrieved_count": retrieved_count,
                             "device": str(cache_context.device),
                             "engine_id": instance_id,
                             "model_name": model_name,
