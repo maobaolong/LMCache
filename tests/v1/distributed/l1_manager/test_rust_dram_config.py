@@ -91,12 +91,11 @@ def test_config_selects_l1_used_by_storage_manager(
         owners = l1_owners_of(reservations)
         storage.finish_write([key, other], owners)
         with monkeypatch.context() as probe:
-            if isinstance(l1, RustDramL1Manager):
 
-                def unexpected_materialization(*args: object) -> None:
-                    pytest.fail("The prefetch hit probe must only take read locks")
+            def unexpected_materialization(*args: object) -> None:
+                pytest.fail("The prefetch hit probe must only take read locks")
 
-                probe.setattr(l1, "reserve_read", unexpected_materialization)
+            probe.setattr(l1, "reserve_read", unexpected_materialization)
             task = storage.submit_prefetch_task(
                 PrefetchTaskSpec(
                     key_groups=[
@@ -139,51 +138,18 @@ def test_config_selects_l1_used_by_storage_manager(
         storage.close()
 
 
-@pytest.mark.parametrize("l1", [2], indirect=True)
-def test_rust_prefetch_preserves_batch_order_and_key_isolation(
-    l1: RustDramL1Manager,
-) -> None:
+def test_rust_prefetch_preserves_key_isolation(l1: RustDramL1Manager) -> None:
     tags = {"lmcache.tag.test": "a"}
     first = ObjectKey(b"one", "model", 0, cache_salt="scope", tags=tags)
-    last = ObjectKey(b"last", "model", 0, cache_salt="scope", tags=tags)
-    miss = ObjectKey(b"miss", "model", 0, cache_salt="scope", tags=tags)
     isolated = ObjectKey(b"one", "model", 0, cache_salt="other", tags=tags)
     tagged = ObjectKey(
         b"one", "model", 0, cache_salt="scope", tags={"lmcache.tag.test": "b"}
     )
-    keys = [first, last]
-    reserved = l1.reserve_write(keys, [False, False], _LAYOUT)
-    assert all(code == L1Error.SUCCESS for code, _ in reserved.values())
-    assert l1.finish_write(keys) == dict.fromkeys(keys, L1Error.SUCCESS)
-
-    # One packed row, including a duplicate and a miss.
-    assert l1.reserve_prefetch_hits([last, miss, first, last], 2) == [
-        True,
-        False,
-        True,
-        True,
-    ]
-    assert l1.get_prefetch_locked_bytes() == 16
-    assert l1.finish_read(keys, 2) == dict.fromkeys(keys, L1Error.SUCCESS)
-    assert l1.is_key_evictable(first)
-    assert not l1.is_key_evictable(last)
-    assert l1.finish_read([last], 2) == {last: L1Error.SUCCESS}
-    assert l1.get_prefetch_locked_bytes() == 0
-
-    # The same chunk hash may occur under different salts or tags.
-    assert l1.reserve_prefetch_hits([isolated, first, tagged], 1) == [
-        False,
-        True,
-        False,
-    ]
+    assert l1.reserve_write([first], [False], _LAYOUT)[first][0] == L1Error.SUCCESS
+    assert l1.finish_write([first]) == {first: L1Error.SUCCESS}
+    assert l1.reserve_prefetch_hits([isolated, first, tagged], 1) == [1]
     assert l1.finish_read([first]) == {first: L1Error.SUCCESS}
     assert l1.get_prefetch_locked_bytes() == 0
-
-    batch = [first, last]
-    assert l1.reserve_prefetch_hits(batch, 1) == [True, True]
-    batch[0] = miss  # A cached native batch must not outlive the input order.
-    assert l1.read_locked_views(batch) is None
-    assert l1.finish_read(keys) == dict.fromkeys(keys, L1Error.SUCCESS)
 
 
 @pytest.mark.cuda
@@ -300,7 +266,7 @@ def test_rust_deferred_view_keeps_its_block_after_close(
         obj.raw_tensor.fill_(19)
         del obj
         assert l1.finish_write([key]) == {key: L1Error.SUCCESS}
-        assert l1.reserve_prefetch_hits([key], 1) == [True]
+        assert l1.reserve_prefetch_hits([key], 1) == [0]
         views = l1.read_locked_views([key])
         assert views is not None and len(views) == 1
         assert l1.finish_read([key]) == {key: L1Error.SUCCESS}

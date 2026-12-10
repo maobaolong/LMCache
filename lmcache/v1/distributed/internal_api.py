@@ -257,12 +257,13 @@ class L1OrderedReadViews(Protocol):
 
 @runtime_checkable
 class L1PrefetchProbe(Protocol):
-    """Optional L1 operation for prefetch callers that only need hits."""
+    """Optional batch operation for callers that only need prefetch hits."""
 
+    @abstractmethod
     def reserve_prefetch_hits(
         self, keys: list[ObjectKey], read_locks: int
-    ) -> list[bool]:
-        """Return hits in input order and track their reserved read locks."""
+    ) -> list[int]:
+        """Acquire and track read locks, returning hit positions in input order."""
         ...
 
 

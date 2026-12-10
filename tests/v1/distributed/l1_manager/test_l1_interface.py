@@ -14,7 +14,11 @@ import torch
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import DRAML1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
+from lmcache.v1.distributed.internal_api import (
+    L1ManagerInterface,
+    L1ManagerListener,
+    L1PrefetchProbe,
+)
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_manager
 import lmcache.v1.memory_management as memory_management
 
@@ -256,3 +260,49 @@ def test_prefetch_locked_ends_with_the_prefetch_read(l1: L1ManagerInterface) -> 
     assert l1.reserve_read([key(5)])[key(5)][0] is L1Error.SUCCESS
     assert l1.get_prefetch_locked_bytes() == 0
     l1.finish_read([key(5)])
+
+
+def test_prefetch_probe_returns_hit_positions(l1: L1ManagerInterface) -> None:
+    assert isinstance(l1, L1PrefetchProbe)
+    first, missing, last = [key(i) for i in range(3)]
+    resident = [first, last]
+    l1.reserve_write(resident, [False, False], LAYOUT)
+    l1.finish_write(resident)
+
+    assert l1.reserve_prefetch_hits([last, missing, first, last], 2) == [0, 2, 3]
+    assert l1.get_prefetch_locked_bytes() == 2 * ALIGN
+    assert l1.finish_read(resident, read_locks=2) == dict.fromkeys(
+        resident, L1Error.SUCCESS
+    )
+    assert l1.get_prefetch_locked_bytes() == ALIGN
+    assert l1.finish_read([last], read_locks=2) == {last: L1Error.SUCCESS}
+    assert l1.get_prefetch_locked_bytes() == 0
+
+
+def test_prefetch_probe_releases_locks_when_notification_fails(
+    l1: L1ManagerInterface,
+) -> None:
+    assert isinstance(l1, L1PrefetchProbe)
+    already_read, temporary = key(1), key(2)
+    keys = [already_read, temporary]
+    l1.reserve_write(keys, [False, True], LAYOUT)
+    l1.finish_write(keys)
+    assert l1.reserve_prefetch_hits([already_read], read_locks=1) == [0]
+
+    class FailingListener(RecordingListener):
+        def on_l1_keys_reserved_read(self, keys: list[ObjectKey]) -> None:
+            raise RuntimeError("read notification failed")
+
+    listener = FailingListener()
+    l1.register_listener(listener)
+    with pytest.raises(RuntimeError, match="read notification failed"):
+        l1.reserve_prefetch_hits([already_read, temporary, already_read], read_locks=2)
+    l1.unregister_listener(listener)
+
+    assert l1.get_prefetch_locked_bytes() == ALIGN
+    assert l1.finish_read([already_read]) == {already_read: L1Error.SUCCESS}
+    assert l1.is_key_evictable(already_read)
+    assert l1.get_prefetch_locked_bytes() == 0
+    assert l1.is_key_evictable(temporary)
+    assert l1.reserve_read([temporary])[temporary][0] is L1Error.SUCCESS
+    assert l1.finish_read([temporary]) == {temporary: L1Error.SUCCESS}

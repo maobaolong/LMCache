@@ -629,37 +629,49 @@ impl RustDramL1 {
         self.read_outcomes(py, batch, Some(read_locks.clamp(1, 128)))
     }
 
-    /// Acquire and track the prefetch locks without exporting memory handles.
+    /// Acquire prefetch read locks and return the hit positions in input order.
     fn reserve_prefetch_hits(
         &self,
         py: Python<'_>,
         batch: &ObjectKeyBatch,
         read_locks: usize,
-    ) -> Vec<bool> {
+    ) -> Vec<usize> {
         let count = read_locks.clamp(1, 128);
         py.detach(|| {
             let mut state = self.state.lock().unwrap();
-            let Index {
-                resident,
-                prefetch_locks,
-                ..
-            } = &mut *state;
             let now = Instant::now();
             batch
                 .keys()
-                .map(|key| {
-                    let Some(entry) = resident.get_mut(&key) else {
-                        return false;
-                    };
+                .enumerate()
+                .filter_map(|(position, key)| {
+                    let entry = state.resident.get_mut(&key)?;
                     entry.lock_read(now, self.read_ttl, count);
-                    entry.prefetched = true;
-                    if !prefetch_locks.contains_key(&key) {
-                        prefetch_locks.insert(key.into_owned(), ());
-                    }
-                    true
+                    Some(position)
                 })
                 .collect()
         })
+    }
+
+    /// Undo an unreported reservation without consuming temporary objects.
+    fn rollback_prefetch_hits(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        positions: Vec<usize>,
+        read_locks: usize,
+    ) {
+        let count = read_locks.clamp(1, 128);
+        py.detach(|| {
+            let mut state = self.state.lock().unwrap();
+            let now = Instant::now();
+            for key in positions.into_iter().filter_map(|pos| batch.get_key(pos)) {
+                if let Some(entry) = state.resident.get_mut(&key) {
+                    if entry.is_locked(now) {
+                        entry.readers = entry.readers.saturating_sub(count);
+                    }
+                }
+            }
+        });
     }
 
     /// Borrow a buffer already protected by a read reservation.
@@ -812,17 +824,32 @@ impl RustDramL1 {
         })
     }
 
-    fn track_prefetch_locked(&self, py: Python<'_>, batch: &ObjectKeyBatch) {
+    /// Account for all batch keys or just the supplied hit positions.
+    #[pyo3(signature = (batch, positions=None))]
+    fn track_prefetch_locked(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        positions: Option<Vec<usize>>,
+    ) {
         py.detach(|| {
             let mut state = self.state.lock().unwrap();
             let now = Instant::now();
-            for key in batch.keys() {
+            let track = |key: ObjectKeyRef<'_>| {
                 if let Some(entry) = state.resident.get_mut(&key) {
                     entry.prefetched = entry.is_locked(now);
                     if entry.prefetched && !state.prefetch_locks.contains_key(&key) {
                         state.prefetch_locks.insert(key.into_owned(), ());
                     }
                 }
+            };
+            if let Some(positions) = positions {
+                positions
+                    .into_iter()
+                    .filter_map(|pos| batch.get_key(pos))
+                    .for_each(track);
+            } else {
+                batch.keys().for_each(track);
             }
         });
     }

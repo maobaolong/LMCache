@@ -59,7 +59,6 @@ if TYPE_CHECKING:
 
 _READ_ERRORS = {error.value: error for error in L1Error}
 _READ_SUCCESS = L1Error.SUCCESS.value
-_MAX_REUSABLE_BATCH_KEYS = 4096
 
 
 @lru_cache(maxsize=128)
@@ -231,9 +230,6 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe, L1OrderedReadViews)
         self._event_bus = get_event_bus()
         self._staging: dict[ObjectKey, dict[str, _RustMemoryObj]] = {}
         self._quarantine: list[_RustMemoryObj] = []
-        self._last_read_batch: (
-            tuple[list[ObjectKeyIdentity], "ObjectKeyBatch"] | None
-        ) = None
         BaseL1Manager.register_gauges(self)
 
     @property
@@ -259,25 +255,11 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe, L1OrderedReadViews)
     def unregister_listener(self, listener: L1ManagerListener) -> None:
         self._listeners.remove(listener)
 
-    def _batch(
-        self, keys: Iterable[ObjectKey], *, reuse_read_batch: bool = False
-    ) -> "ObjectKeyBatch":
+    def _batch(self, keys: Iterable[ObjectKey]) -> "ObjectKeyBatch":
         identities = [key.identity for key in keys]
-        # Only synchronized read operations opt into reuse. Compare the
-        # immutable identities in order so slicing, sorting and replacing
-        # keys cannot accidentally reuse a batch for another request.
-        reusable = reuse_read_batch and 0 < len(identities) <= _MAX_REUSABLE_BATCH_KEYS
-        cached = self._last_read_batch if reusable else None
-        if cached is not None:
-            previous, batch = cached
-            if len(identities) == len(previous) and all(
-                current is prior
-                for current, prior in zip(identities, previous, strict=True)
-            ):
-                return batch
         if identities and self._can_pack(identities):
             first = identities[0]
-            batch = self._batch_type(
+            return self._batch_type(
                 [identity.chunk_hash for identity in identities],
                 [first.kv_rank],
                 first.model_name,
@@ -285,9 +267,6 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe, L1OrderedReadViews)
                 first.cache_salt,
                 first.tags,
             )
-            if reusable:
-                self._last_read_batch = (identities, batch)
-            return batch
         return self._batch_type.from_identities(identities)
 
     @staticmethod
@@ -390,17 +369,22 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe, L1OrderedReadViews)
     @l1_mgr_synchronized
     def reserve_prefetch_hits(
         self, keys: list[ObjectKey], read_locks: int
-    ) -> list[bool]:
-        """Reserve and account for prefetch hits using a single native batch."""
-        hits = self._core.reserve_prefetch_hits(
-            self._batch(keys, reuse_read_batch=True), validate_read_locks(read_locks)
-        )
-        reserved = (
-            keys.copy()
-            if all(hits)
-            else [key for key, hit in zip(keys, hits, strict=True) if hit]
-        )
-        self._report_read_reserved(reserved)
+    ) -> list[int]:
+        """Acquire and track read locks, returning hit positions in input order."""
+        count = validate_read_locks(read_locks)
+        batch = self._batch(keys)
+        hits = self._core.reserve_prefetch_hits(batch, count)
+        if not hits:
+            return hits
+        all_hit = len(hits) == len(keys)
+        reserved = keys.copy() if all_hit else [keys[position] for position in hits]
+        try:
+            self._report_read_reserved(reserved)
+        except Exception:
+            # The controller can release only rows that have returned hits.
+            self._core.rollback_prefetch_hits(batch, hits, count)
+            raise
+        self._core.track_prefetch_locked(batch, None if all_hit else hits)
         return hits
 
     @l1_mgr_synchronized
@@ -408,7 +392,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe, L1OrderedReadViews)
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1OperationResult]:
         codes, handles = self._core.read_arrays(
-            self._batch(keys, reuse_read_batch=True), validate_read_locks(read_locks)
+            self._batch(keys), validate_read_locks(read_locks)
         )
         results = self._read_results(keys, codes, handles)
         self._report_read_reserved(
@@ -418,9 +402,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe, L1OrderedReadViews)
 
     @l1_mgr_synchronized
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
-        codes, handles = self._core.read_arrays(
-            self._batch(keys, reuse_read_batch=True)
-        )
+        codes, handles = self._core.read_arrays(self._batch(keys))
         return self._read_results(keys, codes, handles)
 
     @l1_mgr_synchronized
@@ -429,7 +411,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe, L1OrderedReadViews)
         pool = self._pool
         if pool is None:
             return None
-        leases = self._core.read_locked_leases(self._batch(keys, reuse_read_batch=True))
+        leases = self._core.read_locked_leases(self._batch(keys))
         if leases is None:
             return None
         owner = self._l1_manager_id
@@ -440,7 +422,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe, L1OrderedReadViews)
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1Error]:
         codes, removed = self._core.finish_read_arrays(
-            self._batch(keys, reuse_read_batch=True), validate_read_locks(read_locks)
+            self._batch(keys), validate_read_locks(read_locks)
         )
         results = dict(zip(keys, map(_READ_ERRORS.__getitem__, codes), strict=True))
         successful = (
@@ -692,7 +674,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe, L1OrderedReadViews)
 
     @l1_mgr_synchronized
     def track_prefetch_locked(self, keys: list[ObjectKey]) -> None:
-        self._core.track_prefetch_locked(self._batch(keys, reuse_read_batch=True))
+        self._core.track_prefetch_locked(self._batch(keys))
 
     def get_prefetch_locked_bytes(self) -> int:
         return self._core.prefetch_locked_bytes()
@@ -738,6 +720,5 @@ class RustDramL1Manager(L1ManagerInterface, L1PrefetchProbe, L1OrderedReadViews)
             self._core.reset()
             self._staging.clear()
             self._quarantine.clear()
-            self._last_read_batch = None
             self._pool = None
             BaseL1Manager.unregister_gauges(self._l1_manager_id)
