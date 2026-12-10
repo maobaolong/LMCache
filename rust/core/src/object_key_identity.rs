@@ -41,6 +41,12 @@ impl ObjectKeyRef<'_> {
     }
 }
 
+impl hashbrown::Equivalent<ObjectKeyData> for ObjectKeyRef<'_> {
+    fn equivalent(&self, key: &ObjectKeyData) -> bool {
+        *self == key.as_key()
+    }
+}
+
 impl ObjectKeyData {
     pub(super) fn as_key(&self) -> ObjectKeyRef<'_> {
         ObjectKeyRef {

@@ -247,6 +247,27 @@ class QuotaEntry:
 
 
 @runtime_checkable
+class L1OrderedReadViews(Protocol):
+    """Optional ordered retrieval for callers that only need all-hit results."""
+
+    def read_locked_views(self, keys: list[ObjectKey]) -> list[MemoryObj] | None:
+        """Return a view per key, or None if any key has no live read lock."""
+        ...
+
+
+@runtime_checkable
+class L1PrefetchProbe(Protocol):
+    """Optional batch operation for callers that only need prefetch hits."""
+
+    @abstractmethod
+    def reserve_prefetch_hits(
+        self, keys: list[ObjectKey], read_locks: int
+    ) -> list[int]:
+        """Acquire and track read locks, returning hit positions in input order."""
+        ...
+
+
+@runtime_checkable
 class L1ManagerInterface(Protocol):
     """The L1 surface ``StorageManager`` and the storage controllers call.
 
@@ -291,7 +312,11 @@ class L1ManagerInterface(Protocol):
         ...
 
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
-        """Return already read-locked objects without new locks."""
+        """Return already read-locked objects without taking new locks.
+
+        A DRAM backend may return a separate Python view per call. These views
+        refer to the same address and layout for the life of the read lock.
+        """
         ...
 
     def finish_read(

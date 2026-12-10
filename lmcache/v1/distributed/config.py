@@ -510,6 +510,18 @@ class EvictionConfig:
 class DRAML1ManagerConfig(L1ManagerConfig):
     """DRAM configuration parsed from a tagged --l1-manager JSON object."""
 
+    implementation: Literal["python", "rust"] = "python"
+
+    @staticmethod
+    def _validate_rust_pool(
+        use_lazy: bool, shm_name: str, hugepages: bool, mlock: bool
+    ) -> None:
+        if use_lazy or shm_name or hugepages or mlock:
+            raise ValueError(
+                "Rust DRAM requires a preallocated private pool without "
+                "shared memory, hugepages or mlock"
+            )
+
     @classmethod
     def from_dict(
         cls,
@@ -540,13 +552,27 @@ class DRAML1ManagerConfig(L1ManagerConfig):
             defaults,
             read_ttl,
             write_ttl,
-            {"use_lazy", "init_size_gb", "shm_name", "use_hugepages", "mlock"},
+            {
+                "use_lazy",
+                "init_size_gb",
+                "shm_name",
+                "use_hugepages",
+                "mlock",
+                "implementation",
+            },
         )
-        use_lazy = _l1_bool(values, "use_lazy", True)
+        implementation = values.get("implementation", "python")
+        if implementation != "python" and implementation != "rust":
+            raise ValueError("DRAM implementation must be 'python' or 'rust'")
+        config.implementation = "rust" if implementation == "rust" else "python"
+        use_lazy = _l1_bool(values, "use_lazy", implementation == "python")
         hugepages = _l1_bool(values, "use_hugepages", False)
         shm_name = values.get("shm_name", "")
         if not isinstance(shm_name, str):
             raise ValueError("shm_name must be a string")
+        mlock = _l1_bool(values, "mlock", False)
+        if implementation == "rust":
+            cls._validate_rust_pool(use_lazy, shm_name, hugepages, mlock)
         if shm_name and use_lazy:
             raise ValueError("shm_name cannot coexist with use_lazy")
         config.memory_config = replace(
@@ -555,11 +581,24 @@ class DRAML1ManagerConfig(L1ManagerConfig):
             init_size_in_bytes=int(_l1_number(values, "init_size_gb", 20) * (1 << 30)),
             shm_name=shm_name,
             use_hugepages=hugepages,
-            mlock=_l1_bool(values, "mlock", False),
+            mlock=mlock,
         )
         if hugepages:
             _check_hugepage_availability(config.memory_config.size_in_bytes)
         return config
+
+    def validate_implementation(self) -> None:
+        """Check the pool options supported by the selected implementation."""
+        if self.implementation == "python":
+            return
+        if self.implementation != "rust":
+            raise ValueError("DRAM implementation must be 'python' or 'rust'")
+        memory = self.memory_config
+        if self.gds_l1_config is not None or memory.devdax_path:
+            raise ValueError("Rust DRAM implementation requires a DRAM pool")
+        self._validate_rust_pool(
+            memory.use_lazy, memory.shm_name, memory.use_hugepages, memory.mlock
+        )
 
 
 @dataclass
@@ -945,7 +984,8 @@ def add_storage_manager_args(
         help=(
             "Tagged L1 JSON: type (DRAM, DEVDAX, GDS, SHADOW), tag and backend "
             "fields. Owned L1s require size_gb; SHADOW requires segment and "
-            "must follow an owned L1. Repeat for multiple L1s."
+            "must follow an owned L1. DRAM accepts implementation 'python' "
+            "(default) or 'rust' (preallocated pool). Repeat for multiple L1s."
         ),
     )
     # L1 Memory Manager Config
