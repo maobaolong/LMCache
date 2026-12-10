@@ -2,11 +2,11 @@
 
 use crate::object_key_batch::ObjectKeyBatch;
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyRef};
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashMap as NativeIndex;
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use std::collections::BTreeMap;
+use std::collections::{hash_map::RandomState, BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -151,12 +151,14 @@ impl MemoryHandle {
         if !matches!(self.access, Access::Read(_)) {
             return Err(PyRuntimeError::new_err("a read handle is required"));
         }
-        let arena = self.block.arena.lock().unwrap();
-        let start = self.block.offset;
-        Ok(PyBytes::new(
-            py,
-            &arena.bytes[start..start + self.block.size],
-        ))
+        PyBytes::new_with(py, self.block.size, |output| {
+            py.detach(|| {
+                let arena = self.block.arena.lock().unwrap();
+                let start = self.block.offset;
+                output.copy_from_slice(&arena.bytes[start..start + self.block.size]);
+            });
+            Ok(())
+        })
     }
 }
 
@@ -218,8 +220,8 @@ impl Resident {
 
 #[derive(Default)]
 struct Index {
-    resident: HashMap<ObjectKeyData, Resident>,
-    staging: HashMap<ObjectKeyData, HashMap<String, Staged>>,
+    resident: NativeIndex<ObjectKeyData, Resident, RandomState>,
+    staging: NativeIndex<ObjectKeyData, HashMap<String, Staged>, RandomState>,
 }
 
 impl Drop for Index {
@@ -455,6 +457,40 @@ impl RustDramL1 {
         self.complete_write(py, batch, handles, tag, true)
     }
 
+    /// Commit this batch and lock the winning resident in the same transaction.
+    #[pyo3(signature = (batch, handles, read_locks=1, tag=""))]
+    fn finish_write_and_reserve_read(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        handles: Vec<Option<PyRef<'_, MemoryHandle>>>,
+        read_locks: usize,
+        tag: &str,
+    ) -> PyResult<Vec<Outcome>> {
+        let handles = owned_handles(batch, handles)?;
+        let count = read_locks.clamp(1, 128);
+        Ok(py.detach(|| {
+            let mut state = self.state.lock().unwrap();
+            let now = Instant::now();
+            batch
+                .keys()
+                .zip(&handles)
+                .map(|(key, handle)| {
+                    let code = state.finish_write(key, handle.as_ref(), tag, now, true);
+                    if !matches!(code, Code::Success) {
+                        return outcome(code);
+                    }
+                    // Successful admission leaves this key resident under the same guard.
+                    let resident = state.resident.get_mut(&key).expect("committed resident");
+                    (
+                        Code::Success as u32,
+                        Some(resident.reserve(now, self.read_ttl, count)),
+                    )
+                })
+                .collect()
+        }))
+    }
+
     /// Abort these reservations. Any held handle continues to protect its block.
     #[pyo3(signature = (batch, handles, tag=""))]
     fn finish_write_and_delete(
@@ -578,4 +614,25 @@ fn owned_handles(
         return Err(PyValueError::new_err("one handle per key required"));
     }
     Ok(handles.into_iter().map(|h| h.as_deref().cloned()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn returned_blocks_coalesce_in_both_directions() {
+        let arena = Arc::new(Mutex::new(Arena {
+            bytes: vec![0; 24],
+            free: BTreeMap::from([(0, 24)]),
+            used: 0,
+        }));
+        let left = Arena::allocate(&arena, 4, 8).unwrap();
+        let middle = Arena::allocate(&arena, 4, 8).unwrap();
+        let right = Arena::allocate(&arena, 4, 8).unwrap();
+        assert!(Arena::allocate(&arena, 1, 8).is_none());
+        drop((left, right, middle));
+        let full = Arena::allocate(&arena, 24, 8).unwrap();
+        assert_eq!((full.offset, full.size), (0, 24));
+    }
 }
