@@ -23,6 +23,7 @@ enum ObjectKeyBatchData {
 // PyO3 provides sequence indexing by default. With the sequence flag, CPython
 // adjusts negative indices before our __getitem__ normalizes them again.
 #[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
+#[derive(Clone)]
 pub(super) struct ObjectKeyBatch {
     data: Arc<ObjectKeyBatchData>,
     start: isize,

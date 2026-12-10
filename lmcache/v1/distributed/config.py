@@ -29,6 +29,7 @@ logger = init_logger(__name__)
 
 _L1ConfigT = TypeVar("_L1ConfigT", bound="L1ManagerConfig")
 L1EvictionImplementation = Literal["python", "queued", "rust"]
+ControllerImplementation = Literal["python", "rust-state"]
 
 
 def _l1_number(
@@ -845,7 +846,12 @@ class StorageManagerConfig:
     l1_manager_configs: list[L1ManagerConfig] = field(default_factory=list)
     """All peer L1 configurations. Empty accepts the legacy single-L1 input."""
 
+    controller_implementation: ControllerImplementation = "python"
+    """Select the scheduling state implementation for store and prefetch."""
+
     def __post_init__(self) -> None:
+        if self.controller_implementation not in ("python", "rust-state"):
+            raise ValueError("Unknown storage controller implementation")
         if not self.l1_manager_configs:
             self.l1_manager_configs = [self.l1_manager_config]
         else:
@@ -1203,6 +1209,12 @@ def add_storage_manager_args(
         "deprecated alias of 'default'.",
     )
     policy_group.add_argument(
+        "--storage-controllers",
+        choices=("python", "rust-state"),
+        default="python",
+        help="Use Python or Rust store/prefetch scheduling state. Default: python.",
+    )
+    policy_group.add_argument(
         "--l2-prefetch-inflight-watermark",
         type=float,
         default=0.5,
@@ -1329,6 +1341,7 @@ def parse_args_to_config(
             prefetch_policy=args.l2_prefetch_policy,
             prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
+            controller_implementation=args.storage_controllers,
         )
     if args.l1_size_gb is None or defaults is None:
         raise ValueError(
@@ -1413,6 +1426,7 @@ def parse_args_to_config(
         prefetch_policy=args.l2_prefetch_policy,
         prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
+        controller_implementation=args.storage_controllers,
     )
     return config
 

@@ -392,3 +392,60 @@ def test_storage_manager_evicts_request_suffix_first(
         assert status["eviction_implementation"] == eviction_implementation
     finally:
         storage.close()
+
+
+@pytest.mark.parametrize("implementation", ["python", "rust-state"])
+@pytest.mark.parametrize("tagged", [False, True], ids=["legacy", "tagged"])
+def test_storage_controllers_round_trip_through_l2(
+    implementation: str, tagged: bool
+) -> None:
+    if implementation != "python":
+        pytest.importorskip("lmcache.v1.distributed._rust_core")
+    parser = get_arg_parser()
+    args = [
+        "--eviction-policy",
+        "LRU",
+        "--l2-adapter",
+        '{"type":"mock","max_size_gb":0.01,"mock_bandwidth_gb":10.0}',
+    ]
+    if tagged:
+        args.extend(["--l1-manager", json.dumps(_settings(size_gb=0.001))])
+    else:
+        args.extend(["--l1-size-gb", "0.001"])
+    if implementation != "python":
+        args.extend(["--storage-controllers", implementation])
+    config = parse_args_to_config(parser.parse_args(args))
+    storage = StorageManager(config)
+    try:
+        (l1,) = storage.l1_managers()
+        key = ObjectKey(b"stored", "model", 0)
+        reservations = storage.reserve_write([key], _LAYOUT)
+        assert key in reservations
+        storage.finish_write([key], l1_owners_of(reservations))
+        del reservations
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            status = storage.report_status()
+            if (
+                status["l2_adapters"][0]["stored_object_count"]
+                and not status["store_controller"]["in_flight_task_count"]
+            ):
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("The L2 store did not complete")
+        storage.clear()
+        assert l1.get_memory_usage()[0] == 0
+        handle = storage.submit_prefetch_task(
+            PrefetchTaskSpec(key_groups=[GroupedObjectKeys([key], 0, _LAYOUT)])
+        )
+        assert storage.wait_prefetch_status(handle, timeout=5)
+        result = storage.query_prefetch_status(handle)
+        assert result is not None
+        assert result.l1_hit_count == 0 and result.l2_hit_count == 1
+        status = storage.report_status()
+        assert status["store_controller"]["implementation"] == implementation
+        assert status["prefetch_controller"]["implementation"] == implementation
+        storage.finish_read_prefetched([key], l1_owners=result.l1_owners)
+    finally:
+        storage.close()
