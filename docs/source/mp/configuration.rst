@@ -892,6 +892,12 @@ The default ``python`` uses Python state and polling. With the Rust core
 extension, ``rust-state`` selects native state, and ``rust`` also uses the
 native scheduling loop. Both modes work with legacy and tagged L1 configuration.
 
+The independent ``--storage-manager rust`` option uses the Rust core for
+write-placement validation, read-owner grouping, abandoned-prefetch cleanup,
+and L2-to-L1 affinity. The default ``--storage-manager python`` restores Python
+planning. User policies, adapter calls, and buffer leases use the same APIs
+in both modes.
+
 L2 adapters are configured via repeatable ``--l2-adapter <JSON>`` arguments.
 Each JSON object must include a ``"type"`` field that selects the adapter type.
 Each adapter stores from and reloads into an L1 chosen automatically; see

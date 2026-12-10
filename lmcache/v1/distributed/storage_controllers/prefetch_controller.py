@@ -49,6 +49,7 @@ from lmcache.v1.distributed.internal_api import (
     L1PrefetchProbe,
 )
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
+from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
 from lmcache.v1.distributed.storage_controller import StorageControllerInterface
 from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     AddAdapterOp,
@@ -624,6 +625,7 @@ class PrefetchController(StorageControllerInterface):
         inflight_watermark: float = 0.5,
         *,
         implementation: ControllerImplementation = "python",
+        resolve_affinity: Callable[[L2AdapterConfigBase], int] | None = None,
     ) -> None:
         self._implementation = implementation
         self._queue = create_prefetch_queue(implementation)
@@ -644,9 +646,9 @@ class PrefetchController(StorageControllerInterface):
             desc.index: desc for desc in adapter_descriptors
         }
         self._policy = policy
+        self._resolve_affinity = resolve_affinity or self._resolve_default_affinity
         self._l2_affinity = {
-            d.index: resolve_l1_affinity(d.config, self._l1_managers)
-            for d in adapter_descriptors
+            d.index: self._resolve_affinity(d.config) for d in adapter_descriptors
         }
 
         self._inflight_watermark = inflight_watermark
@@ -979,7 +981,7 @@ class PrefetchController(StorageControllerInterface):
                 time (e.g. the loop is not running).
         """
         # Raise on the caller's thread rather than in the loop thread.
-        resolve_l1_affinity(descriptor.config, self._l1_managers)
+        self._resolve_affinity(descriptor.config)
         op = AddAdapterOp(
             adapter_id=adapter_id,
             adapter=adapter,
@@ -1088,6 +1090,9 @@ class PrefetchController(StorageControllerInterface):
         )
         self._loop.register(adapter.get_load_event_fd(), "load", adapter_id)
 
+    def _resolve_default_affinity(self, config: L2AdapterConfigBase) -> int:
+        return resolve_l1_affinity(config, self._l1_managers)
+
     def _apply_pending_adapter_ops(self) -> None:
         """Apply queued add/remove ops on the prefetch loop thread."""
         with self._adapter_ops_lock:
@@ -1095,8 +1100,8 @@ class PrefetchController(StorageControllerInterface):
             self._pending_adapter_ops = []
         for op in ops:
             if isinstance(op, AddAdapterOp):
-                self._l2_affinity[op.adapter_id] = resolve_l1_affinity(
-                    op.descriptor.config, self._l1_managers
+                self._l2_affinity[op.adapter_id] = self._resolve_affinity(
+                    op.descriptor.config
                 )
                 self._l2_adapters[op.adapter_id] = op.adapter
                 self._adapter_descriptors[op.adapter_id] = op.descriptor
