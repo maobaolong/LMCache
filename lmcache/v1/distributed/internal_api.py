@@ -311,7 +311,11 @@ class L1ManagerInterface(Protocol):
         ...
 
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
-        """Return already read-locked objects without new locks."""
+        """Return already read-locked objects without taking new locks.
+
+        A DRAM backend may return a separate Python view per call. These views
+        refer to the same address and layout for the life of the read lock.
+        """
         ...
 
     def finish_read(

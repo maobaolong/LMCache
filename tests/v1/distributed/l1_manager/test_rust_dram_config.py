@@ -2,6 +2,7 @@
 """Exercise the production L1 selection and storage path with either backend."""
 
 # Standard
+from threading import Event
 import json
 import sys
 import time
@@ -11,6 +12,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache import torch_dev, torch_device_type
 from lmcache.v1.distributed.api import (
     GroupedObjectKeys,
     MemoryLayoutDesc,
@@ -172,6 +174,72 @@ def test_rust_prefetch_preserves_batch_order_and_key_isolation() -> None:
         batch[0] = miss  # A cached native batch must not outlive the input order.
         assert l1.read_locked_views(batch) is None
         assert l1.finish_read(keys) == dict.fromkeys(keys, L1Error.SUCCESS)
+    finally:
+        l1.close()
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(
+    torch_device_type != "cuda" or not torch_dev.is_available(),
+    reason="requires CUDA DMA",
+)
+def test_rust_read_view_retains_block_during_async_cuda_copy() -> None:
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
+    cupy = pytest.importorskip("cupy")
+    l1 = create_l1_manager(
+        DRAML1ManagerConfig.from_dict(
+            _settings(implementation="rust"), EvictionConfig("noop")
+        )
+    )
+    key = ObjectKey(b"cuda-copy", "model", 0)
+    replacement = ObjectKey(b"other", "model", 0)
+    try:
+        error, writer = l1.reserve_write([key], [True], _LAYOUT)[key]
+        assert error == L1Error.SUCCESS and writer is not None
+        raw = writer.raw_tensor
+        assert raw is not None and raw.is_pinned()
+        source = torch.arange(8, dtype=torch.uint8, device=torch_device_type)
+        target = torch.empty_like(source)
+        raw[:8].copy_(source, non_blocking=True)
+        torch_dev.current_stream().synchronize()
+        del writer, raw
+        assert l1.finish_write([key])[key] == L1Error.SUCCESS
+
+        error, obj = l1.reserve_read([key])[key]
+        assert error == L1Error.SUCCESS and obj is not None
+        assert obj.raw_tensor is not None
+        view = obj.raw_tensor[:8]
+        assert view.is_pinned()
+        del obj
+
+        # A host callback keeps the stream pending until the L1 lock is gone.
+        stream = cupy.cuda.Stream(non_blocking=True)
+        torch_stream = torch_dev.ExternalStream(stream.ptr)
+        completion = torch_dev.Event()
+        resume = Event()
+        stream.launch_host_func(lambda gate: gate.wait(timeout=10), resume)
+        try:
+            with torch_dev.stream(torch_stream):
+                target.copy_(view, non_blocking=True)
+                completion.record()
+            assert l1.finish_read([key])[key] == L1Error.SUCCESS
+            assert l1.unsafe_read([key])[key][0] == L1Error.KEY_NOT_EXIST
+            assert not completion.query()
+            assert l1.reserve_write([replacement], [False], _LAYOUT)[replacement] == (
+                L1Error.OUT_OF_MEMORY,
+                None,
+            )
+        finally:
+            resume.set()
+            stream.synchronize()
+
+        assert completion.query()
+        assert torch.equal(source, target)
+        del view
+        assert (
+            l1.reserve_write([replacement], [False], _LAYOUT)[replacement][0]
+            == L1Error.SUCCESS
+        )
     finally:
         l1.close()
 

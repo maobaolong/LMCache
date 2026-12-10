@@ -26,6 +26,7 @@ on:
             - 'csrc/**'
             - 'rust/core/**'
             - 'tests/v1/distributed/rust_core_contract/**'
+            - 'tests/v1/distributed/l1_manager/test_dram_l1_contract.py'
             - 'requirements/common.txt'
             - 'requirements/build.txt'
             - 'lmcache/__init__.py'
@@ -129,6 +130,8 @@ jobs:
                 pip install pytest "${GITHUB_WORKSPACE}"/dist/lmcache-*.whl
                 python -I -c "from lmcache.v1.distributed._rust_core import ObjectKeyIdentity"
                 python -I -m pytest --import-mode=importlib -q \
+                  "${GITHUB_WORKSPACE}/tests/v1/distributed/rust_core_contract" \
+                  "${GITHUB_WORKSPACE}/tests/v1/distributed/l1_manager/test_dram_l1_contract.py" \
                   "${GITHUB_WORKSPACE}/tests/v1/distributed/rust_core_contract"
                 python -c "
                 import lmcache
@@ -282,6 +285,8 @@ jobs:
                 from lmcache.v1.distributed._rust_core import ObjectKeyIdentity
                 "
                 venv-macos-cpu/bin/python -I -m pytest --import-mode=importlib -q \
+                  "${GITHUB_WORKSPACE}/tests/v1/distributed/rust_core_contract" \
+                  "${GITHUB_WORKSPACE}/tests/v1/distributed/l1_manager/test_dram_l1_contract.py" \
                   "${GITHUB_WORKSPACE}/tests/v1/distributed/rust_core_contract"
                 venv-macos-cpu/bin/lmcache server --help
 
