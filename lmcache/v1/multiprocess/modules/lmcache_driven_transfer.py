@@ -61,6 +61,7 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     UnconfirmedDMAError,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.session import NativeReadCapture
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.event_ipc import (
     EventIPCBackend,
@@ -81,14 +82,14 @@ if TYPE_CHECKING:
     from lmcache.v1.distributed._rust_core import ObjectKeyBatch
     from lmcache.v1.distributed.l1_manager.rust_dram import (
         RustDramL1Manager,
-        _RustMemoryObj,
+        RustTransferBatch,
     )
 
 
 @dataclass
 class _NativeWrites:
     owner: "RustDramL1Manager"
-    groups: "list[tuple[ObjectKeyBatch, list[_RustMemoryObj | None]]]"
+    groups: "list[tuple[ObjectKeyBatch, RustTransferBatch]]"
     extra_attributes: dict[str, object] | None
 
 
@@ -383,6 +384,15 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             self._ctx.storage_manager.finish_native_write(
                 writes.owner, batch, objects, commit, writes.extra_attributes
             )
+
+    @staticmethod
+    def _complete_native_read(
+        capture: NativeReadCapture,
+        keys: "ObjectKeyBatch",
+        _buffers: "RustTransferBatch",
+    ) -> None:
+        # The callback retains the allocations even if the read TTL expires.
+        capture.finish(keys)
 
     def _finish_write(self, l1_owners: dict[ObjectKey, int]) -> None:
         """Admit a store's reserved objects once their device copies landed.
@@ -1108,21 +1118,26 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         chunk_size,
                         object_group_id=obj_group_id,
                     )
-                    memory_objs: list[MemoryObj | None]
+                    memory_objs: Sequence[MemoryObj | None]
                     if native_batches is not None and native_writes is not None:
                         positions = [i for i, skip in enumerate(skip_mask) if not skip]
-                        memory_objs = [None] * num_chunks
+                        stored = [False] * num_chunks
                         if positions:
                             batch = native_batches[obj_group_id].select(positions)
                             objects = self._ctx.storage_manager.reserve_native_write(
                                 native_writes.owner, batch, layout_desc
                             )
                             native_writes.groups.append((batch, objects))
-                            for pos, obj in zip(positions, objects, strict=True):
-                                memory_objs[pos] = obj
-                                if obj is not None:
-                                    total_bytes += obj.get_size()
-                        native_stored.append([obj is not None for obj in memory_objs])
+                            memory_objs = objects.with_positions(num_chunks, positions)
+                            for pos, handle in zip(
+                                positions, objects.handles, strict=True
+                            ):
+                                if handle is not None:
+                                    stored[pos] = True
+                                    total_bytes += handle.used_size
+                        else:
+                            memory_objs = [None] * num_chunks
+                        native_stored.append(stored)
                     else:
                         obj_keys = obj_keys_per_obj_group[obj_group_id]
                         keys_to_reserve = [
@@ -1176,7 +1191,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 l1_owners = {}
                 if native_writes is not None:
                     for _, objects in native_writes.groups:
-                        native_writes.owner.quarantine_batch_writes(objects)
+                        native_writes.owner.quarantine_transfer_batch(objects)
                     native_writes.groups.clear()
                 raise
             except Exception:
@@ -1547,19 +1562,21 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 if native_batch is not None and capture is not None
                 else None
             )
+            native_buffers: RustTransferBatch | None = None
             try:
                 for obj_group_id in range(num_object_groups):
                     if obj_group_id in skipped_groups:
                         continue
                     skip = group_skips[obj_group_id]
                     if native_batch is not None and capture is not None:
-                        window_objs = (
+                        native_buffers = (
                             capture.owner.read_native_batch(
                                 native_release, capture.deadline
                             )
                             if native_release is not None and len(native_release)
                             else None
                         )
+                        window_objs = native_buffers
                     else:
                         in_window_keys = obj_keys_per_obj_group[obj_group_id][skip:]
                         if unfull_obj_keys and not in_window_keys:
@@ -1574,9 +1591,29 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         retrieve_succeeded = False
                         break
 
-                    total_bytes += sum(mo.get_size() for mo in window_objs)
                     # None-pad the skipped prefix so block-id slicing is unchanged.
-                    memory_objs: list[MemoryObj | None] = [None] * skip + window_objs
+                    memory_objs: Sequence[MemoryObj | None]
+                    if native_buffers is not None:
+                        total_bytes += sum(
+                            handle.used_size
+                            for handle in native_buffers.handles
+                            if handle is not None
+                        )
+                        memory_objs = (
+                            native_buffers.with_positions(
+                                skip + len(window_objs),
+                                range(skip, skip + len(window_objs)),
+                            )
+                            if skip
+                            else native_buffers
+                        )
+                    else:
+                        compat_objs: list[MemoryObj | None] = [None] * skip
+                        compat_objs.extend(window_objs)
+                        total_bytes += sum(
+                            mo.get_size() for mo in window_objs if mo is not None
+                        )
+                        memory_objs = compat_objs
                     cache_context.transfer_object_group(
                         block_ids_per_group_gpu,
                         memory_objs,
@@ -1608,6 +1645,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 # the engine gets an error, not the completion event.
                 read_completion = []
                 native_release = None
+                if native_buffers is not None and capture is not None:
+                    capture.owner.quarantine_transfer_batch(native_buffers)
                 raise
             except Exception:
                 logger.exception("Cannot retrieve keys due to exception")
@@ -1621,7 +1660,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 ):
                     self._schedule_native_completion(
                         cache_context.cupy_stream,
-                        partial(capture.finish, native_release),
+                        partial(
+                            self._complete_native_read,
+                            capture,
+                            native_release,
+                            native_buffers,
+                        )
+                        if native_buffers is not None
+                        else partial(capture.finish, native_release),
                     )
                 elif read_completion:
                     submit_callback_to_stream(

@@ -5,7 +5,7 @@
 from collections.abc import Iterable
 from functools import cached_property, lru_cache
 from threading import Lock, RLock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, overload
 import ctypes
 import time
 
@@ -15,6 +15,7 @@ import torch
 # First Party
 from lmcache.v1.common.frozen_dict import FrozenDict
 from lmcache.v1.common.identity import ObjectKeyIdentity
+from lmcache.v1.common.memory_management import HostMemoryBatch
 from lmcache.v1.distributed.api import (
     L1BackendType,
     MemoryLayoutDesc,
@@ -144,7 +145,7 @@ class _RustMemoryObj(TensorMemoryObj):
         return memoryview(self._exporter)[: self.get_size()]
 
 
-class _RustReadMemoryObj(_RustMemoryObj):
+class _RustLeasedMemoryObj(_RustMemoryObj):
     """Hold a read lease and create compatibility metadata or views on access."""
 
     __slots__ = ("_pool", "handle", "_l1_manager_id")
@@ -206,6 +207,74 @@ class _RustReadMemoryObj(_RustMemoryObj):
 
     def get_physical_size(self) -> int:
         return self.handle.extent
+
+
+class RustTransferBatch(HostMemoryBatch):
+    """Hold the pool and generation handles across a packed request's transfer."""
+
+    def __init__(
+        self, pool: _PinnedPool, handles: list["MemoryHandle | None"], owner: int
+    ) -> None:
+        self._pool = pool
+        self._handles = handles
+        self._owner = owner
+        self._objects: dict[MemoryHandle, _RustLeasedMemoryObj] = {}
+
+    @property
+    def handles(self) -> list["MemoryHandle | None"]:
+        """Return the original handles for stream-ordered completion."""
+        return self._handles
+
+    def __len__(self) -> int:
+        return len(self._handles)
+
+    @overload
+    def __getitem__(self, index: int) -> _RustLeasedMemoryObj | None: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[_RustLeasedMemoryObj | None]: ...
+
+    def __getitem__(
+        self, index: int | slice
+    ) -> _RustLeasedMemoryObj | None | list[_RustLeasedMemoryObj | None]:
+        if isinstance(index, slice):
+            return [self[pos] for pos in range(*index.indices(len(self)))]
+        handle = self._handles[index]
+        if handle is None:
+            return None
+        obj = self._objects.get(handle)
+        if obj is None:
+            obj = _RustLeasedMemoryObj(self._pool, handle, self._owner)
+            self._objects[handle] = obj
+        return obj
+
+    def host_regions(self) -> list[tuple[int, int, int] | None]:
+        """Return transfer regions without constructing tensors or metadata."""
+        base = self._pool.ptr
+        regions: list[tuple[int, int, int] | None] = []
+        for handle in self._handles:
+            if handle is None:
+                regions.append(None)
+            else:
+                offset = handle.offset
+                regions.append((base + offset, offset, handle.used_size))
+        return regions
+
+    def with_positions(
+        self, count: int, positions: Iterable[int]
+    ) -> "RustTransferBatch":
+        """Map reserved handles to their positions in an object group's chunks."""
+        handles: list[MemoryHandle | None] = [None] * count
+        for position, handle in zip(positions, self._handles, strict=True):
+            handles[position] = handle
+        # Both views must yield the same compatibility object for a given handle.
+        batch = RustTransferBatch(self._pool, handles, self._owner)
+        batch._objects = self._objects
+        return batch
+
+    def materialized_objects(self) -> Iterable[_RustLeasedMemoryObj]:
+        """Return compatibility objects used by a fallback transfer."""
+        return self._objects.values()
 
 
 class RustDramL1Manager(
@@ -353,7 +422,9 @@ class RustDramL1Manager(
         return {
             key: (
                 _READ_ERRORS[code],
-                _RustReadMemoryObj(pool, handle, owner) if handle is not None else None,
+                _RustLeasedMemoryObj(pool, handle, owner)
+                if handle is not None
+                else None,
             )
             for key, code, handle in zip(keys, codes, handles, strict=True)
         }
@@ -446,7 +517,7 @@ class RustDramL1Manager(
     @l1_mgr_synchronized
     def read_native_batch(
         self, batch: "ObjectKeyBatch", deadline: float
-    ) -> list[MemoryObj] | None:
+    ) -> RustTransferBatch | None:
         if time.monotonic() >= deadline:
             return None
         pool = self._pool
@@ -455,9 +526,7 @@ class RustDramL1Manager(
         leases = self._core.read_locked_leases(batch)
         if leases is None:
             return None
-        return [
-            _RustReadMemoryObj(pool, handle, self.l1_manager_id) for handle in leases
-        ]
+        return RustTransferBatch(pool, list(leases), self.l1_manager_id)
 
     @l1_mgr_synchronized
     def finish_native_read(self, batch: "ObjectKeyBatch", deadline: float) -> None:
@@ -513,7 +582,7 @@ class RustDramL1Manager(
         if leases is None:
             return None
         owner = self._l1_manager_id
-        return [_RustReadMemoryObj(pool, handle, owner) for handle in leases]
+        return [_RustLeasedMemoryObj(pool, handle, owner) for handle in leases]
 
     @l1_mgr_synchronized
     def finish_read(
@@ -629,8 +698,11 @@ class RustDramL1Manager(
     @l1_mgr_synchronized
     def reserve_write_batch(
         self, batch: "ObjectKeyBatch", layout_desc: MemoryLayoutDesc, tag: str
-    ) -> list[_RustMemoryObj | None]:
-        """Return positional writers whose native handles identify their generation."""
+    ) -> RustTransferBatch:
+        """Retain positional writers for transfer and completion."""
+        pool = self._pool
+        if pool is None:
+            raise RuntimeError("Rust DRAM pool is closed")
         size = sum(
             shape.numel() * dtype.itemsize
             for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
@@ -643,11 +715,10 @@ class RustDramL1Manager(
             layout=layout_desc,
         )
         try:
-            return [
-                self._memory_obj(handle) if handle is not None else None
-                for _, handle in outcomes
-            ]
-        except Exception:
+            return RustTransferBatch(
+                pool, [handle for _, handle in outcomes], self.l1_manager_id
+            )
+        except MemoryError:
             self._core.finish_write_and_delete(
                 batch, [handle for _, handle in outcomes], tag
             )
@@ -657,13 +728,13 @@ class RustDramL1Manager(
     def finish_write_batch(
         self,
         batch: "ObjectKeyBatch",
-        objects: list[_RustMemoryObj | None],
+        objects: RustTransferBatch,
         tag: str,
         commit: bool,
         extra_attributes: dict[str, object] | None,
     ) -> list[int]:
         """Commit or abort the exact writers held by the stream completion."""
-        handles = [obj.handle if obj is not None else None for obj in objects]
+        handles = objects.handles
         if commit:
             method = "on_l1_keys_write_finished"
             event = EventType.L1_WRITE_FINISHED
@@ -674,9 +745,9 @@ class RustDramL1Manager(
             codes = self._core.finish_write(batch, handles, tag)
             if observe:
                 stored = {
-                    _policy_key(batch[pos], extra_attributes): obj.get_size()
-                    for pos, obj in enumerate(objects)
-                    if obj is not None
+                    _policy_key(batch[pos], extra_attributes): handle.used_size
+                    for pos, handle in enumerate(handles)
+                    if handle is not None
                     and codes[pos] == L1Error.SUCCESS.value
                     and resident[pos] is None
                 }
@@ -692,14 +763,17 @@ class RustDramL1Manager(
             listener.on_native_key_count(
                 "on_l1_keys_deleted_by_manager", codes.count(L1Error.SUCCESS.value)
             )
-        for obj in objects:
-            if obj is not None:
-                self._discard(obj)
+        for obj in objects.materialized_objects():
+            self._discard(obj)
         return codes
 
     @l1_mgr_synchronized
-    def quarantine_batch_writes(self, objects: list[_RustMemoryObj | None]) -> None:
-        self._quarantine.extend(obj for obj in objects if obj is not None)
+    def quarantine_transfer_batch(self, objects: RustTransferBatch) -> None:
+        """Keep every possibly in-flight allocation alive until shutdown."""
+        for index in range(len(objects)):
+            obj = objects[index]
+            if obj is not None:
+                self._quarantine.append(obj)
 
     def _writers(self, keys: list[ObjectKey], tag: str) -> list["MemoryHandle | None"]:
         return [

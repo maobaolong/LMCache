@@ -96,7 +96,7 @@ from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.distributed._rust_core import ObjectKeyBatch, StoragePlanner
-    from lmcache.v1.distributed.l1_manager.rust_dram import _RustMemoryObj
+    from lmcache.v1.distributed.l1_manager.rust_dram import RustTransferBatch
 
 logger = init_logger(__name__)
 
@@ -355,14 +355,14 @@ class StorageManager:
         manager: RustDramL1Manager,
         batch: "ObjectKeyBatch",
         layout: MemoryLayoutDesc,
-    ) -> "list[_RustMemoryObj | None]":
+    ) -> "RustTransferBatch":
         return manager.reserve_write_batch(batch, layout, _L1_WRITE_TAG)
 
     def finish_native_write(
         self,
         manager: RustDramL1Manager,
         batch: "ObjectKeyBatch",
-        objects: "list[_RustMemoryObj | None]",
+        objects: "RustTransferBatch",
         commit: bool,
         extra_attributes: dict[str, object] | None,
     ) -> None:
