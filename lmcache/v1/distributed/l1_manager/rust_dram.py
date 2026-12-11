@@ -433,12 +433,7 @@ class RustDramL1Manager(
     @l1_mgr_synchronized
     def lookup_native_prefix(self, batch: "ObjectKeyBatch", covered: int) -> int:
         """Retain the contiguous prefix past the engine-covered chunks."""
-        pending = batch[covered:]
-        found = self._core.reserve_read_prefix(pending)
-        if found:
-            self._core.track_prefetch_locked(pending[:found])
-        self._touch_native_batch(batch[: covered + found])
-        return found
+        return self._core.lookup_prefix(batch, covered)
 
     def _touch_native_batch(self, batch: "ObjectKeyBatch") -> None:
         if len(batch) and self.eviction_implementation != "python":

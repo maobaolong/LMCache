@@ -697,20 +697,36 @@ impl RustDramL1 {
         self.read_outcomes(py, batch, Some(read_locks.clamp(1, 128)))
     }
 
-    /// Acquire one read lock per key up to the first unavailable object.
-    fn reserve_read_prefix(&self, py: Python<'_>, batch: &ObjectKeyBatch) -> usize {
+    /// Lock the uncached suffix through the first miss and touch the full hit prefix.
+    fn lookup_prefix(&self, py: Python<'_>, batch: &ObjectKeyBatch, covered: usize) -> usize {
         py.detach(|| {
             let mut state = self.state.lock().unwrap();
+            let Index {
+                resident,
+                prefetch_locks,
+                eviction,
+                ..
+            } = &mut *state;
             let now = Instant::now();
-            let mut count = 0;
-            for key in batch.keys() {
-                let Some(entry) = state.resident.get_mut(&key) else {
+            let mut found = 0;
+            for key in batch.keys().skip(covered) {
+                let Some(entry) = resident.get_mut(&key) else {
                     break;
                 };
                 entry.lock_read(now, self.read_ttl, 1);
-                count += 1;
+                if !entry.prefetched {
+                    if !prefetch_locks.contains_key(&key) {
+                        prefetch_locks.insert(key.into_owned(), ());
+                    }
+                    entry.prefetched = true;
+                }
+                found += 1;
             }
-            count
+            if let Some(policy) = eviction {
+                // Recency runs in reverse so earlier chunks survive longer.
+                policy.record("touched", batch.keys().take(covered.saturating_add(found)));
+            }
+            found
         })
     }
 
@@ -970,9 +986,9 @@ impl RustDramL1 {
                 return Vec::new();
             }
             let now = Instant::now();
-            let oldest = policy.oldest();
-            let target = ((oldest.len() as f64 * ratio) as usize).max(1);
-            let candidates: Vec<_> = oldest
+            let target = ((policy.len() as f64 * ratio) as usize).max(1);
+            let candidates: Vec<_> = policy
+                .oldest()
                 .filter(|&key| state.is_evictable(key, now))
                 .take(target)
                 .map(ObjectKeyRef::into_owned)
