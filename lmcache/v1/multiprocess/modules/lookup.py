@@ -9,7 +9,7 @@ import time
 
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import CHUNK_HASH_BYTES, IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
@@ -17,7 +17,9 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchHandle,
     PrefetchTaskSpec,
+    _lookup_kv_ranks,
     ipc_key_to_grouped_object_keys,
+    ipc_key_to_native_batch,
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
@@ -40,7 +42,8 @@ from lmcache.v1.multiprocess.kv_load_policy import (
     create_kv_load_policy,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
-from lmcache.v1.multiprocess.session import Session
+from lmcache.v1.multiprocess.session import NativeReadCapture, Session
+from lmcache.v1.transport.errors import InvalidRequestError
 
 logger = init_logger(__name__)
 
@@ -273,6 +276,7 @@ class _PrefetchJob:
     # The lookup key, for the unfull-chunk stage that runs once the hit is
     # known; None on early exits, which never probe an unfull chunk.
     unfull_chunk_lookup_key: IPCCacheServerKey | None = None
+    native_read: NativeReadCapture | None = None
 
     @property
     def chunk_size(self) -> int:
@@ -372,18 +376,14 @@ class LookupModule(DiscoverableModule):
         """
         check_chunk_hash_key(self._ctx, key)
         model_name, world_size = key.model_name, key.world_size
-        self._ctx.event_bus.publish(
-            Event(
-                event_type=EventType.MP_REQUEST_START,
-                session_id=key.request_id,
-            )
-        )
-        self._ctx.event_bus.publish(
-            Event(
-                event_type=EventType.MP_LOOKUP_PREFETCH_START,
-                session_id=key.request_id,
-            )
-        )
+        for event_type in (
+            EventType.MP_REQUEST_START,
+            EventType.MP_LOOKUP_PREFETCH_START,
+        ):
+            if self._ctx.event_bus.has_subscribers(event_type):
+                self._ctx.event_bus.publish(
+                    Event(event_type=event_type, session_id=key.request_id)
+                )
 
         layout_desc = self._ctx.layout_desc_registry.find(model_name, world_size)
         if layout_desc is None:
@@ -403,12 +403,36 @@ class LookupModule(DiscoverableModule):
             model_name, world_size
         )
         chunk_size = token_hasher.chunk_size
-        chunk_hashes = _key_chunk_hashes(token_hasher, key, end=key.end)
+        attn_desc = self._ctx.layout_desc_registry.find_attn_desc(
+            model_name, world_size
+        )
+        native_owner = (
+            self._ctx.storage_manager.native_request_read_l1()
+            if (
+                isinstance(key, IPCCacheServerKey)
+                and key.chunk_hashes
+                and key.worker_id is None
+                and world_size == 1
+                and attn_desc.num_object_groups == 1
+                and attn_desc.num_chunks_in_sw[0] == -1
+                and attn_desc.group_kinds != ("aux",)
+                and not self._ctx.event_bus.has_subscribers(EventType.MP_LOOKUP)
+            )
+            else None
+        )
+        chunk_hashes = (
+            _key_chunk_hashes(token_hasher, key, end=key.end)
+            if native_owner is None
+            else []
+        )
+        num_chunks = (
+            key.end // chunk_size if native_owner is not None else len(chunk_hashes)
+        )
         # A prompt shorter than one chunk has no full-chunk hash. A connector
         # that loads unfull chunks still sends its unaligned length, so carry
         # on: the empty job below probes the tail stored inside chunk 0. An
         # aligned end (0 here) asks for no tail, so it returns now.
-        if not chunk_hashes and key.end % chunk_size == 0:
+        if not num_chunks and key.end % chunk_size == 0:
             self._register_empty_prefetch_job(
                 key,
                 token_hasher=token_hasher,
@@ -418,7 +442,7 @@ class LookupModule(DiscoverableModule):
 
         # Chunk-aligned tokens submitted for lookup; the full-chunk prefetch
         # and the load policy work on these.
-        requested_tokens = len(chunk_hashes) * chunk_size
+        requested_tokens = num_chunks * chunk_size
         # Sub-chunk trailing tokens past the last full chunk. A lookup that
         # probes the unfull chunk can hit them (a tail saved by
         # ``save_unfull_chunk``), so they join its hit-rate denominator; a
@@ -450,17 +474,17 @@ class LookupModule(DiscoverableModule):
 
         # Submit one key row per (object group, kv rank), each with its own
         # attention window.
-        attn_desc = self._ctx.layout_desc_registry.find_attn_desc(
-            model_name, world_size
-        )
         shard_replication_desc = (
             self._ctx.layout_desc_registry.find_shard_replication_desc(
                 model_name, world_size
             )
         )
         session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
-        session.update_from_key(key)
-        start_chunk = min(max(0, key.start // chunk_size), len(chunk_hashes))
+        if native_owner is not None:
+            session.ingest_packed_hashes(key)
+        else:
+            session.update_from_key(key)
+        start_chunk = min(max(0, key.start // chunk_size), num_chunks)
         # The engine-covered prefix is never looked up, so it is excluded from
         # the hit-rate denominator and reported separately.
         looked_up_tokens = requested_tokens - start_chunk * chunk_size
@@ -509,6 +533,47 @@ class LookupModule(DiscoverableModule):
                 early_exit_reason="load_policy_recompute",
             )
             return
+
+        if native_owner is not None:
+            batch = ipc_key_to_native_batch(
+                key, key.chunk_hashes, 0, num_chunks, 0, _lookup_kv_ranks(key, 1, 1)
+            )
+            if not batch.has_duplicates():
+                now = time.monotonic()
+                native_deadline = native_owner.new_native_read_deadline()
+                found = native_owner.lookup_native_prefix(batch, start_chunk)
+                self._register_prefetch_job(
+                    _PrefetchJob(
+                        handle=PrefetchHandle(-1, key.request_id, num_chunks, now),
+                        row_windows=(),
+                        request_id=key.request_id,
+                        requested_tokens=probed_tokens,
+                        attn_desc=attn_desc,
+                        start_chunk=start_chunk,
+                        engine_covered_chunks=start_chunk,
+                        prompt_tokens=key.num_tokens,
+                        engine_hit_tokens=int(
+                            (key.request_configs or {}).get(
+                                "lmcache.hint.engine_computed_tokens", 0
+                            )
+                        ),
+                        model_name=model_name,
+                        cache_salt=key.cache_salt,
+                        token_hasher=token_hasher,
+                        native_read=NativeReadCapture(
+                            native_owner,
+                            batch
+                            if start_chunk == 0 and found == num_chunks
+                            else batch[start_chunk : start_chunk + found],
+                            start_chunk,
+                            key,
+                            now + native_owner.config.read_ttl_seconds,
+                            native_deadline,
+                        ),
+                    )
+                )
+                return
+            chunk_hashes = _key_chunk_hashes(token_hasher, key, end=key.end)
 
         # Keep the covered prefix's recency without locking or prefetching
         # it. After the load policy, so a declined lookup leaves no trace.
@@ -676,6 +741,10 @@ class LookupModule(DiscoverableModule):
             )
             return 0
 
+        if job.native_read is not None:
+            # The native lookup acquired its reader leases before registering
+            # the job. Consume that same job, with its identity check.
+            return self._consume_prefetch_result(job)
         if not self._ctx.storage_manager.wait_prefetch_status(job.handle, timeout):
             return None
         return self.query_prefetch_status(request_id)
@@ -760,6 +829,60 @@ class LookupModule(DiscoverableModule):
                 key.request_id,
             )
             return
+        capture = session.get_native_read() if isinstance(session, Session) else None
+        retired = (
+            session.get_retired_native_reads() if isinstance(session, Session) else ()
+        )
+        if capture is not None or retired:
+            packed = key.chunk_hashes or b"".join(
+                _key_chunk_hashes(token_hasher, key, end=key.end)
+            )
+            ranks = _lookup_kv_ranks(key, 1, 1)
+            release = []
+            if capture is not None and key.start < key.end:
+                start = min(
+                    hit_chunks, max(key.start // chunk_size, capture.start_chunk)
+                )
+                end = max(start, min(key.end // chunk_size, hit_chunks))
+                if start < end:
+                    batch = ipc_key_to_native_batch(key, packed, start, end, 0, ranks)
+                    if not capture.match(batch, start):
+                        raise InvalidRequestError(
+                            "FREE_LOOKUP_LOCKS does not match the native lookup"
+                        )
+                    release.append((capture, start, end))
+            remaining_ranges = []
+            for lo, hi in extra_ranges:
+                if lo >= hi:
+                    continue
+                start, end = lo // chunk_size, hi // chunk_size
+                for read in reversed(retired):
+                    original = read.lookup_key.chunk_hashes
+                    # An extra-only FREE can carry zero hashes. Its retired
+                    # capture supplies the validated identity of that range.
+                    overlap = min(len(packed), len(original))
+                    if (
+                        not read.start_chunk <= start < end
+                        or end > read.start_chunk + len(read.batch)
+                        or packed[:overlap] != original[:overlap]
+                    ):
+                        continue
+                    batch = ipc_key_to_native_batch(key, original, start, end, 0, ranks)
+                    if read.match(batch, start):
+                        release.append((read, start, end))
+                        break
+                else:
+                    remaining_ranges.append((lo, hi))
+            if capture is not None and remaining_ranges:
+                raise InvalidRequestError(
+                    "FREE_LOOKUP_LOCKS has an unknown retired range"
+                )
+            for owner, lo, hi in release:
+                owner.finish(owner.claim(lo, hi - lo))
+            if capture is not None:
+                return
+            extra_ranges = tuple(remaining_ranges)
+
         # Release exactly the groups the prefetch locked (std lookup: all;
         # CB prefix leg: its prefix set) -- releasing an unlocked group
         # would drop another request's lock on the shared object key.
@@ -843,6 +966,25 @@ class LookupModule(DiscoverableModule):
             )
             return
 
+        native = session.get_native_read()
+        if (
+            native is not None
+            and native.owner is self._ctx.storage_manager.native_request_read_l1()
+        ):
+            packed = session.get_packed_hashes()
+            if packed:
+                key = session.lookup_ipc_key
+                batch = ipc_key_to_native_batch(
+                    key,
+                    packed,
+                    0,
+                    len(packed) // CHUNK_HASH_BYTES,
+                    0,
+                    _lookup_kv_ranks(key, 1, 1),
+                )
+                native.owner.touch_native_batch(batch)
+                return
+
         chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)]
         obj_keys = self._all_object_keys(session.lookup_ipc_key, chunk_hashes)
         # unified touch of all keys, which include retrieved and stored keys
@@ -892,7 +1034,11 @@ class LookupModule(DiscoverableModule):
 
     def _register_prefetch_job(self, job: _PrefetchJob) -> None:
         with self._prefetch_job_lock:
+            previous = self._prefetch_jobs.get(job.request_id)
             self._prefetch_jobs[job.request_id] = job
+        if previous is not None and previous.native_read is not None:
+            read = previous.native_read
+            read.finish(read.claim(read.start_chunk, len(read.batch)))
 
     def _register_empty_prefetch_job(
         self,
@@ -971,10 +1117,27 @@ class LookupModule(DiscoverableModule):
             None while the prefetch is still running (the job is kept so a
             later call can resolve it).
         """
+        native = job.native_read
+        if native is not None:
+            with self._prefetch_job_lock:
+                if self._prefetch_jobs.get(job.request_id) is not job:
+                    return 0
+                del self._prefetch_jobs[job.request_id]
+            if not self._ctx.event_bus.has_subscribers(
+                EventType.MP_LOOKUP_PREFETCH_END
+            ):
+                found_count = job.start_chunk + len(native.batch)
+                session = self._ctx.session_manager.get_or_create(
+                    job.request_id, job.token_hasher
+                )
+                session.record_prefetch_result(found_count, (0,), native_read=native)
+                return found_count * job.chunk_size
         result = self._ctx.storage_manager.query_prefetch_status(job.handle)
         if result is None:
             return None
-        if job.row_windows:
+        if native is not None:
+            found_count = l1_found_count = len(native.batch)
+        elif job.row_windows:
             found_count, _retain = fold_unfold_grouped(
                 result.hit_cells, job.row_windows
             )
@@ -1012,11 +1175,14 @@ class LookupModule(DiscoverableModule):
             if job.unfull_chunk_lookup_key is not None
             else (0, 0, {})
         )
-        session.record_prefetch_result(
-            found_count,
-            tuple(range(job.attn_desc.num_object_groups)),
-            {**result.l1_owners, **unfull_chunk_owners},
-        )
+        if native is None:
+            session.record_prefetch_result(
+                found_count,
+                tuple(range(job.attn_desc.num_object_groups)),
+                {**result.l1_owners, **unfull_chunk_owners},
+            )
+        else:
+            session.record_prefetch_result(found_count, (0,), native_read=native)
 
         chunk_size = job.chunk_size
         covered_tokens = job.engine_covered_chunks * chunk_size
@@ -1052,7 +1218,9 @@ class LookupModule(DiscoverableModule):
                     "prompt_tokens": job.prompt_tokens,
                     "engine_hit_tokens": job.engine_hit_tokens,
                     "request_hit_tokens": request_hit_tokens,
-                    "l1_hit_keys": result.l1_hit_count,
+                    "l1_hit_keys": len(native.batch)
+                    if native is not None
+                    else result.l1_hit_count,
                     "l2_hit_keys": result.l2_hit_count,
                     "early_exit_reason": job.early_exit_reason,
                     "unfull_chunk_boundary": unfull_chunk_boundary,
@@ -1063,8 +1231,9 @@ class LookupModule(DiscoverableModule):
             )
         )
 
-        with self._prefetch_job_lock:
-            self._prefetch_jobs.pop(job.request_id, None)
+        if native is None:
+            with self._prefetch_job_lock:
+                self._prefetch_jobs.pop(job.request_id, None)
 
         return unfull_chunk_boundary or found_count * chunk_size
 
@@ -1190,6 +1359,10 @@ class LookupModule(DiscoverableModule):
         with self._prefetch_job_lock:
             job = self._prefetch_jobs.pop(session.request_id, None)
         if job is None:
+            return
+        if job.native_read is not None:
+            capture = job.native_read
+            capture.finish(capture.claim(capture.start_chunk, len(capture.batch)))
             return
         l1_owners = self._ctx.storage_manager.abandon_prefetch_task(job.handle)
         if not l1_owners:

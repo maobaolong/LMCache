@@ -6,6 +6,7 @@ from abc import abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import count
+from typing import Protocol
 import threading
 import weakref
 
@@ -115,7 +116,11 @@ def l1_mgr_synchronized(func):
     return wrapper
 
 
-def _l1_usage_ratio_or_zero(target: "BaseL1Manager | None") -> float:
+class _L1GaugeTarget(L1ManagerInterface, Protocol):
+    def get_quarantined_memory_usage(self) -> int: ...
+
+
+def _l1_usage_ratio_or_zero(target: _L1GaugeTarget | None) -> float:
     """Return ``target.get_memory_usage()`` as a 0.0-1.0 ratio.
 
     Returns 0.0 when ``target`` is None or ``total_bytes`` is zero so the
@@ -129,14 +134,14 @@ def _l1_usage_ratio_or_zero(target: "BaseL1Manager | None") -> float:
     return used / total
 
 
-def _l1_staging_bytes_or_zero(target: "BaseL1Manager | None") -> int:
+def _l1_staging_bytes_or_zero(target: _L1GaugeTarget | None) -> int:
     """Return ``target.get_staging_memory_usage()``, or 0 without a target."""
     if target is None:
         return 0
     return target.get_staging_memory_usage()
 
 
-def _l1_quarantined_bytes_or_zero(target: "BaseL1Manager | None") -> int:
+def _l1_quarantined_bytes_or_zero(target: _L1GaugeTarget | None) -> int:
     """Return ``target.get_quarantined_memory_usage()``, or 0 without a target."""
     if target is None:
         return 0
@@ -201,7 +206,7 @@ class BaseL1Manager(L1ManagerInterface):
     # OTel registers each gauge once; its callback snapshots all live managers.
     _gauge_registered: bool = False
     _gauge_lock = threading.Lock()
-    _gauge_targets: weakref.WeakValueDictionary[int, "BaseL1Manager"] = (
+    _gauge_targets: weakref.WeakValueDictionary[int, _L1GaugeTarget] = (
         weakref.WeakValueDictionary()
     )
 
@@ -246,10 +251,13 @@ class BaseL1Manager(L1ManagerInterface):
 
         self._event_bus = get_event_bus()
 
-        # Class-level state is addressed through BaseL1Manager on purpose: one
-        # registration per process must observe every subclass instance.
+        self.register_gauges(self)
+
+    @staticmethod
+    def register_gauges(manager: _L1GaugeTarget) -> None:
+        """Include an open L1 manager in the process-wide gauges."""
         with BaseL1Manager._gauge_lock:
-            BaseL1Manager._gauge_targets[self._l1_manager_id] = self
+            BaseL1Manager._gauge_targets[manager.l1_manager_id] = manager
             if not BaseL1Manager._gauge_registered:
                 BaseL1Manager._gauge_registered = True
                 register_gauge(
@@ -1148,8 +1156,13 @@ class BaseL1Manager(L1ManagerInterface):
             self._quarantined_bytes = 0
 
         self._memory_manager.close()
+        self.unregister_gauges(self._l1_manager_id)
+
+    @staticmethod
+    def unregister_gauges(manager_id: int) -> None:
+        """Remove a closed L1 manager from the process-wide gauges."""
         with BaseL1Manager._gauge_lock:
-            BaseL1Manager._gauge_targets.pop(self._l1_manager_id, None)
+            BaseL1Manager._gauge_targets.pop(manager_id, None)
 
     # Status reporting
     @l1_mgr_synchronized
@@ -1424,7 +1437,7 @@ class BaseL1Manager(L1ManagerInterface):
 
     @classmethod
     def _observations(
-        cls, value: Callable[["BaseL1Manager"], int | float]
+        cls, value: Callable[[_L1GaugeTarget], int | float]
     ) -> list[tuple[int | float, dict[str, object]]]:
         """Snapshot ``value`` for every live manager, tagged by L1 tag and medium."""
         with BaseL1Manager._gauge_lock:

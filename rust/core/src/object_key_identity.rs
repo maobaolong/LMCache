@@ -16,9 +16,38 @@ pub(super) struct ObjectKeyContext {
     tags: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
-#[derive(PartialEq, Eq, Hash)]
+/// Keep common hash sizes inline for stored keys. Packed and Python-visible
+/// identities still support arbitrary byte strings.
+#[derive(PartialEq, Eq)]
+enum OwnedChunkHash {
+    Inline { bytes: [u8; 32], len: u8 },
+    Long(Box<[u8]>),
+}
+
+impl OwnedChunkHash {
+    fn inline(hash: &[u8]) -> Option<Self> {
+        if hash.len() > 32 {
+            return None;
+        }
+        let mut bytes = [0; 32];
+        bytes[..hash.len()].copy_from_slice(hash);
+        Some(Self::Inline {
+            bytes,
+            len: hash.len() as u8,
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
+            Self::Long(bytes) => bytes,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
 pub(super) struct ObjectKeyData {
-    chunk_hash: Vec<u8>,
+    chunk_hash: OwnedChunkHash,
     kv_rank: BigInt,
     context: Arc<ObjectKeyContext>,
 }
@@ -34,20 +63,33 @@ pub(super) struct ObjectKeyRef<'a> {
 impl ObjectKeyRef<'_> {
     pub(super) fn into_owned(self) -> ObjectKeyData {
         ObjectKeyData {
-            chunk_hash: self.chunk_hash.to_vec(),
+            chunk_hash: OwnedChunkHash::inline(self.chunk_hash)
+                .unwrap_or_else(|| OwnedChunkHash::Long(self.chunk_hash.into())),
             kv_rank: self.kv_rank.clone(),
             context: Arc::clone(self.context),
         }
     }
 }
 
+impl hashbrown::Equivalent<ObjectKeyData> for ObjectKeyRef<'_> {
+    fn equivalent(&self, key: &ObjectKeyData) -> bool {
+        *self == key.as_key()
+    }
+}
+
 impl ObjectKeyData {
     pub(super) fn as_key(&self) -> ObjectKeyRef<'_> {
         ObjectKeyRef {
-            chunk_hash: &self.chunk_hash,
+            chunk_hash: self.chunk_hash.as_slice(),
             kv_rank: &self.kv_rank,
             context: &self.context,
         }
+    }
+}
+
+impl Hash for ObjectKeyData {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_key().hash(state);
     }
 }
 
@@ -70,7 +112,8 @@ impl ObjectKeyIdentity {
         context: Arc<ObjectKeyContext>,
     ) -> Self {
         Self::from_data(ObjectKeyData {
-            chunk_hash,
+            chunk_hash: OwnedChunkHash::inline(&chunk_hash)
+                .unwrap_or_else(|| OwnedChunkHash::Long(chunk_hash.into_boxed_slice())),
             kv_rank,
             context,
         })
@@ -215,7 +258,7 @@ impl ObjectKeyIdentity {
 
     #[getter]
     fn chunk_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.data.chunk_hash)
+        PyBytes::new(py, self.data.chunk_hash.as_slice())
     }
 
     #[getter]

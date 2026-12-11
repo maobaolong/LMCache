@@ -28,6 +28,8 @@ from lmcache.v1.platform import current_device_spec
 logger = init_logger(__name__)
 
 _L1ConfigT = TypeVar("_L1ConfigT", bound="L1ManagerConfig")
+L1EvictionImplementation = Literal["python", "queued", "rust"]
+ControllerImplementation = Literal["python", "rust-state", "rust"]
 
 
 def _l1_number(
@@ -563,6 +565,19 @@ class EvictionConfig:
 class DRAML1ManagerConfig(L1ManagerConfig):
     """DRAM configuration parsed from a tagged --l1-manager JSON object."""
 
+    implementation: Literal["python", "rust"] = "python"
+    eviction_implementation: L1EvictionImplementation = "python"
+
+    @staticmethod
+    def _validate_rust_pool(
+        use_lazy: bool, shm_name: str, hugepages: bool, mlock: bool
+    ) -> None:
+        if use_lazy or shm_name or hugepages or mlock:
+            raise ValueError(
+                "Rust DRAM requires a preallocated private pool without "
+                "shared memory, hugepages or mlock"
+            )
+
     @classmethod
     def from_dict(
         cls,
@@ -593,13 +608,31 @@ class DRAML1ManagerConfig(L1ManagerConfig):
             defaults,
             read_ttl,
             write_ttl,
-            {"use_lazy", "init_size_gb", "shm_name", "use_hugepages", "mlock"},
+            {
+                "use_lazy",
+                "init_size_gb",
+                "shm_name",
+                "use_hugepages",
+                "mlock",
+                "implementation",
+                "eviction_implementation",
+            },
         )
-        use_lazy = _l1_bool(values, "use_lazy", True)
+        implementation = values.get("implementation", "python")
+        if implementation != "python" and implementation != "rust":
+            raise ValueError("DRAM implementation must be 'python' or 'rust'")
+        config.implementation = "rust" if implementation == "rust" else "python"
+        config.eviction_implementation = cast(
+            L1EvictionImplementation, values.get("eviction_implementation", "python")
+        )
+        use_lazy = _l1_bool(values, "use_lazy", implementation == "python")
         hugepages = _l1_bool(values, "use_hugepages", False)
         shm_name = values.get("shm_name", "")
         if not isinstance(shm_name, str):
             raise ValueError("shm_name must be a string")
+        mlock = _l1_bool(values, "mlock", False)
+        if implementation == "rust":
+            cls._validate_rust_pool(use_lazy, shm_name, hugepages, mlock)
         if shm_name and use_lazy:
             raise ValueError("shm_name cannot coexist with use_lazy")
         config.memory_config = replace(
@@ -608,11 +641,39 @@ class DRAML1ManagerConfig(L1ManagerConfig):
             init_size_in_bytes=int(_l1_number(values, "init_size_gb", 20) * (1 << 30)),
             shm_name=shm_name,
             use_hugepages=hugepages,
-            mlock=_l1_bool(values, "mlock", False),
+            mlock=mlock,
         )
         if hugepages:
             _check_hugepage_availability(config.memory_config.size_in_bytes)
+        config._validate_eviction_implementation()
         return config
+
+    def validate_implementation(self) -> None:
+        """Check that the DRAM pool and eviction implementations are compatible."""
+        self._validate_eviction_implementation()
+        if self.implementation == "python":
+            return
+        if self.implementation != "rust":
+            raise ValueError("DRAM implementation must be 'python' or 'rust'")
+        memory = self.memory_config
+        if self.gds_l1_config is not None or memory.devdax_path:
+            raise ValueError("Rust DRAM implementation requires a DRAM pool")
+        self._validate_rust_pool(
+            memory.use_lazy, memory.shm_name, memory.use_hugepages, memory.mlock
+        )
+
+    def _validate_eviction_implementation(self) -> None:
+        mode = self.eviction_implementation
+        if mode not in ("python", "queued", "rust"):
+            raise ValueError("eviction_implementation must be python, queued or rust")
+        if mode != "python" and self.implementation != "rust":
+            raise ValueError("Native eviction state requires a Rust DRAM pool")
+        if mode == "rust" and (
+            self.eviction is None or self.eviction.eviction_policy != "LRU"
+        ):
+            raise ValueError(
+                "Rust eviction implementation requires eviction_policy LRU"
+            )
 
 
 @dataclass
@@ -856,12 +917,25 @@ class StorageManagerConfig:
     keys there. 0 creates none, and the server then stores no unfull
     chunks."""
 
+    controller_implementation: ControllerImplementation = "python"
+    """Select the scheduling state implementation for store and prefetch."""
+
+    storage_implementation: Literal["python", "rust"] = "python"
+    """Select the StorageManager's orchestration planner."""
+
+    native_request_keys: bool = False
+    """Use native key batches for supported packed MP requests."""
+
     def __post_init__(self) -> None:
         if self.unfull_chunk_l1_size_in_bytes < 0:
             raise ValueError(
                 "unfull_chunk_l1_size_in_bytes must be >= 0, got "
                 f"{self.unfull_chunk_l1_size_in_bytes}"
             )
+        if self.storage_implementation not in ("python", "rust"):
+            raise ValueError("Unknown storage manager implementation")
+        if self.controller_implementation not in ("python", "rust-state", "rust"):
+            raise ValueError("Unknown storage controller implementation")
         if not self.l1_manager_configs:
             self.l1_manager_configs = [self.l1_manager_config]
         else:
@@ -1035,7 +1109,8 @@ def add_storage_manager_args(
         help=(
             "Tagged L1 JSON: type (DRAM, DEVDAX, GDS, SHADOW), tag and backend "
             "fields. Owned L1s require size_gb; SHADOW requires segment and "
-            "must follow an owned L1. Repeat for multiple L1s."
+            "must follow an owned L1. DRAM accepts implementation 'python' "
+            "(default) or 'rust' (preallocated pool). Repeat for multiple L1s."
         ),
     )
     # L1 Memory Manager Config
@@ -1241,6 +1316,24 @@ def add_storage_manager_args(
         "deprecated alias of 'default'.",
     )
     policy_group.add_argument(
+        "--native-request-keys",
+        action="store_true",
+        help="Use native key batches for supported packed MP requests.",
+    )
+    policy_group.add_argument(
+        "--storage-manager",
+        choices=("python", "rust"),
+        default="python",
+        help="Select the StorageManager orchestration planner. Default: python.",
+    )
+    policy_group.add_argument(
+        "--storage-controllers",
+        choices=("python", "rust-state", "rust"),
+        default="python",
+        help="Use Python, Rust state with Python polling, or Rust state and polling "
+        "for store and prefetch. Default: python.",
+    )
+    policy_group.add_argument(
         "--l2-prefetch-inflight-watermark",
         type=float,
         default=0.5,
@@ -1368,6 +1461,9 @@ def parse_args_to_config(
             prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
             unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
+            controller_implementation=args.storage_controllers,
+            storage_implementation=args.storage_manager,
+            native_request_keys=args.native_request_keys,
         )
     if args.l1_size_gb is None or defaults is None:
         raise ValueError(
@@ -1453,6 +1549,9 @@ def parse_args_to_config(
         prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
         unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
+        controller_implementation=args.storage_controllers,
+        storage_implementation=args.storage_manager,
+        native_request_keys=args.native_request_keys,
     )
     return config
 
