@@ -2,7 +2,7 @@
 
 use super::dram_l1::ShardPlanData;
 use super::object_key_identity::{
-    ObjectKeyContext, ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef,
+    KvRank, ObjectKeyContext, ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef,
 };
 use num_bigint::BigInt;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyValueError};
@@ -15,7 +15,7 @@ enum ObjectKeyBatchData {
     Grid {
         hashes: Vec<u8>,
         hash_ranges: HashRanges,
-        kv_ranks: Vec<BigInt>,
+        kv_ranks: Vec<KvRank>,
         context: Arc<ObjectKeyContext>,
     },
     Keys(Vec<ObjectKeyData>),
@@ -68,7 +68,7 @@ impl ObjectKeyBatch {
             data: Arc::new(ObjectKeyBatchData::Grid {
                 hashes,
                 hash_ranges: HashRanges::Offsets(hash_offsets),
-                kv_ranks,
+                kv_ranks: kv_ranks.into_iter().map(KvRank::from).collect(),
                 context,
             }),
             selection: None,
@@ -179,7 +179,7 @@ impl ObjectKeyBatch {
                     Some(tags.cast()?),
                 )?);
                 let hash = identity.getattr("chunk_hash")?;
-                let rank = identity.getattr("kv_rank")?.extract()?;
+                let rank = KvRank::from(identity.getattr("kv_rank")?.extract::<BigInt>()?);
                 Ok(ObjectKeyRef {
                     chunk_hash: hash.cast::<PyBytes>()?.as_bytes(),
                     kv_rank: &rank,
@@ -247,7 +247,7 @@ impl ObjectKeyBatch {
             data: Arc::new(ObjectKeyBatchData::Grid {
                 hashes: hashes[start * width..end * width].to_vec(),
                 hash_ranges: HashRanges::Fixed(width),
-                kv_ranks,
+                kv_ranks: kv_ranks.into_iter().map(KvRank::from).collect(),
                 context: Arc::new(context),
             }),
             selection: None,

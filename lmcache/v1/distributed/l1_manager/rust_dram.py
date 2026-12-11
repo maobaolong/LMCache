@@ -593,7 +593,7 @@ class RustDramL1Manager(
     ) -> None:
         if not len(batch) or time.monotonic() >= deadline:
             return
-        codes, removed = self._core.finish_read_arrays(batch, 1, native_deadline)
+        codes, removed = self._core.finish_read_bytes(batch, 1, native_deadline)
         with self._lock:
             method, event = "on_l1_keys_read_finished", EventType.L1_READ_FINISHED
             if self._event_bus.has_subscribers(event) or any(

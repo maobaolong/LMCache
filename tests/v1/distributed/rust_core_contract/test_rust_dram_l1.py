@@ -217,6 +217,32 @@ def test_packed_completion_rejects_reordered_keys_and_reused_slots() -> None:
     assert l1.finish_write_leases(batch, replacement, "owner", True) == success
 
 
+def test_old_read_batch_does_not_use_recycled_slots_for_other_keys() -> None:
+    count = 128
+    l1 = native.RustDramL1(count * 8, alignment=8, external=True, eviction="rust")
+    batches = [
+        native.ObjectKeyBatch(
+            [i.to_bytes(2, "little") for i in range(count)], [rank], "model"
+        )
+        for rank in range(2)
+    ]
+    success = [L1Error.SUCCESS.value] * count
+    for batch in batches:
+        writers = l1.reserve_write_leases(batch, 8, "owner", object())
+        assert l1.finish_write_leases(batch, writers, "owner", True) == bytes(success)
+        del writers
+        assert l1.lookup_prefix(batch, 0) == count
+        if batch is batches[0]:
+            assert l1.finish_read_arrays(batch, 1)[0] == success
+            assert len(l1.evict_lru(1.0, count=count)) == count
+
+    assert l1.read_lease_batch(batches[0]) is None
+    assert (
+        l1.finish_read_arrays(batches[0], 1)[0] == [L1Error.KEY_NOT_EXIST.value] * count
+    )
+    assert l1.read_lease_batch(batches[1]) is not None
+
+
 def test_one_packed_writer_keeps_only_its_own_buffer_after_abort() -> None:
     count = 129
     l1 = native.RustDramL1(count * 8, alignment=8, external=True, eviction="rust")
@@ -388,7 +414,10 @@ def test_native_lookup_retains_and_touches_only_the_prefix() -> None:
 
 
 @pytest.mark.parametrize("temporary", [False, True])
-def test_native_lookup_large_prefix_preserves_positions(temporary: bool) -> None:
+@pytest.mark.parametrize("packed_status", [False, True])
+def test_native_lookup_large_prefix_preserves_positions(
+    temporary: bool, packed_status: bool
+) -> None:
     l1 = native.RustDramL1(1024, alignment=8, external=True, eviction="rust")
     hashes = [i.to_bytes(2, "little") for i in range(64)]
     missing = 37
@@ -406,8 +435,13 @@ def test_native_lookup_large_prefix_preserves_positions(temporary: bool) -> None
     leases = l1.read_locked_leases(batch[:missing])
     assert [lease.offset for lease in leases] == expected_offsets
     assert l1.read_locked_leases(batch[missing + 1 :]) is None
-    codes, deleted = l1.finish_read_arrays(batch[:missing], 1)
-    assert codes == [L1Error.SUCCESS.value] * missing
+    if packed_status:
+        codes, deleted = l1.finish_read_bytes(batch[:missing], 1)
+        assert isinstance(codes, bytes)
+    else:
+        codes, deleted = l1.finish_read_arrays(batch[:missing], 1)
+        assert isinstance(codes, list)
+    assert list(codes) == [L1Error.SUCCESS.value] * missing
     assert deleted == ([(0, 1)] if temporary else [])
     assert l1.prefetch_locked_bytes() == 0
 

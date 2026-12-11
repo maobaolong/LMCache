@@ -12,7 +12,7 @@ use std::collections::{hash_map::RandomState, BTreeMap, BinaryHeap, HashMap, Has
 use std::hash::BuildHasher;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 // These codes follow lmcache.v1.distributed.error.L1Error.
@@ -31,10 +31,14 @@ enum Code {
 type Outcome = (u32, Option<MemoryHandle>);
 type HostRegionColumns = (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>);
 type ReleasedReads = (Vec<u32>, Vec<(usize, usize)>);
+type PackedReadResults = (Vec<u8>, Vec<(usize, usize)>);
+type ReadStatusBytes = (Py<PyBytes>, Vec<(usize, usize)>);
 
 fn outcome(code: Code) -> Outcome {
     (code as u32, None)
 }
+
+const BLOCK_REUSE_LIMIT: usize = 2048;
 
 struct Arena {
     bytes: Option<Vec<u8>>,
@@ -42,6 +46,7 @@ struct Arena {
     segment: usize,
     free: BTreeMap<usize, usize>,
     used: usize,
+    recycled: Vec<Arc<Block>>,
 }
 
 impl Arena {
@@ -75,6 +80,8 @@ impl Arena {
             ranges.push((offset, cells));
             remaining -= cells;
         }
+        let split = allocator.recycled.len().saturating_sub(count);
+        let mut recycled = allocator.recycled.split_off(split);
         drop(allocator);
         Some(
             ranges
@@ -83,14 +90,20 @@ impl Arena {
                     (0..cells).map(move |position| offset + position * extent)
                 })
                 .map(|offset| {
-                    Arc::new(Block {
-                        arena: Arc::clone(arena),
+                    let block = Block {
+                        arena: Some(Arc::clone(arena)),
                         offset,
                         size,
                         extent,
                         layout: layout.cloned(),
                         used_size: AtomicUsize::new(size),
-                    })
+                    };
+                    if let Some(mut recycled) = recycled.pop() {
+                        *Arc::get_mut(&mut recycled).unwrap() = block;
+                        recycled
+                    } else {
+                        Arc::new(block)
+                    }
                 })
                 .collect(),
         )
@@ -110,20 +123,27 @@ impl Arena {
         let Some(first) = blocks.first() else {
             return;
         };
-        let arena = Arc::clone(&first.arena);
-        // A pinned reader holds another Arc after a key leaves the index.
-        // Only coalesce extents for which eviction owns the last reference.
-        let mut regions: Vec<_> = blocks
-            .into_iter()
-            .filter_map(|block| {
-                Arc::try_unwrap(block).ok().map(|mut block| {
-                    let extent = std::mem::take(&mut block.extent);
-                    (block.offset, extent)
-                })
-            })
-            .collect();
+        let arena = Arc::clone(first.arena());
+        // A pinned reader may retain a buffer after the key leaves the index.
+        // Recycle only the allocations for which eviction owns the last ref.
+        let mut regions = Vec::with_capacity(blocks.len());
+        let mut recycled = Vec::new();
+        for mut block in blocks {
+            if let Some(metadata) = Arc::get_mut(&mut block) {
+                regions.push((metadata.offset, std::mem::take(&mut metadata.extent)));
+                // Idle metadata cannot retain the arena that stores it.
+                metadata.arena = None;
+                metadata.layout = None;
+                recycled.push(block);
+            }
+        }
+        if regions.is_empty() {
+            return;
+        }
         regions.sort_unstable_by_key(|&(offset, _)| offset);
         let mut arena = arena.lock().unwrap();
+        let available = BLOCK_REUSE_LIMIT - arena.recycled.len();
+        arena.recycled.extend(recycled.into_iter().take(available));
         let mut regions = regions.into_iter().peekable();
         while let Some((offset, mut extent)) = regions.next() {
             while let Some(&(next, size)) = regions.peek() {
@@ -158,7 +178,7 @@ impl Arena {
 }
 
 struct Block {
-    arena: Arc<Mutex<Arena>>,
+    arena: Option<Arc<Mutex<Arena>>>,
     offset: usize,
     size: usize,
     extent: usize,
@@ -166,10 +186,19 @@ struct Block {
     used_size: AtomicUsize,
 }
 
+impl Block {
+    fn arena(&self) -> &Arc<Mutex<Arena>> {
+        self.arena.as_ref().unwrap()
+    }
+}
+
 impl Drop for Block {
     fn drop(&mut self) {
         if self.extent != 0 {
-            self.arena.lock().unwrap().release(self.offset, self.extent);
+            self.arena()
+                .lock()
+                .unwrap()
+                .release(self.offset, self.extent);
         }
     }
 }
@@ -421,7 +450,7 @@ impl MemoryHandle {
                 .state()
                 .mutate(grant.deadline())
                 .ok_or_else(|| PyRuntimeError::new_err("no live write reservation"))?;
-            let mut arena = self.block.arena.lock().unwrap();
+            let mut arena = self.block.arena().lock().unwrap();
             let start = self.block.offset;
             let bytes = arena.bytes.as_mut().ok_or_else(|| {
                 PyRuntimeError::new_err("external buffers are accessed through their owner")
@@ -439,7 +468,7 @@ impl MemoryHandle {
         }
         PyBytes::new_with(py, self.block.size, |output| {
             py.detach(|| {
-                let arena = self.block.arena.lock().unwrap();
+                let arena = self.block.arena().lock().unwrap();
                 let start = self.block.offset;
                 let bytes = arena.bytes.as_ref().ok_or_else(|| {
                     PyRuntimeError::new_err("external buffers are accessed through their owner")
@@ -759,6 +788,22 @@ impl ResidentShard {
             .copied()
     }
 
+    fn find_hinted(&self, key: ObjectKeyRef<'_>, hash: u64, hint: Option<u32>) -> Option<u32> {
+        // Eviction, replacement and arena reset do not make a cached slot
+        // authoritative. Verify the full key before using the hint.
+        if let Some(id) = hint {
+            if self
+                .slots
+                .get(id as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|slot| slot.hash == hash && slot.key.as_key() == key)
+            {
+                return Some(id);
+            }
+        }
+        self.find_slot(key, hash)
+    }
+
     fn find(&self, key: ObjectKeyRef<'_>, hash: u64) -> Option<u32> {
         self.find_slot(key, hash)
             .filter(|&id| self.slot(id).value.resident().is_some())
@@ -847,10 +892,15 @@ impl ResidentShard {
     }
 
     fn untrack_staged(&mut self, id: u32) {
-        let index = self.slot_mut(id).staged_position.take().unwrap().get() as usize - 1;
+        let position = self.slot_mut(id).staged_position.take().unwrap();
+        self.remove_staged_position(position);
+    }
+
+    fn remove_staged_position(&mut self, position: NonZeroU32) {
+        let index = position.get() as usize - 1;
         self.staged_ids.swap_remove(index);
         if let Some(&moved) = self.staged_ids.get(index) {
-            self.slot_mut(moved).staged_position = NonZeroU32::new(index as u32 + 1);
+            self.slot_mut(moved).staged_position = Some(position);
         }
     }
 
@@ -922,6 +972,7 @@ pub(super) struct ShardPlanData {
     order: Vec<usize>,
     offsets: [usize; RESIDENT_SHARDS + 1],
     occupied: u64,
+    read_slots: OnceLock<Vec<Option<u32>>>,
 }
 
 struct ShardPlan<'a> {
@@ -1023,6 +1074,7 @@ impl ResidentIndex {
             order,
             offsets,
             occupied,
+            read_slots: OnceLock::new(),
         }
     }
 
@@ -1189,7 +1241,28 @@ impl ResidentShard {
             return None;
         };
         let id = grant.slot;
-        let slot = self.slots.get(id as usize)?.as_ref()?;
+        let slot = self.slots.get_mut(id as usize)?.as_mut()?;
+        if admit {
+            if let SlotValue::Writer(staged) = &slot.value {
+                if grant.tag().as_ref() != tag || !grant.same_generation(&staged.grant) {
+                    return None;
+                }
+                if now >= grant.deadline() || !grant.state().close(true) {
+                    return Some((Code::WrongState, None));
+                }
+                let SlotValue::Writer(staged) =
+                    std::mem::replace(&mut slot.value, SlotValue::Empty)
+                else {
+                    unreachable!();
+                };
+                self.staging_bytes -= staged.block.size;
+                slot.value.publish(staged, now);
+                slot.tick = 0;
+                let position = slot.staged_position.take().unwrap();
+                self.remove_staged_position(position);
+                return Some((Code::Success, Some(id)));
+            }
+        }
         let staged = slot.value.writer(tag)?;
         // Reused slot IDs and grants from other indexes must go through the
         // normal key check, including its Missing versus WrongState result.
@@ -1472,10 +1545,14 @@ impl Index {
                     selected += 1;
                 }
             }
-            candidates.sort_unstable_by_key(|&(tick, _, _)| tick);
-            let take = candidates
-                .partition_point(|&(tick, _, _)| tick < cutoff)
-                .min(want);
+            // The cutoff excludes entries that a truncated shard could
+            // precede. Partition the remainder without sorting entries
+            // that will not be evicted.
+            candidates.retain(|&(tick, _, _)| tick < cutoff);
+            let take = candidates.len().min(want);
+            if take < candidates.len() {
+                candidates.select_nth_unstable_by_key(take, |&(tick, _, _)| tick);
+            }
             let oldest = &mut candidates[..take];
             oldest.sort_unstable_by_key(|&(tick, shard, _)| (shard, tick));
             let before = evicted.len();
@@ -1519,6 +1596,7 @@ impl Index {
         ttl: Duration,
     ) -> Option<usize> {
         let plan = self.resident.plan(batch);
+        let hints = plan.data.read_slots.get();
         let mut slots = vec![None; plan.len()];
         let mut end = slots.len();
         // A permanent slot cannot disappear while the shared registry guard is
@@ -1531,7 +1609,11 @@ impl Index {
                     break;
                 }
                 let resident = shard
-                    .find_slot(probe.key, probe.hash)
+                    .find_hinted(
+                        probe.key,
+                        probe.hash,
+                        hints.and_then(|slots| slots[probe.position]),
+                    )
                     .and_then(|id| shard.slot(id).value.resident().map(|entry| (id, entry)));
                 if let Some((id, entry)) = resident {
                     if entry.temporary {
@@ -1567,6 +1649,9 @@ impl Index {
                 shard.record(id, first_tick + (end - position - 1) as u64);
             }
             shard.compact_recency();
+        }
+        if end == plan.len() && hints.is_none() {
+            let _ = plan.data.read_slots.set(slots);
         }
         Some(end.saturating_sub(covered))
     }
@@ -1780,6 +1865,7 @@ impl RustDramL1 {
                 segment,
                 free,
                 used: 0,
+                recycled: Vec::new(),
             })),
             alignment,
             write_ttl: Duration::from_millis(write_ttl_ms),
@@ -2162,6 +2248,7 @@ impl RustDramL1 {
             let state = self.state.read().unwrap();
             let resident = &state.resident;
             let plan = resident.plan(batch);
+            let hints = plan.data.read_slots.get();
             let mut result: Vec<_> = (0..plan.len()).map(|_| None).collect();
             for index in plan.active_shards() {
                 let shard = resident.shards[index].read().unwrap();
@@ -2170,7 +2257,11 @@ impl RustDramL1 {
                     return None;
                 }
                 for probe in plan.group(index) {
-                    let id = shard.find_slot(probe.key, probe.hash)?;
+                    let id = shard.find_hinted(
+                        probe.key,
+                        probe.hash,
+                        hints.and_then(|slots| slots[probe.position]),
+                    )?;
                     let entry = shard.slot(id).value.resident()?;
                     if !entry.is_locked(now) {
                         return None;
@@ -2201,7 +2292,15 @@ impl RustDramL1 {
         batch: &ObjectKeyBatch,
         read_locks: usize,
     ) -> PyResult<Vec<(u32, Option<usize>)>> {
-        self.release_reads(py, batch, read_locks, None)
+        let (codes, deleted) = self.release_reads(py, batch, read_locks, None)?;
+        let mut outcomes: Vec<_> = codes
+            .into_iter()
+            .map(|code| (u32::from(code), None))
+            .collect();
+        for (position, size) in deleted {
+            outcomes[position].1 = Some(size);
+        }
+        Ok(outcomes)
     }
 
     /// Return dense status codes and the positions and sizes of deleted objects.
@@ -2213,16 +2312,23 @@ impl RustDramL1 {
         read_locks: usize,
         deadline: Option<&NativeReadDeadline>,
     ) -> PyResult<ReleasedReads> {
-        let outcomes = self.release_reads(py, batch, read_locks, deadline.map(|value| value.0))?;
-        let mut codes = Vec::with_capacity(outcomes.len());
-        let mut deleted = Vec::new();
-        for (position, (code, size)) in outcomes.into_iter().enumerate() {
-            codes.push(code);
-            if let Some(size) = size {
-                deleted.push((position, size));
-            }
-        }
-        Ok((codes, deleted))
+        let (codes, deleted) =
+            self.release_reads(py, batch, read_locks, deadline.map(|value| value.0))?;
+        Ok((codes.into_iter().map(u32::from).collect(), deleted))
+    }
+
+    /// Return packed status bytes without creating one Python list entry per key.
+    #[pyo3(signature = (batch, read_locks, deadline=None))]
+    fn finish_read_bytes(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        read_locks: usize,
+        deadline: Option<&NativeReadDeadline>,
+    ) -> PyResult<ReadStatusBytes> {
+        let (codes, deleted) =
+            self.release_reads(py, batch, read_locks, deadline.map(|value| value.0))?;
+        Ok((PyBytes::new(py, &codes).unbind(), deleted))
     }
 
     fn residents(&self, py: Python<'_>, batch: &ObjectKeyBatch) -> Vec<Option<usize>> {
@@ -2643,7 +2749,7 @@ impl RustDramL1 {
         batch: &ObjectKeyBatch,
         read_locks: usize,
         deadline: Option<Instant>,
-    ) -> PyResult<Vec<(u32, Option<usize>)>> {
+    ) -> PyResult<PackedReadResults> {
         if !self.external {
             return Err(PyRuntimeError::new_err(
                 "aggregate locks require an external arena",
@@ -2654,7 +2760,9 @@ impl RustDramL1 {
             let state = self.state.read().unwrap();
             let resident = &state.resident;
             let plan = resident.plan(batch);
-            let mut result = vec![(Code::WrongState as u32, None); plan.len()];
+            let hints = plan.data.read_slots.get();
+            let mut codes = vec![Code::WrongState as u8; plan.len()];
+            let mut deleted = Vec::new();
             let mut removed_keys = Vec::new();
             for index in plan.active_shards() {
                 let mut shard = resident.shards[index].write().unwrap();
@@ -2663,12 +2771,16 @@ impl RustDramL1 {
                     continue;
                 }
                 for probe in plan.group(index) {
-                    let Some(id) = shard.find_slot(probe.key, probe.hash) else {
-                        result[probe.position].0 = Code::Missing as u32;
+                    let Some(id) = shard.find_hinted(
+                        probe.key,
+                        probe.hash,
+                        hints.and_then(|slots| slots[probe.position]),
+                    ) else {
+                        codes[probe.position] = Code::Missing as u8;
                         continue;
                     };
                     let Some(entry) = shard.slot_mut(id).value.resident_mut() else {
-                        result[probe.position].0 = Code::Missing as u32;
+                        codes[probe.position] = Code::Missing as u8;
                         continue;
                     };
                     if !entry.is_locked(now) {
@@ -2678,7 +2790,8 @@ impl RustDramL1 {
                     let unlocked = entry.readers == 0;
                     let removed = (unlocked && entry.temporary)
                         .then(|| entry.block.used_size.load(Ordering::Relaxed));
-                    if removed.is_some() {
+                    if let Some(size) = removed {
+                        deleted.push((probe.position, size));
                         let has_writers = shard.slot(id).staged_position.is_some();
                         shard.remove_resident(id, true);
                         if !has_writers {
@@ -2688,7 +2801,7 @@ impl RustDramL1 {
                         entry.prefetched = false;
                         shard.prefetched.remove(&id);
                     }
-                    result[probe.position] = (Code::Success as u32, removed);
+                    codes[probe.position] = Code::Success as u8;
                 }
             }
             if !removed_keys.is_empty() {
@@ -2698,7 +2811,8 @@ impl RustDramL1 {
                     }
                 }
             }
-            result
+            deleted.sort_unstable_by_key(|&(position, _)| position);
+            (codes, deleted)
         }))
     }
 
@@ -2873,6 +2987,7 @@ mod tests {
             segment: 16,
             free: BTreeMap::from([(0, 16), (16, 8)]),
             used: 0,
+            recycled: Vec::new(),
         }));
         let first = Arena::allocate(&arena, 16, 8, None).unwrap();
         let second = Arena::allocate(&arena, 8, 8, None).unwrap();
@@ -2884,6 +2999,32 @@ mod tests {
     }
 
     #[test]
+    fn eviction_recycles_only_unpinned_block_metadata() {
+        let arena = Arc::new(Mutex::new(Arena {
+            bytes: None,
+            capacity: 16,
+            segment: 16,
+            free: BTreeMap::from([(0, 16)]),
+            used: 0,
+            recycled: Vec::new(),
+        }));
+        let first = Arena::allocate(&arena, 8, 8, None).unwrap();
+        let second = Arena::allocate(&arena, 8, 8, None).unwrap();
+        let pinned = Arc::clone(&first);
+        let reusable = Arc::as_ptr(&second);
+        Arena::release_batch(vec![first, second]);
+        assert_eq!(arena.lock().unwrap().used, 8);
+
+        let next = Arena::allocate(&arena, 4, 8, None).unwrap();
+        assert_eq!(Arc::as_ptr(&next), reusable);
+        assert_eq!(next.offset, 8);
+        assert_eq!(next.used_size.load(Ordering::Relaxed), 4);
+        assert_eq!(pinned.offset, 0);
+        drop((next, pinned));
+        assert_eq!(arena.lock().unwrap().used, 0);
+    }
+
+    #[test]
     fn returned_blocks_coalesce_in_both_directions() {
         let arena = Arc::new(Mutex::new(Arena {
             bytes: Some(vec![0; 24]),
@@ -2891,6 +3032,7 @@ mod tests {
             segment: 24,
             free: BTreeMap::from([(0, 24)]),
             used: 0,
+            recycled: Vec::new(),
         }));
         let left = Arena::allocate(&arena, 4, 8, None).unwrap();
         let middle = Arena::allocate(&arena, 4, 8, None).unwrap();

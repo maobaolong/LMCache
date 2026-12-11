@@ -78,6 +78,16 @@ def test_batch_indexing_and_slices_keep_sequence_order() -> None:
     assert list(batch[3:1]) == []
 
 
+def test_rank_storage_preserves_signed_boundaries_across_constructors() -> None:
+    ranks = [-(2**63) - 1, -(2**63), 0, 2**63 - 1, 2**63]
+    packed = native.ObjectKeyBatch.from_packed(b"a", 1, 0, 1, ranks, "model", 0, "", {})
+    identities = [native.ObjectKeyIdentity(b"a", rank, "model") for rank in ranks]
+    assert list(packed) == identities
+    assert [key.kv_rank for key in packed] == ranks
+    assert [hash(key) for key in packed] == [hash(key) for key in identities]
+    assert native.ObjectKeyBatch.from_identities(identities).matches(packed)
+
+
 def test_sequence_c_api_normalizes_negative_index_once() -> None:
     get_item = ctypes.PYFUNCTYPE(ctypes.py_object, ctypes.py_object, ctypes.c_ssize_t)(
         ("PySequence_GetItem", ctypes.pythonapi)
