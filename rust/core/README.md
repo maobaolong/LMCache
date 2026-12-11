@@ -1,8 +1,23 @@
 # LMCache Rust core
 
-The extension exports `lmcache.v1.distributed._rust_core.ObjectKeyIdentity` with the
-six identity fields used by LMCache. The existing Python dataclass and server
-keep their current implementation.
+The extension `lmcache.v1.distributed._rust_core` exports `ObjectKeyIdentity`,
+`ObjectKeyBatch`, and `RustDramL1`. The MP server uses Python DRAM L1 by default.
+
+`ObjectKeyBatch(chunk_hashes, kv_ranks, model_name, object_group_id=0,
+cache_salt=None, tags=None)` holds the identities for one object group. It
+orders keys first by the supplied chunk hashes, then by the supplied KV ranks.
+The batch owns packed hash bytes, ranks, and the group's shared identity
+fields. Indexing and iteration create identities on demand. Slices share the
+Rust storage and keep it alive independently of the original batch. Native
+consumers can borrow a key for the batch's lifetime without copying its hash
+or rank. Only consumers that retain a key need to convert it to an owned key.
+
+The Rust batch represents identity fields. Callers still own request metadata
+such as `ObjectKey.extra_attributes`. Equality and hashing apply within
+each identity type. An L1 implementation must convert incoming keys to one
+representation before indexing. The MP server bridge snapshots heterogeneous
+Python identities with `ObjectKeyBatch.from_identities` and leaves request
+metadata with the Python callers.
 
 The main Linux CUDA and Apple Silicon CPU release wheels bundle the prebuilt
 extension. A regular source install uses Python and needs no Rust toolchain.
@@ -34,6 +49,23 @@ the LMCache Python test dependencies installed:
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    python -m pytest tests/v1/distributed/rust_core_contract/test_rust_object_key_identity.py
+    python -m pytest tests/v1/distributed/rust_core_contract
 )
 ```
+
+## Native DRAM L1
+
+The draft `RustDramL1` extension consumes `ObjectKeyBatch` directly. The index
+uses borrowed keys for hits and owns the key only when recording new state. Rust
+also owns the aligned arena, resident entries, staged writes, and read grants.
+
+The stand-alone core uses a byte-copy binding and requires initialization
+before admission. The MP server bridge uses the existing host pool allocation
+and registration. Rust handles the index, lock transitions, and pool offsets.
+A tensor or byte view keeps its allocation leased until the view is released.
+
+The [MP server configuration](../../docs/source/mp/configuration.rst)
+describes how to select Rust DRAM. Prefetch reserves read locks through a
+native batch, and retrieval creates the Python buffer views on demand.
+Python continues to own the eviction, store and prefetch policies and L2
+adapters.

@@ -14,6 +14,7 @@ from lmcache import torch_dev, torch_device_type
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
     L1ManagerConfig,
     L1MemoryManagerConfig,
@@ -245,6 +246,7 @@ def server_process_runner(
     port: int,
     chunk_size: int,
     cpu_buffer_size: float,
+    implementation: Literal["python", "rust"],
 ) -> None:
     """
     Entry point for the server process.
@@ -255,14 +257,22 @@ def server_process_runner(
         port=port,
         chunk_size=chunk_size,
     )
-    storage_manager_config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+    eviction = EvictionConfig(eviction_policy="LRU")
+    l1_config: L1ManagerConfig
+    if implementation == "rust":
+        l1_config = DRAML1ManagerConfig.from_dict(
+            {"tag": "test-dram", "size_gb": 1, "implementation": "rust"}, eviction
+        )
+    else:
+        l1_config = L1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=int(cpu_buffer_size * 1024**3),
                 use_lazy=True,
             ),
-        ),
-        eviction_config=EvictionConfig(eviction_policy="LRU"),
+        )
+    storage_manager_config = StorageManagerConfig(
+        l1_manager_config=l1_config,
+        eviction_config=eviction,
     )
     run_cache_server(
         mp_config=mp_config,
@@ -279,13 +289,16 @@ def request_transport(request: pytest.FixtureRequest) -> RequestTransport:
 
 @pytest.fixture(scope="module")
 def server_process(
+    request: pytest.FixtureRequest,
     request_transport: RequestTransport,
 ) -> Generator[mp.Process, None, None]:
     """
     Fixture that starts the cache server in a separate process.
     The server runs for the entire test module.
     """
-    # Start server process
+    implementation = getattr(request, "param", "python")
+    if implementation == "rust":
+        pytest.importorskip("lmcache.v1.distributed._rust_core")
     mp.set_start_method("spawn", force=True)
     process = mp.Process(
         target=server_process_runner,
@@ -295,6 +308,7 @@ def server_process(
             SERVER_PORT,
             CHUNK_SIZE,
             CPU_BUFFER_SIZE,
+            implementation,
         ),
         daemon=True,
     )
@@ -487,6 +501,7 @@ def test_store_fails_closed_on_incomplete_block_ids(
     assert lookup_all(client, [key]) == 0, "An uncovered chunk must not be committed"
 
 
+@pytest.mark.parametrize("server_process", ["python", "rust"], indirect=True)
 def test_store_retrieve_verify(
     client: RequestClient,
     client_context: ClientContext,
@@ -533,7 +548,7 @@ def test_store_retrieve_verify(
                 :, retrieved_block : retrieved_block + 16
             ]
 
-            assert torch.allclose(original_tensor, retrieved_tensor, atol=1e-4), (
+            assert torch.equal(original_tensor, retrieved_tensor), (
                 f"Mismatch for key {i}, layer {layer}"
             )
 

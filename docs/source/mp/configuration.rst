@@ -465,6 +465,20 @@ automatic L2 affinity, and per-manager reporting. The flags below remain the leg
 single-L1 interface. For placing L1 on CXL-attached memory see
 *Device-DAX / CXL L1* below.
 
+For a preallocated private DRAM L1, set ``"implementation": "rust"`` in
+the DRAM object's JSON to select the experimental Rust implementation. This
+requires a wheel with the Rust core extension or a source build using
+``LMCACHE_BUILD_RUST_CORE=1``. The Python implementation is the default.
+Rust DRAM does not support lazy allocation, shared memory, hugepages, or
+``mlock``.
+
+A Rust DRAM pool also accepts ``"eviction_implementation": "rust"`` for
+native LRU. This requires the pool's effective eviction policy to be
+``LRU``. Use ``"queued"`` to drive the selected Python eviction policy
+from native event batches, or leave the default ``"python"`` for
+synchronous policy events. All three use the same watermark and eviction
+ratio. The choice is local to that L1 pool.
+
 .. list-table::
    :header-rows: 1
    :widths: 30 15 55
@@ -878,6 +892,27 @@ L2 Adapters
 -----------
 
 Source: ``lmcache/v1/distributed/l2_adapters/config.py``
+
+Use ``--storage-controllers`` to select the store and prefetch scheduler.
+The default ``python`` uses Python state and polling. With the Rust core
+extension, ``rust-state`` selects native state, and ``rust`` also uses the
+native scheduling loop. Both modes work with legacy and tagged L1 configuration.
+
+The independent ``--storage-manager rust`` option uses the Rust core for
+write-placement validation, read-owner grouping, abandoned-prefetch cleanup,
+and L2-to-L1 affinity. The default ``--storage-manager python`` restores Python
+planning. User policies, adapter calls, and buffer leases use the same APIs
+in both modes.
+
+Use ``--native-request-keys`` to opt into native packed key batches in MP.
+The current fast path uses a single Rust DRAM L1. Configure its
+``eviction_implementation`` as ``"rust"`` to avoid per-key Python eviction
+callbacks. STORE supports multiple
+object groups with the default write policy. LOOKUP, RETRIEVE and lock
+release use native positions for packed, single-rank, full-attention
+requests with one object group, the default prefetch policy and no L2
+prefetch. Token-byte requests and unsupported configurations retain the
+existing paths. Python policies and observers may require materialized keys.
 
 L2 adapters are configured via repeatable ``--l2-adapter <JSON>`` arguments.
 Each JSON object must include a ``"type"`` field that selects the adapter type.

@@ -3,6 +3,7 @@
 
 # Standard
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock
@@ -55,9 +56,13 @@ def key(index: int) -> ObjectKey:
     return ObjectKey(ObjectKey.IntHash2Bytes(index), "overflow-test", 0)
 
 
-@pytest.fixture
-def storage_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[StorageFactory]:
+@pytest.fixture(params=["python", "rust"])
+def storage_factory(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> Iterator[StorageFactory]:
     """Use real CPU allocators and L1 lifecycle; replace only host pinning."""
+    if request.param == "rust":
+        pytest.importorskip("lmcache.v1.distributed._rust_core")
     monkeypatch.setattr(
         memory_management,
         "_allocate_cpu_memory",
@@ -83,6 +88,7 @@ def storage_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[StorageFactory]
                 eviction_config=EvictionConfig("noop"),
                 l1_manager_configs=configs,
                 write_policy=write_policy,
+                storage_implementation=request.param,
             )
         )
         stores.append(store)
@@ -186,7 +192,9 @@ def test_oom_on_the_selected_l1_does_not_fall_back(
     assert fallback.get_memory_usage()[0] == 0
 
 
-@pytest.mark.parametrize("bad", ["unregistered", "duplicate", "unplaced"])
+@pytest.mark.parametrize(
+    "bad", ["unregistered", "duplicate", "unplaced", "foreign", "split-copy"]
+)
 def test_invalid_policy_answers_raise_before_any_reservation(
     storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch, bad: str
 ) -> None:
@@ -201,25 +209,59 @@ def test_invalid_policy_answers_raise_before_any_reservation(
             return {primary_id: [keys[0]], 2**62: [keys[1]]}
         if bad == "duplicate":
             return {primary_id: keys, fallback_id: [keys[1]]}
+        if bad == "split-copy":
+            return {primary_id: keys[:1], fallback_id: keys[1:]}
+        if bad == "foreign":
+            return {primary_id: [keys[0], key(9)]}
         return {primary_id: keys[:1]}
 
     monkeypatch.setattr(ScriptedWritePolicy, "answer", answer)
     with pytest.raises(ValueError, match="write policy"):
-        store.reserve_write([key(1), key(2)], LAYOUT)
+        store.reserve_write([key(1), key(1 if bad == "split-copy" else 2)], LAYOUT)
     for attempt in attempts:
         attempt.assert_not_called()
     assert all(m.get_memory_usage()[0] == 0 for m in managers)
 
 
-def test_exception_is_not_capacity_failure(
+def test_duplicate_write_key_reserves_one_object(
     storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store, (primary, _) = storage_factory((4096, 4096))
+    store, managers = storage_factory((4096, 4096), SCRIPTED_WRITE_POLICY)
+    primary, _ = managers
+    first, second = (key(1), key(1))
+    first.extra_attributes["request"] = "first policy occurrence"
+    second.extra_attributes["request"] = "second policy occurrence"
     monkeypatch.setattr(
-        primary, "reserve_write", Mock(side_effect=RuntimeError("failure"))
+        ScriptedWritePolicy,
+        "answer",
+        lambda *args: {primary.l1_manager_id: [first, second]},
     )
-    with pytest.raises(RuntimeError, match="failure"):
-        store.reserve_write([key(1)], LAYOUT)
+    attempt, _ = _wrap_reserve_write(monkeypatch, managers)
+    objects = store.reserve_write([key(1), key(1)], LAYOUT)
+    assert list(objects) == [key(1)]
+    assert attempt.call_args.kwargs["keys"][0] is first
+    assert primary.get_memory_usage()[0] == 4096
+    store.abort_write(list(objects), l1_owners_of(objects))
+    assert primary.get_memory_usage()[0] == 0
+
+
+@pytest.mark.parametrize("failed_peer", [0, 1])
+def test_exception_is_not_capacity_failure(
+    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch, failed_peer: int
+) -> None:
+    store, managers = storage_factory((4096, 4096), ROUND_ROBIN_WRITE_POLICY)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            managers[failed_peer],
+            "reserve_write",
+            Mock(side_effect=RuntimeError("failure")),
+        )
+        with pytest.raises(RuntimeError, match="failure"):
+            store.reserve_write([key(1), key(2)], LAYOUT)
+    assert all(m.get_memory_usage()[0] == 0 for m in managers)
+    objects = store.reserve_write([key(1), key(2)], LAYOUT)
+    assert list(objects) == [key(1), key(2)]
+    store.abort_write(list(objects), l1_owners_of(objects))
 
 
 def test_same_key_copies_finish_only_the_selected_owner(
@@ -513,10 +555,36 @@ def test_combined_read_completion_keeps_duplicate_key_owners(
         manager.finish_write([key(1)])
         manager.reserve_read([key(1)])
         completion.append((manager.l1_manager_id, [key(1)]))
+    with pytest.raises(ValueError, match="registered L1 owner"):
+        store.finish_read_by_owner([completion[0], (-1, [key(1)])])
+    assert all(m.report_status()["read_locked_count"] == 1 for m in managers)
     store.finish_read_by_owner(completion)
     assert all(
         manager.report_status()["read_locked_count"] == 0 for manager in managers
     )
+
+
+def test_abandon_returns_only_owners_with_live_ttl(
+    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, (primary, fallback) = storage_factory(write_policy=ROUND_ROBIN_WRITE_POLICY)
+    keys = [key(1), key(2)]
+    objects = store.reserve_write(keys, LAYOUT)
+    store.finish_write(keys, l1_owners_of(objects))
+    handle = store.submit_prefetch_task(
+        single_row_spec(keys, LAYOUT, allowed_l2_memory_tags=frozenset())
+    )
+    # Backdate the handle and change the live cutoff without expiring real locks.
+    monkeypatch.setattr(primary.config, "read_ttl_seconds", 10)
+    monkeypatch.setattr(fallback.config, "read_ttl_seconds", 300)
+    owners = store.abandon_prefetch_task(
+        replace(handle, submit_time=handle.submit_time - 20)
+    )
+    assert owners == {key(2): fallback.l1_manager_id}
+    store.finish_read_prefetched(list(owners), l1_owners=owners)
+    assert fallback.report_status()["read_locked_count"] == 0
+    assert primary.report_status()["read_locked_count"] == 1
+    primary.finish_read([key(1)])
 
 
 @pytest.mark.parametrize("locked_index", [0, 1])
