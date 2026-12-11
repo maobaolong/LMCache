@@ -2,8 +2,10 @@
 """Cross the real gRPC request boundary with packed native keys."""
 
 # Standard
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import replace
+from queue import Queue
 from unittest.mock import MagicMock
 
 # Third Party
@@ -23,6 +25,9 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    RetrieveDMAContexts,
+)
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 
 
@@ -129,7 +134,22 @@ def test_native_request_store_lookup_retrieve_and_release(
             client.free_lookup_locks(first, 1, ()).result(timeout=5)
             assert owner.report_status()["read_locked_count"] == 2
         worker = replace(second, worker_id=0)
-        assert client.retrieve(worker, 1, [[1, 2]], b"event", 0).result(timeout=5)[1]
+        dma_reports: Queue[Callable[[bool], None]] = Queue()
+        with monkeypatch.context() as delayed_dma:
+            delayed_dma.setattr(
+                RetrieveDMAContexts,
+                "flush",
+                lambda _self, succeeded, done: (
+                    dma_reports.put(done) if succeeded else done(False)
+                ),
+            )
+            response = client.retrieve(worker, 1, [[1, 2]], b"event", 0)
+            complete_dma = dma_reports.get(timeout=5)
+            assert not response.query()
+            assert not queued
+            assert owner.report_status()["read_locked_count"] == 2
+            complete_dma(True)
+            assert response.result(timeout=5)[1]
         assert owner.report_status()["read_locked_count"] == 2
         ticket = queued.pop()
         module._finish_native_request(ticket)

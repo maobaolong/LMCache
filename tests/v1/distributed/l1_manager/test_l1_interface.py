@@ -339,7 +339,9 @@ def test_prefetch_probe_only_hits_admitted_writes(l1: L1ManagerInterface) -> Non
     obj.tensor.fill_(7.0)
     assert l1.finish_write([obj_key], tag="writer") == {obj_key: L1Error.SUCCESS}
     assert l1.reserve_prefetch_hits([obj_key], read_locks=1) == [0]
-    assert l1.unsafe_read([obj_key]) == {obj_key: (L1Error.SUCCESS, obj)}
+    error, view = l1.unsafe_read([obj_key])[obj_key]
+    assert error is L1Error.SUCCESS and view is not None and view.tensor is not None
+    assert torch.all(view.tensor == 7.0)
     assert l1.finish_read([obj_key]) == {obj_key: L1Error.SUCCESS}
     assert l1.is_key_evictable(obj_key)
 

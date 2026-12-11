@@ -287,7 +287,8 @@ class _RetrieveCompletion:
                         logger.exception("Cannot record the completion event")
                         failure = error
                     schedule, self.schedule_native_release = (
-                        self.schedule_native_release, None
+                        self.schedule_native_release,
+                        None,
                     )
                     if schedule is not None:
                         schedule(cache_context.cupy_stream)
@@ -1840,13 +1841,24 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 retrieve_succeeded = False
             finally:
                 schedule_native_release = None
-                if native_release is not None and len(native_release) and capture is not None:
+                if (
+                    native_release is not None
+                    and len(native_release)
+                    and capture is not None
+                ):
                     release = (
-                        partial(self._complete_native_read, capture, native_release, native_buffers)
+                        partial(
+                            self._complete_native_read,
+                            capture,
+                            native_release,
+                            native_buffers,
+                        )
                         if native_buffers is not None
                         else partial(capture.finish, native_release)
                     )
-                    schedule_native_release = partial(self._schedule_native_completion, complete=release)
+                    schedule_native_release = partial(
+                        self._schedule_native_completion, complete=release
+                    )
                 completion = _RetrieveCompletion(
                     cache_context=cache_context,
                     event_backend=event_backend,
