@@ -2,11 +2,128 @@
 
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef};
 use hashbrown::HashMap;
-use std::collections::hash_map::RandomState;
+use std::cmp::Reverse;
+use std::collections::{hash_map::RandomState, BinaryHeap};
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 const MAX_PENDING_KEYS: usize = 16_384;
 pub(super) type PolicyEvent = (&'static str, Vec<(ObjectKeyIdentity, u64)>);
 pub(super) type PolicyRelease = (ObjectKeyIdentity, bool, Option<usize>);
+
+const LRU_SHARDS: usize = 64;
+
+pub(super) enum Eviction {
+    Builtin(Box<ShardedLru>),
+    Queued(Mutex<EvictionState>),
+}
+
+impl Eviction {
+    pub(super) fn builtin() -> Self {
+        Self::Builtin(Box::new(ShardedLru {
+            shards: std::array::from_fn(|_| Mutex::new(EvictionState::new(false))),
+            hash: RandomState::new(),
+            version: AtomicU64::new(0),
+        }))
+    }
+
+    pub(super) fn queued() -> Self {
+        Self::Queued(Mutex::new(EvictionState::new(true)))
+    }
+
+    pub(super) fn record<'a>(
+        &self,
+        kind: &'static str,
+        keys: impl DoubleEndedIterator<Item = ObjectKeyRef<'a>>,
+    ) {
+        match self {
+            Self::Queued(state) => state.lock().unwrap().record(kind, keys),
+            Self::Builtin(lru) => {
+                // Reverse request order to give earlier chunks newer versions.
+                for key in keys.rev() {
+                    let mut state = lru.shards[lru.shard(key)].lock().unwrap();
+                    let position = state.positions.get(&key).copied();
+                    if position.is_none() && kind == "touched" {
+                        continue;
+                    }
+                    // Allocate the version while holding this shard so its
+                    // linked list remains sorted even under concurrent touches.
+                    let version = lru.version.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(position) = position {
+                        state.move_to_end(position, version);
+                    } else {
+                        state.insert(key, version);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn remove(&self, key: ObjectKeyRef<'_>) {
+        match self {
+            Self::Builtin(lru) => lru.shards[lru.shard(key)].lock().unwrap().remove(key),
+            Self::Queued(state) => state.lock().unwrap().remove(key),
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        match self {
+            Self::Builtin(lru) => {
+                for state in &mut lru.shards {
+                    state.get_mut().unwrap().reset();
+                }
+            }
+            Self::Queued(state) => state.get_mut().unwrap().reset(),
+        }
+    }
+}
+
+pub(super) struct ShardedLru {
+    shards: [Mutex<EvictionState>; LRU_SHARDS],
+    hash: RandomState,
+    version: AtomicU64,
+}
+
+impl ShardedLru {
+    fn shard(&self, key: ObjectKeyRef<'_>) -> usize {
+        self.hash.hash_one(key) as usize & (LRU_SHARDS - 1)
+    }
+
+    // The caller holds the registry exclusively. Merge one head per shard
+    // to preserve global LRU without walking the full resident set.
+    pub(super) fn candidates(
+        &self,
+        ratio: f64,
+        eligible: impl Fn(ObjectKeyRef<'_>) -> bool,
+    ) -> Vec<ObjectKeyData> {
+        let shards = self.shards.each_ref().map(|shard| shard.lock().unwrap());
+        let total: usize = shards.iter().map(|shard| shard.positions.len()).sum();
+        let target = ((total as f64 * ratio) as usize).max(1);
+        let mut order = shards
+            .each_ref()
+            .map(|shard| shard.in_recency_order().peekable());
+        let mut heads =
+            BinaryHeap::from_iter(order.iter_mut().enumerate().filter_map(|(index, entries)| {
+                entries.peek().map(|entry| Reverse((entry.version, index)))
+            }));
+        let mut candidates = Vec::new();
+        while candidates.len() < target {
+            let Some(Reverse((_, index))) = heads.pop() else {
+                break;
+            };
+            let entries = &mut order[index];
+            let key = entries.next().unwrap().key.as_key();
+            if eligible(key) {
+                candidates.push(key.into_owned());
+            }
+            if let Some(entry) = entries.peek() {
+                heads.push(Reverse((entry.version, index)));
+            }
+        }
+        candidates
+    }
+}
 
 struct RecencyEntry {
     key: ObjectKeyData,
@@ -47,14 +164,6 @@ impl EvictionState {
         Some(self.entries[position].as_ref().unwrap().version)
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.positions.len()
-    }
-
-    pub(super) fn oldest(&self) -> impl Iterator<Item = ObjectKeyRef<'_>> {
-        self.in_recency_order().map(|entry| entry.key.as_key())
-    }
-
     pub(super) fn record<'a>(
         &mut self,
         kind: &'static str,
@@ -91,10 +200,6 @@ impl EvictionState {
             })
             .collect();
         self.push(kind, event);
-    }
-
-    pub(super) fn queues_events(&self) -> bool {
-        self.queued
     }
 
     pub(super) fn remove(&mut self, key: ObjectKeyRef<'_>) {

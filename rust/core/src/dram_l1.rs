@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::eviction::{EvictionState, PolicyEvent, PolicyRelease};
+use crate::eviction::{Eviction, PolicyEvent, PolicyRelease};
 use crate::object_key_batch::ObjectKeyBatch;
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef};
 use hashbrown::HashMap as NativeIndex;
@@ -386,7 +386,7 @@ struct Index {
     resident: ResidentIndex,
     staging: NativeIndex<ObjectKeyData, HashMap<String, Staged>, RandomState>,
     staging_bytes: usize,
-    eviction: Mutex<Option<EvictionState>>,
+    eviction: Option<Eviction>,
 }
 
 impl Drop for Index {
@@ -401,7 +401,7 @@ impl Drop for Index {
 
 impl Index {
     fn forget_absent_key(&mut self, key: ObjectKeyRef<'_>) {
-        if let Some(policy) = self.eviction.get_mut().unwrap().as_mut() {
+        if let Some(policy) = self.eviction.as_ref() {
             if !self.resident.contains_key(&key) && !self.staging.contains_key(&key) {
                 policy.remove(key);
             }
@@ -574,8 +574,8 @@ impl RustDramL1 {
     ) -> PyResult<Self> {
         let eviction = match eviction {
             "python" => None,
-            "rust" => Some(EvictionState::new(false)),
-            "queued" => Some(EvictionState::new(true)),
+            "rust" => Some(Eviction::builtin()),
+            "queued" => Some(Eviction::queued()),
             _ => return Err(PyValueError::new_err("unknown eviction implementation")),
         };
         if capacity == 0 || !alignment.is_power_of_two() {
@@ -607,7 +607,7 @@ impl RustDramL1 {
             Some(bytes)
         };
         let mut state = Index::default();
-        state.eviction = Mutex::new(eviction);
+        state.eviction = eviction;
         Ok(Self {
             state: RwLock::new(state),
             arena: Arc::new(Mutex::new(Arena {
@@ -698,7 +698,7 @@ impl RustDramL1 {
                     results[position] = outcome(Code::OutOfMemory);
                 }
             }
-            if let Some(policy) = state.eviction.get_mut().unwrap().as_mut() {
+            if let Some(policy) = state.eviction.as_ref() {
                 policy.record(
                     "reserved",
                     batch.keys().zip(&results).filter_map(|(key, result)| {
@@ -751,7 +751,7 @@ impl RustDramL1 {
                     (Code::Success as u32, Some(resident.read_handle(count)))
                 })
                 .collect();
-            if let Some(policy) = state.eviction.get_mut().unwrap().as_mut() {
+            if let Some(policy) = state.eviction.as_ref() {
                 policy.record(
                     "created",
                     batch.keys().zip(&results).filter_map(|(key, result)| {
@@ -819,7 +819,7 @@ impl RustDramL1 {
                 }
                 found += 1;
             }
-            if let Some(policy) = state.eviction.lock().unwrap().as_mut() {
+            if let Some(policy) = state.eviction.as_ref() {
                 // Recency runs in reverse so earlier chunks survive longer.
                 policy.record("touched", batch.keys().take(covered.saturating_add(found)));
             }
@@ -1003,7 +1003,7 @@ impl RustDramL1 {
     fn touch_policy_keys(&self, py: Python<'_>, batch: &ObjectKeyBatch) {
         py.detach(|| {
             let mut state = self.state.write().unwrap();
-            if let Some(policy) = state.eviction.get_mut().unwrap().as_mut() {
+            if let Some(policy) = state.eviction.as_mut() {
                 policy.record("touched", batch.keys());
             }
         });
@@ -1016,14 +1016,14 @@ impl RustDramL1 {
             let Index {
                 eviction, resident, ..
             } = &mut *state;
-            eviction
-                .get_mut()
-                .unwrap()
-                .as_mut()
-                .filter(|policy| policy.queues_events())
-                .map_or_else(Vec::new, |policy| {
-                    policy.poll(|key| resident.contains_key(&key))
-                })
+            if let Some(Eviction::Queued(policy)) = eviction {
+                policy
+                    .get_mut()
+                    .unwrap()
+                    .poll(|key| resident.contains_key(&key))
+            } else {
+                Vec::new()
+            }
         })
     }
 
@@ -1044,13 +1044,10 @@ impl RustDramL1 {
                 .keys()
                 .zip(versions)
                 .filter_map(|(key, version)| {
-                    let policy = state
-                        .eviction
-                        .get_mut()
-                        .unwrap()
-                        .as_ref()
-                        .filter(|policy| policy.queues_events())?;
-                    (policy.version(key) == Some(version)).then_some(())?;
+                    let Some(Eviction::Queued(policy)) = &state.eviction else {
+                        return None;
+                    };
+                    (policy.lock().unwrap().version(key) == Some(version)).then_some(())?;
                     state.evict(key, now)
                 })
                 .collect()
@@ -1061,25 +1058,14 @@ impl RustDramL1 {
     fn evict_lru(&self, py: Python<'_>, ratio: f64) -> Vec<PolicyRelease> {
         py.detach(|| {
             let mut state = self.state.write().unwrap();
-            let policy_guard = state.eviction.lock().unwrap();
-            let Some(policy) = policy_guard
-                .as_ref()
-                .filter(|policy| !policy.queues_events())
-            else {
+            let Some(Eviction::Builtin(policy)) = &state.eviction else {
                 return Vec::new();
             };
             if !(ratio > 0.0 && ratio <= 1.0) {
                 return Vec::new();
             }
             let now = Instant::now();
-            let target = ((policy.len() as f64 * ratio) as usize).max(1);
-            let candidates: Vec<_> = policy
-                .oldest()
-                .filter(|&key| state.is_evictable(key, now))
-                .take(target)
-                .map(ObjectKeyRef::into_owned)
-                .collect();
-            drop(policy_guard);
+            let candidates = policy.candidates(ratio, |key| state.is_evictable(key, now));
             candidates
                 .iter()
                 .filter_map(|key| state.evict(key.as_key(), now))
@@ -1228,8 +1214,8 @@ impl RustDramL1 {
         py.detach(|| {
             let mut state = self.state.write().unwrap();
             let mut previous = std::mem::take(&mut *state);
-            *state.eviction.get_mut().unwrap() = previous.eviction.get_mut().unwrap().take();
-            if let Some(policy) = state.eviction.get_mut().unwrap().as_mut() {
+            state.eviction = previous.eviction.take();
+            if let Some(policy) = state.eviction.as_mut() {
                 policy.reset();
             }
             drop(previous);
@@ -1293,7 +1279,7 @@ impl RustDramL1 {
                     }
                     drop(shard);
                     if removed.is_some() && !state.staging.contains_key(&key) {
-                        if let Some(policy) = state.eviction.lock().unwrap().as_mut() {
+                        if let Some(policy) = state.eviction.as_ref() {
                             policy.remove(key);
                         }
                     }
@@ -1351,7 +1337,7 @@ impl RustDramL1 {
                     state.finish_write(key, handle.as_ref(), tag, now, admit) as u32
                 })
                 .collect();
-            if let Some(policy) = state.eviction.get_mut().unwrap().as_mut().filter(|_| admit) {
+            if let Some(policy) = state.eviction.as_ref().filter(|_| admit) {
                 policy.record(
                     "created",
                     batch.keys().zip(&results).filter_map(|(key, result)| {
