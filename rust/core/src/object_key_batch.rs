@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use super::dram_l1::ShardPlanData;
 use super::object_key_identity::{
     ObjectKeyContext, ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef,
 };
@@ -8,7 +9,7 @@ use pyo3::exceptions::{PyIndexError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyMapping, PySlice, PyString};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 enum ObjectKeyBatchData {
     Grid {
@@ -45,6 +46,7 @@ pub(super) struct ObjectKeyBatch {
     start: isize,
     step: isize,
     len: isize,
+    pub(super) shard_plan: OnceLock<(u64, Arc<ShardPlanData>)>,
 }
 
 impl ObjectKeyBatch {
@@ -73,6 +75,7 @@ impl ObjectKeyBatch {
             start: 0,
             step: 1,
             len,
+            shard_plan: OnceLock::new(),
         })
     }
 
@@ -139,6 +142,7 @@ impl ObjectKeyBatch {
             start,
             step,
             len,
+            shard_plan: OnceLock::new(),
         })
     }
 }
@@ -178,6 +182,7 @@ impl ObjectKeyBatch {
             start: 0,
             step: 1,
             len,
+            shard_plan: OnceLock::new(),
         })
     }
 
@@ -237,6 +242,7 @@ impl ObjectKeyBatch {
             start: 0,
             step: 1,
             len,
+            shard_plan: OnceLock::new(),
         })
     }
 
@@ -257,6 +263,7 @@ impl ObjectKeyBatch {
             start: 0,
             step: 1,
             len,
+            shard_plan: OnceLock::new(),
         })
     }
 

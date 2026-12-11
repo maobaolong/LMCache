@@ -28,6 +28,7 @@ enum Code {
 }
 
 type Outcome = (u32, Option<MemoryHandle>);
+type HostRegionColumns = (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>);
 type ReleasedReads = (Vec<u32>, Vec<(usize, usize)>);
 
 fn outcome(code: Code) -> Outcome {
@@ -317,13 +318,64 @@ impl ReadLeaseBatch {
         self.0.clone()
     }
 
-    fn host_regions(&self, base: usize) -> Vec<(u128, usize, usize)> {
+    fn host_regions(&self, base: usize) -> PyResult<Vec<(usize, usize, usize)>> {
         self.0
             .iter()
             .map(|lease| {
                 let offset = lease.offset();
-                (base as u128 + offset as u128, offset, lease.used_size())
+                let address = base
+                    .checked_add(offset)
+                    .ok_or_else(|| PyValueError::new_err("host address overflow"))?;
+                Ok((address, offset, lease.used_size()))
             })
+            .collect()
+    }
+
+    /// Three parallel native-endian u64 columns: address, offset, byte count.
+    /// The Python owner continues to retain every underlying allocation.
+    fn host_region_columns(&self, py: Python<'_>, base: usize) -> PyResult<HostRegionColumns> {
+        let mut address = Vec::with_capacity(self.0.len() * 8);
+        let mut offset = Vec::with_capacity(self.0.len() * 8);
+        let mut size = Vec::with_capacity(self.0.len() * 8);
+        for lease in &self.0 {
+            let relative = lease.offset();
+            let absolute = base
+                .checked_add(relative)
+                .ok_or_else(|| PyValueError::new_err("host address overflow"))?;
+            address.extend_from_slice(&(absolute as u64).to_ne_bytes());
+            offset.extend_from_slice(&(relative as u64).to_ne_bytes());
+            size.extend_from_slice(&(lease.used_size() as u64).to_ne_bytes());
+        }
+        Ok((
+            PyBytes::new(py, &address).unbind(),
+            PyBytes::new(py, &offset).unbind(),
+            PyBytes::new(py, &size).unbind(),
+        ))
+    }
+
+    fn total_used_size(&self) -> usize {
+        self.0.iter().map(MemoryHandle::used_size).sum()
+    }
+}
+
+/// Own the exact staged generations until a packed transfer completes.
+#[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
+pub(super) struct WriteLeaseBatch(Vec<Option<MemoryHandle>>);
+
+#[pymethods]
+impl WriteLeaseBatch {
+    fn __len__(&self) -> usize {
+        self.0.len()
+    }
+
+    fn handles(&self) -> Vec<Option<MemoryHandle>> {
+        self.0.clone()
+    }
+
+    fn used_sizes(&self) -> Vec<Option<usize>> {
+        self.0
+            .iter()
+            .map(|lease| lease.as_ref().map(MemoryHandle::used_size))
             .collect()
     }
 }
@@ -429,13 +481,20 @@ impl ResidentShard {
         self.slots[id as usize].as_mut().unwrap()
     }
 
-    fn insert(&mut self, key: ObjectKeyRef<'_>, hash: u64, value: Resident) -> u32 {
-        if let Some(id) = self.find(key, hash) {
-            return id;
-        }
+    fn insert(&mut self, key: ObjectKeyData, hash: u64, value: Resident) -> u32 {
+        use hashbrown::hash_table::Entry;
+        let existing_slots = &self.slots;
+        let entry = match self.table.entry(
+            hash,
+            |&id| existing_slots[id as usize].as_ref().unwrap().key == key,
+            |&id| existing_slots[id as usize].as_ref().unwrap().hash,
+        ) {
+            Entry::Occupied(entry) => return *entry.get(),
+            Entry::Vacant(entry) => entry,
+        };
         let slot = Some(ResidentSlot {
             hash,
-            key: key.into_owned(),
+            key,
             value,
             tick: 0,
         });
@@ -447,9 +506,7 @@ impl ResidentShard {
             self.slots.push(slot);
             id
         };
-        let slots = &self.slots;
-        self.table
-            .insert_unique(hash, id, |&id| slots[id as usize].as_ref().unwrap().hash);
+        entry.insert(id);
         id
     }
 
@@ -514,21 +571,29 @@ impl ResidentShard {
 #[derive(Clone, Copy)]
 struct Probe<'a> {
     position: usize,
-    shard: usize,
     key: ObjectKeyRef<'a>,
     hash: u64,
 }
 
-struct ShardPlan<'a> {
-    probes: Vec<Probe<'a>>,
+pub(super) struct ShardPlanData {
+    hashes: Vec<u64>,
     order: Vec<usize>,
     offsets: [usize; RESIDENT_SHARDS + 1],
     occupied: u64,
 }
 
+struct ShardPlan<'a> {
+    batch: &'a ObjectKeyBatch,
+    data: Arc<ShardPlanData>,
+}
+
 impl<'a> ShardPlan<'a> {
+    fn len(&self) -> usize {
+        self.batch.len()
+    }
+
     fn active_shards(&self) -> impl Iterator<Item = usize> {
-        let mut occupied = self.occupied;
+        let mut occupied = self.data.occupied;
         std::iter::from_fn(move || {
             if occupied == 0 {
                 return None;
@@ -540,13 +605,20 @@ impl<'a> ShardPlan<'a> {
     }
 
     fn group(&self, shard: usize) -> impl DoubleEndedIterator<Item = Probe<'a>> + '_ {
-        self.order[self.offsets[shard]..self.offsets[shard + 1]]
+        self.data.order[self.data.offsets[shard]..self.data.offsets[shard + 1]]
             .iter()
-            .map(|&i| self.probes[i])
+            .map(|&position| Probe {
+                position,
+                key: self.batch.get_key(position).unwrap(),
+                hash: self.data.hashes[position],
+            })
     }
 }
 
+static NEXT_INDEX_ID: AtomicU64 = AtomicU64::new(0);
+
 struct ResidentIndex {
+    id: u64,
     hash: RandomState,
     shards: [RwLock<ResidentShard>; RESIDENT_SHARDS],
 }
@@ -555,6 +627,7 @@ impl Default for ResidentIndex {
     fn default() -> Self {
         let hash = RandomState::new();
         Self {
+            id: NEXT_INDEX_ID.fetch_add(1, Ordering::Relaxed),
             shards: std::array::from_fn(|_| {
                 RwLock::new(ResidentShard {
                     staging: NativeIndex::with_hasher(hash.clone()),
@@ -567,27 +640,26 @@ impl Default for ResidentIndex {
 }
 
 impl ResidentIndex {
-    fn locate(&self, key: ObjectKeyRef<'_>) -> (usize, u64) {
-        let hash = self.hash.hash_one(key);
+    fn shard(hash: u64) -> usize {
         // Leave the low bucket bits and high SwissTable tag bits available.
-        ((hash >> 32) as usize & (RESIDENT_SHARDS - 1), hash)
+        (hash >> 32) as usize & (RESIDENT_SHARDS - 1)
     }
 
-    fn plan<'a>(&self, keys: impl ExactSizeIterator<Item = ObjectKeyRef<'a>>) -> ShardPlan<'a> {
+    fn locate(&self, key: ObjectKeyRef<'_>) -> (usize, u64) {
+        let hash = self.hash.hash_one(key);
+        (Self::shard(hash), hash)
+    }
+
+    fn build_plan(&self, batch: &ObjectKeyBatch) -> ShardPlanData {
         let mut counts = [0; RESIDENT_SHARDS];
         let mut occupied = 0;
-        let probes: Vec<_> = keys
-            .enumerate()
-            .map(|(position, key)| {
+        let hashes: Vec<_> = batch
+            .keys()
+            .map(|key| {
                 let (shard, hash) = self.locate(key);
                 counts[shard] += 1;
                 occupied |= 1u64 << shard;
-                Probe {
-                    position,
-                    shard,
-                    key,
-                    hash,
-                }
+                hash
             })
             .collect();
         let mut offsets = [0; RESIDENT_SHARDS + 1];
@@ -595,17 +667,31 @@ impl ResidentIndex {
             offsets[shard + 1] = offsets[shard] + count;
         }
         let mut next = offsets;
-        let mut order = vec![0; probes.len()];
-        for probe in &probes {
-            order[next[probe.shard]] = probe.position;
-            next[probe.shard] += 1;
+        let mut order = vec![0; hashes.len()];
+        for (i, &hash) in hashes.iter().enumerate() {
+            let shard = Self::shard(hash);
+            order[next[shard]] = i;
+            next[shard] += 1;
         }
-        ShardPlan {
-            probes,
+        ShardPlanData {
+            hashes,
             order,
             offsets,
             occupied,
         }
+    }
+
+    fn plan<'a>(&self, batch: &'a ObjectKeyBatch) -> ShardPlan<'a> {
+        let (owner, cached) = batch
+            .shard_plan
+            .get_or_init(|| (self.id, Arc::new(self.build_plan(batch))));
+        let data = if *owner == self.id {
+            Arc::clone(cached)
+        } else {
+            // Shard hashes belong to a single index, including across a reset.
+            Arc::new(self.build_plan(batch))
+        };
+        ShardPlan { batch, data }
     }
 
     fn shards_mut(&mut self) -> impl Iterator<Item = &mut ResidentShard> {
@@ -809,8 +895,6 @@ impl ResidentShard {
         true
     }
 
-    // Use the precomputed hash and the batch tick while the caller owns the shard.
-    #[allow(clippy::too_many_arguments)]
     fn finish_write(
         &mut self,
         key: ObjectKeyRef<'_>,
@@ -819,46 +903,48 @@ impl ResidentShard {
         tag: &str,
         now: Instant,
         admit: bool,
-        tick: Option<u64>,
-    ) -> Code {
+    ) -> (Code, Option<u32>) {
         let hashbrown::hash_map::RawEntryMut::Occupied(mut row) = self
             .staging
             .raw_entry_mut()
             .from_key_hashed_nocheck(hash, &key)
         else {
-            return Code::Missing;
+            return (Code::Missing, None);
         };
         let writers = row.get_mut();
         let Some(staged) = writers.get(tag) else {
-            return Code::Missing;
+            return (Code::Missing, None);
         };
         let Some(MemoryHandle {
             access: Access::Write(grant),
             ..
         }) = handle
         else {
-            return Code::WrongState;
+            return (Code::WrongState, None);
         };
         if !Arc::ptr_eq(grant, &staged.grant) {
-            return Code::WrongState;
+            return (Code::WrongState, None);
         }
         {
             let mut writer = grant.state.lock().unwrap();
             if !writer.active || now >= grant.deadline || (admit && !writer.initialized) {
-                return Code::WrongState;
+                return (Code::WrongState, None);
             }
             writer.active = false;
         }
         let staged = writers.remove(tag).unwrap();
         self.staging_bytes -= staged.block.size;
-        if writers.is_empty() {
-            row.remove();
-        } else if admit {
-            *writers.tick.get_mut() = 0;
-        }
-        if admit {
-            let id = self.insert(
-                key,
+        let owned_key = if writers.is_empty() {
+            Some(row.remove_entry().0)
+        } else {
+            if admit {
+                *writers.tick.get_mut() = 0;
+            }
+            None
+        };
+        let id = admit.then(|| {
+            self.insert(
+                owned_key.unwrap_or_else(|| key.into_owned()),
                 hash,
                 Resident {
                     block: staged.block,
@@ -868,12 +954,9 @@ impl ResidentShard {
                     epoch: 0,
                     prefetched: false,
                 },
-            );
-            if let Some(tick) = tick {
-                self.record(id, tick);
-            }
-        }
-        Code::Success
+            )
+        });
+        (Code::Success, id)
     }
 }
 
@@ -1130,8 +1213,8 @@ impl Index {
         covered: usize,
         ttl: Duration,
     ) -> Option<usize> {
-        let plan = self.resident.plan(batch.keys());
-        let mut slots = vec![None; plan.probes.len()];
+        let plan = self.resident.plan(batch);
+        let mut slots = vec![None; plan.len()];
         let mut end = slots.len();
         // A permanent slot cannot disappear while the shared registry guard is
         // held. Temporary slots use the ordered path because a concurrent FREE
@@ -1183,10 +1266,14 @@ impl Index {
 
     fn touch_resident(&self, batch: &ObjectKeyBatch, end: usize) {
         let first_tick = self.ticks_for_batch(end);
-        let plan = self.resident.plan(batch.keys().take(end));
+        let plan = self.resident.plan(batch);
         for index in plan.active_shards() {
             let mut shard = self.resident.shards[index].write().unwrap();
-            for probe in plan.group(index).rev() {
+            for probe in plan
+                .group(index)
+                .rev()
+                .skip_while(|probe| probe.position >= end)
+            {
                 let tick = first_tick + (end - probe.position - 1) as u64;
                 if let Some(id) = shard.find(probe.key, probe.hash) {
                     shard.record(id, tick);
@@ -1260,7 +1347,8 @@ impl Index {
         let code = self.resident.shards[index]
             .get_mut()
             .unwrap()
-            .finish_write(key, hash, handle, tag, now, admit, None);
+            .finish_write(key, hash, handle, tag, now, admit)
+            .0;
         if !admit && matches!(code, Code::Success) {
             self.forget_absent_key(key);
         }
@@ -1485,6 +1573,41 @@ impl RustDramL1 {
         }))
     }
 
+    fn reserve_write_leases(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        size: usize,
+        tag: &str,
+        layout: Py<PyAny>,
+    ) -> PyResult<WriteLeaseBatch> {
+        self.reserve_write(
+            py,
+            batch,
+            size,
+            vec![false; batch.len()],
+            tag,
+            false,
+            Some(layout),
+        )
+        .map(|outcomes| WriteLeaseBatch(outcomes.into_iter().map(|(_, lease)| lease).collect()))
+    }
+
+    fn finish_write_leases(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        leases: &WriteLeaseBatch,
+        tag: &str,
+        admit: bool,
+    ) -> PyResult<Py<PyBytes>> {
+        if batch.len() != leases.0.len() {
+            return Err(PyValueError::new_err("one handle per key required"));
+        }
+        let codes = self.complete_write_leases(py, batch, &leases.0, tag, admit);
+        Ok(PyBytes::new(py, &codes).unbind())
+    }
+
     /// Commit the supplied writer generations. A racing resident keeps its bytes.
     #[pyo3(signature = (batch, handles, tag=""))]
     fn finish_write(
@@ -1513,33 +1636,33 @@ impl RustDramL1 {
             let state = self.state.read().unwrap();
             if state.native_lru {
                 let len = handles.len();
-                let plan = state.resident.plan(batch.keys());
+                let plan = state.resident.plan(batch);
                 let base = state.ticks_for_batch(len);
                 let mut results = vec![outcome(Code::Missing); len];
+                let mut touches = Vec::new();
                 for index in plan.active_shards() {
                     let mut shard = state.resident.shards[index].write().unwrap();
                     let now = Instant::now();
                     for probe in plan.group(index) {
-                        let tick = base + (len - probe.position - 1) as u64;
-                        let code = shard.finish_write(
+                        let (code, id) = shard.finish_write(
                             probe.key,
                             probe.hash,
                             handles[probe.position].as_ref(),
                             tag,
                             now,
                             true,
-                            Some(tick),
                         );
-                        results[probe.position] = if matches!(code, Code::Success) {
-                            let id = shard
-                                .find(probe.key, probe.hash)
-                                .expect("committed resident");
+                        results[probe.position] = if let Some(id) = id {
+                            touches.push((id, base + (len - probe.position - 1) as u64));
                             let resident = &mut shard.slot_mut(id).value;
                             resident.lock_read(now, self.read_ttl, count);
                             (code as u32, Some(resident.read_handle(count)))
                         } else {
                             outcome(code)
                         };
+                    }
+                    for (id, tick) in touches.drain(..).rev() {
+                        shard.record(id, tick);
                     }
                     shard.compact_recency();
                 }
@@ -1713,8 +1836,8 @@ impl RustDramL1 {
         py.detach(|| {
             let state = self.state.read().unwrap();
             let resident = &state.resident;
-            let plan = resident.plan(batch.keys());
-            let mut result: Vec<_> = (0..plan.probes.len()).map(|_| None).collect();
+            let plan = resident.plan(batch);
+            let mut result: Vec<_> = (0..plan.len()).map(|_| None).collect();
             for index in plan.active_shards() {
                 let shard = resident.shards[index].read().unwrap();
                 let now = Instant::now();
@@ -2109,7 +2232,7 @@ impl RustDramL1 {
         if !state.native_lru || self.write_ttl.is_zero() {
             return None;
         }
-        let plan = state.resident.plan(batch.keys());
+        let plan = state.resident.plan(batch);
         let mut results = vec![outcome(Code::NotWritable); temporary.len()];
         let mut eligible = vec![false; temporary.len()];
         let mut seen = HashTable::with_capacity(temporary.len());
@@ -2194,8 +2317,8 @@ impl RustDramL1 {
         Ok(py.detach(|| {
             let state = self.state.read().unwrap();
             let resident = &state.resident;
-            let plan = resident.plan(batch.keys());
-            let mut result = vec![(Code::WrongState as u32, None); plan.probes.len()];
+            let plan = resident.plan(batch);
+            let mut result = vec![(Code::WrongState as u32, None); plan.len()];
             let mut removed_keys = Vec::new();
             for index in plan.active_shards() {
                 let mut shard = resident.shards[index].write().unwrap();
@@ -2279,27 +2402,50 @@ impl RustDramL1 {
         admit: bool,
     ) -> PyResult<Vec<u32>> {
         let handles = owned_handles(batch, handles)?;
-        Ok(py.detach(|| {
+        Ok(self
+            .complete_write_leases(py, batch, &handles, tag, admit)
+            .into_iter()
+            .map(u32::from)
+            .collect())
+    }
+
+    fn complete_write_leases(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        handles: &[Option<MemoryHandle>],
+        tag: &str,
+        admit: bool,
+    ) -> Vec<u8> {
+        py.detach(|| {
             let state = self.state.read().unwrap();
             if state.native_lru {
                 let len = handles.len();
-                let plan = state.resident.plan(batch.keys());
+                let plan = state.resident.plan(batch);
                 let base = state.ticks_for_batch(len);
-                let mut results = vec![Code::Missing as u32; len];
+                let mut results = vec![Code::Missing as u8; len];
+                let mut touches = Vec::new();
                 for index in plan.active_shards() {
                     let mut shard = state.resident.shards[index].write().unwrap();
                     let now = Instant::now();
                     for probe in plan.group(index) {
-                        let tick = admit.then(|| base + (len - probe.position - 1) as u64);
-                        results[probe.position] = shard.finish_write(
+                        let (code, id) = shard.finish_write(
                             probe.key,
                             probe.hash,
                             handles[probe.position].as_ref(),
                             tag,
                             now,
                             admit,
-                            tick,
-                        ) as u32;
+                        );
+                        results[probe.position] = code as u8;
+                        if let Some(id) = id {
+                            touches.push((id, base + (len - probe.position - 1) as u64));
+                        }
+                    }
+                    // Forward completion preserves duplicate-key outcomes;
+                    // record recency backwards to append in increasing tick order.
+                    for (id, tick) in touches.drain(..).rev() {
+                        shard.record(id, tick);
                     }
                     shard.compact_recency();
                 }
@@ -2310,21 +2456,21 @@ impl RustDramL1 {
             let now = Instant::now();
             let results: Vec<_> = batch
                 .keys()
-                .zip(&handles)
+                .zip(handles)
                 .map(|(key, handle)| {
-                    state.finish_write(key, handle.as_ref(), tag, now, admit) as u32
+                    state.finish_write(key, handle.as_ref(), tag, now, admit) as u8
                 })
                 .collect();
             if admit {
                 state.record_policy(
                     "created",
                     batch.keys().zip(&results).filter_map(|(key, result)| {
-                        (*result == Code::Success as u32).then_some(key)
+                        (*result == Code::Success as u8).then_some(key)
                     }),
                 );
             }
             results
-        }))
+        })
     }
 }
 

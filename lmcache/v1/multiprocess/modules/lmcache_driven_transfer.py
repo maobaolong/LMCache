@@ -1304,12 +1304,12 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                             )
                             native_writes.groups.append((batch, objects))
                             memory_objs = objects.with_positions(num_chunks, positions)
-                            for pos, handle in zip(
-                                positions, objects.handles, strict=True
+                            for pos, size in zip(
+                                positions, objects.write_used_sizes(), strict=True
                             ):
-                                if handle is not None:
+                                if size is not None:
                                     stored[pos] = True
-                                    total_bytes += handle.used_size
+                                    total_bytes += size
                         else:
                             memory_objs = [None] * num_chunks
                         native_stored.append(stored)
@@ -1784,11 +1784,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     # None-pad the skipped prefix so block-id slicing is unchanged.
                     memory_objs: Sequence[MemoryObj | None]
                     if native_buffers is not None:
-                        total_bytes += sum(
-                            handle.used_size
-                            for handle in native_buffers.handles
-                            if handle is not None
-                        )
+                        total_bytes += native_buffers.total_read_bytes()
                         memory_objs = (
                             native_buffers.with_positions(
                                 skip + len(window_objs),

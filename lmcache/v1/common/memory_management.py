@@ -405,6 +405,10 @@ class HostMemoryBatch(Sequence[MemoryObj | None]):
         """Return address, pool offset and logical byte count for each allocation."""
         raise NotImplementedError
 
+    def packed_host_regions(self) -> tuple[bytes, bytes, bytes] | None:
+        """Return native-endian uint64 address, offset and size columns if available."""
+        return None
+
 
 class MemoryAllocatorInterface(metaclass=abc.ABCMeta):
     @abc.abstractmethod

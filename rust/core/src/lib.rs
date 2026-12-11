@@ -10,7 +10,7 @@ mod storage_planner;
 
 use controller_loop::ControllerPoller;
 use controller_state::{PrefetchQueue, StoreBudget};
-use dram_l1::{MemoryHandle, NativeReadDeadline, ReadLeaseBatch, RustDramL1};
+use dram_l1::{MemoryHandle, NativeReadDeadline, ReadLeaseBatch, RustDramL1, WriteLeaseBatch};
 use object_key_batch::ObjectKeyBatch;
 use object_key_identity::ObjectKeyIdentity;
 use pyo3::prelude::*;
@@ -22,6 +22,7 @@ fn _rust_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ObjectKeyBatch>()?;
     module.add_class::<MemoryHandle>()?;
     module.add_class::<ReadLeaseBatch>()?;
+    module.add_class::<WriteLeaseBatch>()?;
     module.add_class::<NativeReadDeadline>()?;
     module.add_class::<RustDramL1>()?;
     module.add_class::<PrefetchQueue>()?;

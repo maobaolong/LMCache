@@ -8,6 +8,7 @@ without a CUDA build.
 
 # Standard
 from collections.abc import Iterator
+from struct import pack
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 import logging
@@ -195,8 +196,9 @@ def test_dispatch_skips_direct_without_native_support(monkeypatch, native):
     native.direct_copy_format_supported.assert_not_called()
 
 
+@pytest.mark.parametrize("packed", [False, True])
 def test_direct_batch_uses_regions_without_creating_memory_objects(
-    native: MagicMock, monkeypatch: pytest.MonkeyPatch
+    native: MagicMock, monkeypatch: pytest.MonkeyPatch, packed: bool
 ) -> None:
     context = _cache_context([_FMT_ELIGIBLE])
     context.lmcache_tokens_per_chunk = 256
@@ -209,7 +211,12 @@ def test_direct_batch_uses_regions_without_creating_memory_objects(
     batch.__len__.return_value = 1
     batch.__iter__.side_effect = AssertionError("materialized a memory object")
     batch.__getitem__.side_effect = AssertionError("materialized a memory object")
+    batch.packed_host_regions.return_value = (
+        (pack("=Q", 4096), pack("=Q", 16), pack("=Q", 64)) if packed else None
+    )
     batch.host_regions.return_value = [(4096, 16, 64)]
+    if packed:
+        batch.host_regions.side_effect = AssertionError("materialized region tuples")
     monkeypatch.setattr(dispatch, "batch_memcpy_available", lambda: True)
     dispatch.transfer_kv_per_object_group(
         context,

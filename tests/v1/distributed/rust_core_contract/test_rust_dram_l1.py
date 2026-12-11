@@ -4,6 +4,7 @@
 
 # Standard
 from concurrent.futures import ThreadPoolExecutor
+from struct import unpack
 from threading import Barrier
 import time
 
@@ -155,6 +156,26 @@ def test_counted_eviction_keeps_a_released_lease_alive() -> None:
     assert l1.memory_usage() == (8, 16)
     assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0, count=1)] == [b"hot"]
     assert l1.memory_usage() == (0, 16)
+
+
+def test_packed_regions_and_completion_support_batch_views_across_indexes() -> None:
+    batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
+    layout = object()
+    for index in range(2):
+        l1 = native.RustDramL1(64, alignment=8, external=True, eviction="rust")
+        writers = l1.reserve_write_leases(batch, 8, "owner", layout)
+        assert l1.finish_write_leases(batch, writers, "owner", True) == bytes(
+            [L1Error.SUCCESS.value] * 3
+        )
+        view = batch.select([2, 0])
+        assert l1.lookup_prefix(view, 0) == 2
+        read = l1.read_lease_batch(view)
+        assert read is not None
+        offset = 4096 + index * 4096
+        columns = tuple(unpack("=2Q", col) for col in read.host_region_columns(offset))
+        assert list(zip(*columns, strict=False)) == read.host_regions(offset)
+        assert read.total_used_size() == 16
+        assert l1.finish_read_arrays(view, 1)[0] == [L1Error.SUCCESS.value] * 2
 
 
 def test_owner_drop_revokes_outstanding_write_grants() -> None:

@@ -218,15 +218,22 @@ def run_direct_transfer(
     start_chunk, end_chunk = resolve_chunk_range(
         len(memory_objs), chunk_range, num_objects_to_skip
     )
-    regions = (
-        memory_objs.host_regions() if isinstance(memory_objs, HostMemoryBatch) else None
-    )
+    packed = None
+    regions = None
+    if isinstance(memory_objs, HostMemoryBatch):
+        columns = memory_objs.packed_host_regions()
+        if columns is not None:
+            packed = tuple(memoryview(column).cast("Q") for column in columns)
+        else:
+            regions = memory_objs.host_regions()
     for chunk_idx in range(start_chunk, end_chunk):
-        region = (
-            regions[chunk_idx]
-            if regions is not None
-            else _direct_copy_region(memory_objs[chunk_idx])
-        )
+        region: tuple[int, int, int] | None
+        if packed is not None:
+            region = (packed[0][chunk_idx], packed[1][chunk_idx], packed[2][chunk_idx])
+        elif regions is not None:
+            region = regions[chunk_idx]
+        else:
+            region = _direct_copy_region(memory_objs[chunk_idx])
         if region is None:
             if is_h2d:
                 raise ValueError(
