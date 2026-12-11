@@ -317,7 +317,7 @@ impl Default for ResidentIndex {
             shards: std::array::from_fn(|_| {
                 RwLock::new(ResidentShard {
                     entries: ResidentTable::with_hasher(hash.clone()),
-                    prefetched: NativeIndex::default(),
+                    prefetched: NativeIndex::with_hasher(hash.clone()),
                 })
             }),
             hash,
@@ -358,6 +358,29 @@ impl ResidentIndex {
 
     fn insert(&mut self, key: ObjectKeyData, value: Resident) {
         self.shard_mut(key.as_key()).entries.insert(key, value);
+    }
+
+    fn remove_unlocked(
+        &mut self,
+        key: ObjectKeyRef<'_>,
+        now: Instant,
+        force: bool,
+    ) -> Result<Option<usize>, Code> {
+        let (index, hash) = self.locate(key);
+        let shard = self.shards[index].get_mut().unwrap();
+        let hashbrown::hash_map::RawEntryMut::Occupied(row) = shard
+            .entries
+            .raw_entry_mut()
+            .from_key_hashed_nocheck(hash, &key)
+        else {
+            return Ok(None);
+        };
+        if !force && row.get().is_locked(now) {
+            return Err(Code::Locked);
+        }
+        let size = row.remove().block.used_size.load(Ordering::Relaxed);
+        shard.prefetched.remove(&key);
+        Ok(Some(size))
     }
 
     fn remove(&mut self, key: &ObjectKeyRef<'_>) {
@@ -423,12 +446,9 @@ impl Index {
     }
 
     fn evict(&mut self, key: ObjectKeyRef<'_>, now: Instant) -> Option<PolicyRelease> {
-        let size = self
-            .resident
-            .get_mut(&key)
-            .map(|entry| entry.block.used_size.load(Ordering::Relaxed));
         let staged_before = self.staging_bytes;
-        let removed = matches!(self.delete(key, now, false, false), Code::Success);
+        let (code, size) = self.delete(key, now, false, false);
+        let removed = matches!(code, Code::Success);
         // A live reader or writer can keep the key while expired writers are reclaimed.
         (removed || staged_before != self.staging_bytes).then(|| {
             (
@@ -512,7 +532,13 @@ impl Index {
         Code::Success
     }
 
-    fn delete(&mut self, key: ObjectKeyRef<'_>, now: Instant, force: bool, clear: bool) -> Code {
+    fn delete(
+        &mut self,
+        key: ObjectKeyRef<'_>,
+        now: Instant,
+        force: bool,
+        clear: bool,
+    ) -> (Code, Option<usize>) {
         let mut removed = false;
         if let Some(writers) = self.staging.get_mut(&key) {
             writers.retain(|_, staged| {
@@ -527,21 +553,23 @@ impl Index {
             if writers.is_empty() {
                 self.staging.remove(&key);
             } else if !clear {
-                return Code::Locked;
+                return (Code::Locked, None);
             }
         }
-        if let Some(entry) = self.resident.get_mut(&key) {
-            if !force && entry.is_locked(now) {
-                return Code::Locked;
+        let size = match self.resident.remove_unlocked(key, now, force) {
+            Ok(size) => size,
+            Err(code) => return (code, None),
+        };
+        if removed || size.is_some() {
+            // A successful removal leaves no resident to check again.
+            if !self.staging.contains_key(&key) {
+                if let Some(policy) = self.eviction.get_mut().unwrap().as_mut() {
+                    policy.remove(key);
+                }
             }
-            self.resident.remove(&key);
-            removed = true;
-        }
-        if removed {
-            self.forget_absent_key(key);
-            Code::Success
+            (Code::Success, size)
         } else {
-            Code::Missing
+            (Code::Missing, None)
         }
     }
 }
@@ -813,8 +841,12 @@ impl RustDramL1 {
                 entry.lock_read(now, self.read_ttl, 1);
                 if !entry.prefetched && entry.is_locked(now) {
                     entry.prefetched = true;
-                    if !shard.prefetched.contains_key(&key) {
-                        shard.prefetched.insert(key.into_owned(), ());
+                    if let hashbrown::hash_map::RawEntryMut::Vacant(slot) = shard
+                        .prefetched
+                        .raw_entry_mut()
+                        .from_key_hashed_nocheck(hash, &key)
+                    {
+                        slot.insert_hashed_nocheck(hash, key.into_owned(), ());
                     }
                 }
                 found += 1;
@@ -1209,7 +1241,7 @@ impl RustDramL1 {
             let now = Instant::now();
             batch
                 .keys()
-                .map(|key| state.delete(key, now, force, clear) as u32)
+                .map(|key| state.delete(key, now, force, clear).0 as u32)
                 .collect()
         })
     }
@@ -1289,7 +1321,13 @@ impl RustDramL1 {
                         row.remove();
                     }
                     if unlocked {
-                        shard.prefetched.remove(&key);
+                        if let hashbrown::hash_map::RawEntryMut::Occupied(slot) = shard
+                            .prefetched
+                            .raw_entry_mut()
+                            .from_key_hashed_nocheck(hash, &key)
+                        {
+                            slot.remove();
+                        }
                     }
                     drop(shard);
                     if removed.is_some() && !state.staging.contains_key(&key) {
