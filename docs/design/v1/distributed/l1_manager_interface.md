@@ -54,6 +54,26 @@ DramL1Manager DevDaxL1Manager GdsL1Manager
                  + hot-plug, owns_range
 ```
 
+## Native DRAM implementation
+
+The opt-in Rust DRAM manager implements the full lifecycle. Python adapts
+the MP API to packed key batches, owns the pinned PyTorch allocation and
+dispatches listener notifications after state changes. Rust owns aligned
+suballocation, tagged writes, admission, resident and temporary entries,
+read and write TTLs, read locks, recency, and native LRU eviction. Retained
+views carry a lease so a block cannot be reused while an exported view
+still references it. Deleting an expired writer invalidates its grant.
+
+The [ApostaC prototype](https://github.com/ApostaC/LMCache/tree/169889a8f824c5411a03a697e8635a82c43402b7/rust/l1_index)
+supplies the prehashed shard tables, reusable slots, inline short hashes,
+batch grouping, and per-shard recency logs. The newest tick identifies a live
+log record. The oldest live heads are merged, skipping readers and live
+writers in the same native transaction that applies eviction. Within each
+request, LRU retains earlier chunks longer, matching the production prefix
+policy. The transaction lock covers cross-shard state changes and allocator
+accounting, so the standalone prototype's fine-grained lock scaling does not
+describe the backend.
+
 ## Addressing a particular L1
 
 Callers never hold a "the L1" reference. `StorageManager.l1_managers()`

@@ -39,6 +39,7 @@ from lmcache.v1.distributed.error import L1Error, L1ReconfigureError, strerror
 from lmcache.v1.distributed.internal_api import (
     L1ManagerInterface,
     L1OperationResult,
+    L1OrderedReadViews,
     L2AdapterListener,
 )
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_managers
@@ -448,30 +449,33 @@ class StorageManager:
                 "StorageManager.read_prefetched_results.__enter__",
                 {"keys": keys},
             )
-        read_results = self._read_objects(keys, l1_owners)
         good_keys: list[ObjectKey] = []
         good_objs: list[MemoryObj] = []
         bad_keys: list[ObjectKey] = []
         not_found_keys: list[ObjectKey] = []
         write_locked_keys: list[ObjectKey] = []
         all_good = True
-        for k, (e, o) in read_results.items():
-            if o is None:
-                logger.error(
-                    "Failed to read prefetched object %s from L1 storage: %s",
-                    k,
-                    strerror(e),
-                )
-                bad_keys.append(k)
-                all_good = False
-                if e == L1Error.KEY_NOT_EXIST:
-                    not_found_keys.append(k)
-                elif e == L1Error.KEY_NOT_READABLE:
-                    write_locked_keys.append(k)
-                continue
+        ordered = self._read_ordered_views(keys, l1_owners)
+        if ordered is not None:
+            good_keys, good_objs = ordered
+        else:
+            for k, (e, o) in self._read_objects(keys, l1_owners).items():
+                if o is None:
+                    logger.error(
+                        "Failed to read prefetched object %s from L1 storage: %s",
+                        k,
+                        strerror(e),
+                    )
+                    bad_keys.append(k)
+                    all_good = False
+                    if e == L1Error.KEY_NOT_EXIST:
+                        not_found_keys.append(k)
+                    elif e == L1Error.KEY_NOT_READABLE:
+                        write_locked_keys.append(k)
+                    continue
 
-            good_keys.append(k)
-            good_objs.append(o)
+                good_keys.append(k)
+                good_objs.append(o)
 
         # L1 read-failure anomaly reporting: unsafe_read is required to be
         # called post-reserve_read, so any failure here is a lock/eviction
@@ -1548,6 +1552,23 @@ class StorageManager:
                 held_set = set(held)
                 pending = [k for k in pending if k not in held_set]
         return groups
+
+    def _read_ordered_views(
+        self, keys: list[ObjectKey], owners: dict[ObjectKey, int] | None
+    ) -> tuple[list[ObjectKey], list[MemoryObj]] | None:
+        """Read all hits from a single L1 without building a per-key result map."""
+        if len(self._l1_managers) != 1:
+            return None
+        manager = self._l1_managers[0]
+        if not isinstance(manager, L1OrderedReadViews):
+            return None
+        unique_keys = list(dict.fromkeys(keys))
+        if owners is not None:
+            owner = manager.l1_manager_id
+            if any(owners.get(key) != owner for key in unique_keys):
+                return None  # The general path reports invalid or missing owners.
+        views = manager.read_locked_views(unique_keys)
+        return None if views is None else (unique_keys, views)
 
     def _read_objects(
         self, keys: list[ObjectKey], owners: dict[ObjectKey, int] | None

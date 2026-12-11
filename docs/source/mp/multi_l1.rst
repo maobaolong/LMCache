@@ -113,6 +113,25 @@ Python callers can use ``DRAML1ManagerConfig``, ``DevDaxL1ManagerConfig``,
 ``GDSL1ManagerConfig`` and ``ShadowL1ManagerConfig``; their ``from_dict``
 methods implement the JSON schema.
 
+Rust DRAM L1
+------------
+
+Set ``"implementation":"rust"`` on a tagged DRAM manager to enable the
+full Rust backend. With the LRU policy, the tagged configuration selects
+native eviction by default. To use a different existing eviction policy,
+select ``"eviction_implementation":"python"``.
+
+.. code-block:: bash
+
+   lmcache server --chunk-size 256 --eviction-policy LRU \
+       --l1-manager '{"type":"DRAM","tag":"_default","size_gb":8,"implementation":"rust"}'
+
+The Rust backend allocates from a private, eagerly allocated DRAM pool. When
+``implementation`` is ``rust``, ``use_lazy`` defaults to false and an explicit
+request for lazy allocation, shared memory, hugepages, or mlock is rejected.
+A source build uses ``LMCACHE_BUILD_RUST_CORE=1``. A requested Rust manager
+fails at startup if that extension is unavailable.
+
 Placement, affinity, and reads
 ------------------------------
 
