@@ -217,6 +217,28 @@ def test_packed_completion_rejects_reordered_keys_and_reused_slots() -> None:
     assert l1.finish_write_leases(batch, replacement, "owner", True) == success
 
 
+def test_one_packed_writer_keeps_only_its_own_buffer_after_abort() -> None:
+    count = 129
+    l1 = native.RustDramL1(count * 8, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch(
+        [i.to_bytes(2, "little") for i in range(count)], [0], "model"
+    )
+    layout = object()
+    writers = l1.reserve_write_leases(batch, 8, "owner", layout)
+    handle = writers.handles()[-1]
+    assert l1.finish_write_leases(batch, writers, "owner", False) == bytes(
+        [L1Error.SUCCESS.value] * count
+    )
+    del writers
+
+    assert l1.memory_usage() == (8, count * 8)
+    assert not handle.writer_is_active()
+    with pytest.raises(RuntimeError, match="no live write reservation"):
+        handle.set_used_size(1)
+    del handle
+    assert l1.memory_usage() == (0, count * 8)
+
+
 def test_owner_drop_revokes_outstanding_write_grants() -> None:
     l1 = native.RustDramL1(8, alignment=8)
     batch = native.ObjectKeyBatch([b"a"], [0], "model")

@@ -179,20 +179,89 @@ struct WriteState {
     initialized: bool,
 }
 
-struct WriteGrant {
-    slot: u32,
+// A compatibility handle can outlive its batch. It retains its own buffer
+// and a bounded page of generation metadata, without pinning other buffers.
+const WRITE_GRANTS_PER_PAGE: usize = 32;
+
+struct WriteGrantPage {
     tag: Arc<str>,
     deadline: Instant,
-    state: Mutex<WriteState>,
+    states: [Mutex<WriteState>; WRITE_GRANTS_PER_PAGE],
 }
 
-impl WriteGrant {
+struct WriteGrantPages<'a> {
+    tag: &'a Arc<str>,
+    deadline: Instant,
+    initialized: bool,
+    current: Option<Arc<WriteGrantPage>>,
+    next: usize,
+}
+
+impl<'a> WriteGrantPages<'a> {
+    fn new(tag: &'a Arc<str>, deadline: Instant, initialized: bool) -> Self {
+        Self {
+            tag,
+            deadline,
+            initialized,
+            current: None,
+            next: WRITE_GRANTS_PER_PAGE,
+        }
+    }
+
+    fn issue(&mut self, slot: u32) -> WriteGrantRef {
+        if self.next == WRITE_GRANTS_PER_PAGE {
+            self.current = Some(Arc::new(WriteGrantPage {
+                tag: Arc::clone(self.tag),
+                deadline: self.deadline,
+                states: std::array::from_fn(|_| {
+                    Mutex::new(WriteState {
+                        active: true,
+                        initialized: self.initialized,
+                    })
+                }),
+            }));
+            self.next = 0;
+        }
+        let offset = self.next as u32;
+        self.next += 1;
+        WriteGrantRef {
+            page: Arc::clone(self.current.as_ref().unwrap()),
+            slot,
+            offset,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct WriteGrantRef {
+    page: Arc<WriteGrantPage>,
+    slot: u32,
+    offset: u32,
+}
+
+impl WriteGrantRef {
+    fn state(&self) -> &Mutex<WriteState> {
+        &self.page.states[self.offset as usize]
+    }
+
+    fn deadline(&self) -> Instant {
+        self.page.deadline
+    }
+
+    fn tag(&self) -> &Arc<str> {
+        &self.page.tag
+    }
+
+    fn same_generation(&self, other: &Self) -> bool {
+        self.offset == other.offset && Arc::ptr_eq(&self.page, &other.page)
+    }
+
     fn is_live(&self, now: Instant) -> bool {
-        now < self.deadline && self.state.lock().unwrap().active
+        now < self.deadline() && self.state().lock().unwrap().active
     }
 
     fn revoke(&self) {
-        self.state.lock().unwrap().active = false;
+        self.state().lock().unwrap().active = false;
     }
 }
 
@@ -203,7 +272,7 @@ struct ReadGrant {
 
 #[derive(Clone)]
 enum Access {
-    Write(Arc<WriteGrant>),
+    Write(WriteGrantRef),
     Read(Arc<ReadGrant>),
     ExternalRead,
 }
@@ -248,8 +317,8 @@ impl MemoryHandle {
         let Access::Write(grant) = &self.access else {
             return Err(PyRuntimeError::new_err("a write handle is required"));
         };
-        let state = grant.state.lock().unwrap();
-        if !state.active || Instant::now() >= grant.deadline {
+        let state = grant.state().lock().unwrap();
+        if !state.active || Instant::now() >= grant.deadline() {
             return Err(PyRuntimeError::new_err("no live write reservation"));
         }
         self.block.used_size.store(size, Ordering::Relaxed);
@@ -257,7 +326,7 @@ impl MemoryHandle {
     }
 
     fn writer_is_active(&self) -> bool {
-        matches!(&self.access, Access::Write(grant) if grant.state.lock().unwrap().active)
+        matches!(&self.access, Access::Write(grant) if grant.state().lock().unwrap().active)
     }
 
     /// Initialize this live staging buffer with exactly its reserved byte length.
@@ -272,8 +341,8 @@ impl MemoryHandle {
             let Access::Write(grant) = &self.access else {
                 return Err(PyRuntimeError::new_err("no live write reservation"));
             };
-            let mut state = grant.state.lock().unwrap();
-            if !state.active || Instant::now() >= grant.deadline {
+            let mut state = grant.state().lock().unwrap();
+            if !state.active || Instant::now() >= grant.deadline() {
                 return Err(PyRuntimeError::new_err("no live write reservation"));
             }
             let mut arena = self.block.arena.lock().unwrap();
@@ -388,7 +457,7 @@ impl WriteLeaseBatch {
 
 struct Staged {
     block: Arc<Block>,
-    grant: Arc<WriteGrant>,
+    grant: WriteGrantRef,
     temporary: bool,
 }
 
@@ -493,7 +562,7 @@ impl SlotValue {
 
     fn writer(&self, tag: &str) -> Option<&Staged> {
         match self {
-            Self::Writer(writer) if writer.grant.tag.as_ref() == tag => Some(writer),
+            Self::Writer(writer) if writer.grant.tag().as_ref() == tag => Some(writer),
             Self::Shared(value) => value.writers.get(tag),
             _ => None,
         }
@@ -516,7 +585,7 @@ impl SlotValue {
             *self = Self::Writer(writer);
             return;
         }
-        let tag = Arc::clone(&writer.grant.tag);
+        let tag = Arc::clone(writer.grant.tag());
         if let Self::Shared(value) = self {
             value.writers.insert(tag, writer);
             return;
@@ -525,7 +594,7 @@ impl SlotValue {
             Self::Writer(existing) => Self::Shared(Box::new(SharedSlot {
                 resident: None,
                 writers: HashMap::from([
-                    (Arc::clone(&existing.grant.tag), existing),
+                    (Arc::clone(existing.grant.tag()), existing),
                     (tag, writer),
                 ]),
             })),
@@ -957,28 +1026,18 @@ impl ResidentShard {
         key: ObjectKeyRef<'_>,
         hash: u64,
         block: Arc<Block>,
-        tag: &Arc<str>,
-        deadline: Instant,
-        initialized: bool,
+        grants: &mut WriteGrantPages<'_>,
+        existing: Option<u32>,
         temporary: bool,
         staging_tick: Option<u64>,
     ) -> Outcome {
         self.staging_bytes += block.size;
-        let id = self
-            .find_slot(key, hash)
-            .unwrap_or_else(|| self.insert_slot(key.into_owned(), hash, SlotValue::Empty));
-        let grant = Arc::new(WriteGrant {
-            slot: id,
-            tag: Arc::clone(tag),
-            deadline,
-            state: Mutex::new(WriteState {
-                active: true,
-                initialized,
-            }),
-        });
+        let id =
+            existing.unwrap_or_else(|| self.insert_slot(key.into_owned(), hash, SlotValue::Empty));
+        let grant = grants.issue(id);
         self.slot_mut(id).value.stage(Staged {
             block: Arc::clone(&block),
-            grant: Arc::clone(&grant),
+            grant: grant.clone(),
             temporary,
         });
         if self.slot(id).staged_position.is_none() {
@@ -1004,11 +1063,18 @@ impl ResidentShard {
         tag: &str,
         now: Instant,
     ) -> bool {
-        if let Some(id) = self.find_slot(key, hash) {
+        self.eligible_slot(self.find_slot(key, hash), tag, now)
+            .is_some()
+    }
+
+    // None on the outside means a live writer still owns the tag. On
+    // success the inner slot is absent if expiry removed the key entirely.
+    fn eligible_slot(&mut self, id: Option<u32>, tag: &str, now: Instant) -> Option<Option<u32>> {
+        if let Some(id) = id {
             let value = &mut self.slot_mut(id).value;
             if let Some(writer) = value.writer(tag) {
                 if writer.grant.is_live(now) {
-                    return false;
+                    return None;
                 }
                 writer.grant.revoke();
                 let size = value.take_writer(tag).block.size;
@@ -1017,7 +1083,7 @@ impl ResidentShard {
                 self.prune_staged_slot(id);
             }
         }
-        true
+        Some(id.filter(|&id| self.slots[id as usize].is_some()))
     }
 
     fn finish_write(
@@ -1046,14 +1112,15 @@ impl ResidentShard {
         let Access::Write(grant) = &handle.access else {
             return None;
         };
-        let slot = self.slots.get(grant.slot as usize)?.as_ref()?;
+        let id = grant.slot;
+        let slot = self.slots.get(id as usize)?.as_ref()?;
         let staged = slot.value.writer(tag)?;
         // Reused slot IDs and grants from other indexes must go through the
         // normal key check, including its Missing versus WrongState result.
-        if !Arc::ptr_eq(grant, &staged.grant) {
+        if !grant.same_generation(&staged.grant) {
             return None;
         }
-        Some(self.publish_generation(grant.slot, grant, tag, now, admit))
+        Some(self.publish_generation(id, grant, tag, now, admit))
     }
 
     fn finish_slot(
@@ -1074,7 +1141,7 @@ impl ResidentShard {
         else {
             return (Code::WrongState, None);
         };
-        if !Arc::ptr_eq(grant, &staged.grant) {
+        if !grant.same_generation(&staged.grant) {
             return (Code::WrongState, None);
         }
         self.publish_generation(id, grant, tag, now, admit)
@@ -1083,14 +1150,14 @@ impl ResidentShard {
     fn publish_generation(
         &mut self,
         id: u32,
-        grant: &WriteGrant,
+        grant: &WriteGrantRef,
         tag: &str,
         now: Instant,
         admit: bool,
     ) -> (Code, Option<u32>) {
         {
-            let mut writer = grant.state.lock().unwrap();
-            if !writer.active || now >= grant.deadline || (admit && !writer.initialized) {
+            let mut writer = grant.state().lock().unwrap();
+            if !writer.active || now >= grant.deadline() || (admit && !writer.initialized) {
                 return (Code::WrongState, None);
             }
             writer.active = false;
@@ -1293,7 +1360,7 @@ impl Index {
                 if slot
                     .value
                     .writers()
-                    .any(|staged| now >= staged.grant.deadline)
+                    .any(|staged| now >= staged.grant.deadline())
                 {
                     return None;
                 }
@@ -1408,25 +1475,24 @@ impl Index {
         }
         let first_tick = self.ticks_for_batch(end);
         for index in plan.active_shards() {
-            if plan.group(index).next().unwrap().position >= end {
+            let positions = plan.group_positions(index);
+            let hits = positions.partition_point(|&position| position < end);
+            if hits == 0 {
                 continue;
             }
             let mut shard = self.resident.shards[index].write().unwrap();
             let now = Instant::now();
-            for probe in plan
-                .group(index)
-                .rev()
-                .skip_while(|probe| probe.position >= end)
-            {
-                let id = slots[probe.position].unwrap();
-                if probe.position >= covered {
+            for &position in positions[..hits].iter().rev() {
+                let id = slots[position].unwrap();
+                if position >= covered {
                     let entry = shard.resident_mut(id);
                     entry.lock_read(now, ttl, 1);
-                    if !entry.prefetched {
-                        shard.mark_prefetched(id, now);
+                    if !entry.prefetched && entry.is_locked(now) {
+                        entry.prefetched = true;
+                        shard.prefetched.insert(id);
                     }
                 }
-                shard.record(id, first_tick + (end - probe.position - 1) as u64);
+                shard.record(id, first_tick + (end - position - 1) as u64);
             }
             shard.compact_recency();
         }
@@ -1707,16 +1773,17 @@ impl RustDramL1 {
             if let Some(blocks) = blocks {
                 let deadline = Instant::now() + self.write_ttl;
                 let writer_tag: Arc<str> = Arc::from(tag);
+                let mut grants = WriteGrantPages::new(&writer_tag, deadline, self.external);
                 for ((position, key), block) in eligible.into_iter().zip(blocks) {
                     let (index, hash) = state.resident.locate(key);
                     let shard = state.resident.shards[index].get_mut().unwrap();
+                    let existing = shard.find_slot(key, hash);
                     results[position] = shard.stage_write(
                         key,
                         hash,
                         block,
-                        &writer_tag,
-                        deadline,
-                        self.external,
+                        &mut grants,
+                        existing,
                         temporary[position],
                         None,
                     );
@@ -2458,22 +2525,23 @@ impl RustDramL1 {
             }
             let mut shard = state.resident.shards[index].write().unwrap();
             let now = Instant::now();
-            let deadline = now + self.write_ttl;
+            let mut grants = WriteGrantPages::new(&writer_tag, now + self.write_ttl, self.external);
             for probe in probes {
-                let resident = shard.find(probe.key, probe.hash);
-                if (!allow_resident && resident.is_some())
-                    || !shard.discard_expired_writer(probe.key, probe.hash, tag, now)
-                {
+                let existing = shard.find_slot(probe.key, probe.hash);
+                let resident = existing.filter(|&id| shard.slot(id).value.resident().is_some());
+                if !allow_resident && resident.is_some() {
                     continue;
                 }
+                let Some(existing) = shard.eligible_slot(existing, tag, now) else {
+                    continue;
+                };
                 let tick = base + (temporary.len() - probe.position - 1) as u64;
                 results[probe.position] = shard.stage_write(
                     probe.key,
                     probe.hash,
                     blocks.pop().unwrap(),
-                    &writer_tag,
-                    deadline,
-                    self.external,
+                    &mut grants,
+                    existing,
                     temporary[probe.position],
                     resident.is_none().then_some(tick),
                 );
