@@ -47,6 +47,8 @@ class NativeReadCapture:
 
     def match(self, batch: "ObjectKeyBatch", start_chunk: int) -> bool:
         pos = start_chunk - self.start_chunk
+        if pos == 0 and len(batch) == len(self.batch):
+            return self.batch.matches(batch)
         return 0 <= pos <= len(self.batch) - len(batch) and self.batch[
             pos : pos + len(batch)
         ].matches(batch)
@@ -60,12 +62,17 @@ class NativeReadCapture:
         if start < 0 or stop > len(self.batch):
             raise ValueError("Requested positions are outside the native read capture")
         with self._claim_lock:
-            if time.monotonic() >= self.deadline or (
-                whole and any(self._claimed[start:stop])
-            ):
+            if time.monotonic() >= self.deadline:
                 return self.batch[:0]
-            if self._claimed.find(1, start, stop) < 0:
-                selected = self.batch[start:stop]
+            already_claimed = self._claimed.find(1, start, stop) >= 0
+            if whole and already_claimed:
+                return self.batch[:0]
+            if not already_claimed:
+                selected = (
+                    self.batch
+                    if start == 0 and stop == len(self.batch)
+                    else self.batch[start:stop]
+                )
             else:
                 selected = self.batch.select(
                     [i for i in range(start, stop) if not self._claimed[i]]
