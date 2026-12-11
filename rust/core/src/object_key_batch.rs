@@ -83,6 +83,18 @@ impl ObjectKeyBatch {
         self.len as usize
     }
 
+    pub(super) fn same_view(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data)
+            && self.start == other.start
+            && self.step == other.step
+            && self.len == other.len
+            && match (&self.selection, &other.selection) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
+    }
+
     pub(super) fn keys(
         &self,
     ) -> impl ExactSizeIterator<Item = ObjectKeyRef<'_>> + DoubleEndedIterator {

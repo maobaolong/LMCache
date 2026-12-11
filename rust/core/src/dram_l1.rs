@@ -3,13 +3,14 @@
 use crate::eviction::{EvictionState, PolicyEvent, PolicyRelease};
 use crate::object_key_batch::ObjectKeyBatch;
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef};
-use hashbrown::{HashMap as NativeIndex, HashTable};
+use hashbrown::HashTable;
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use std::cmp::Reverse;
 use std::collections::{hash_map::RandomState, BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -179,6 +180,8 @@ struct WriteState {
 }
 
 struct WriteGrant {
+    slot: u32,
+    tag: Arc<str>,
     deadline: Instant,
     state: Mutex<WriteState>,
 }
@@ -360,20 +363,23 @@ impl ReadLeaseBatch {
 
 /// Own the exact staged generations until a packed transfer completes.
 #[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
-pub(super) struct WriteLeaseBatch(Vec<Option<MemoryHandle>>);
+pub(super) struct WriteLeaseBatch {
+    batch: ObjectKeyBatch,
+    handles: Vec<Option<MemoryHandle>>,
+}
 
 #[pymethods]
 impl WriteLeaseBatch {
     fn __len__(&self) -> usize {
-        self.0.len()
+        self.handles.len()
     }
 
     fn handles(&self) -> Vec<Option<MemoryHandle>> {
-        self.0.clone()
+        self.handles.clone()
     }
 
     fn used_sizes(&self) -> Vec<Option<usize>> {
-        self.0
+        self.handles
             .iter()
             .map(|lease| lease.as_ref().map(MemoryHandle::used_size))
             .collect()
@@ -451,26 +457,166 @@ const RESIDENT_SHARDS: usize = 64;
 struct ResidentSlot {
     hash: u64,
     key: ObjectKeyData,
-    value: Resident,
+    value: SlotValue,
     tick: u64,
+    staged_position: Option<NonZeroU32>,
 }
 
+enum SlotValue {
+    Empty,
+    Writer(Staged),
+    Resident(Resident),
+    Shared(Box<SharedSlot>),
+}
+
+struct SharedSlot {
+    resident: Option<Resident>,
+    writers: HashMap<Arc<str>, Staged>,
+}
+
+impl SlotValue {
+    fn resident(&self) -> Option<&Resident> {
+        match self {
+            Self::Resident(value) => Some(value),
+            Self::Shared(value) => value.resident.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn resident_mut(&mut self) -> Option<&mut Resident> {
+        match self {
+            Self::Resident(value) => Some(value),
+            Self::Shared(value) => value.resident.as_mut(),
+            _ => None,
+        }
+    }
+
+    fn writer(&self, tag: &str) -> Option<&Staged> {
+        match self {
+            Self::Writer(writer) if writer.grant.tag.as_ref() == tag => Some(writer),
+            Self::Shared(value) => value.writers.get(tag),
+            _ => None,
+        }
+    }
+
+    fn writers(&self) -> impl Iterator<Item = &Staged> {
+        let single = match self {
+            Self::Writer(writer) => Some(writer),
+            _ => None,
+        };
+        let shared = match self {
+            Self::Shared(value) => Some(value.writers.values()),
+            _ => None,
+        };
+        single.into_iter().chain(shared.into_iter().flatten())
+    }
+
+    fn stage(&mut self, writer: Staged) {
+        if matches!(self, Self::Empty) {
+            *self = Self::Writer(writer);
+            return;
+        }
+        let tag = Arc::clone(&writer.grant.tag);
+        if let Self::Shared(value) = self {
+            value.writers.insert(tag, writer);
+            return;
+        }
+        *self = match std::mem::replace(self, Self::Empty) {
+            Self::Writer(existing) => Self::Shared(Box::new(SharedSlot {
+                resident: None,
+                writers: HashMap::from([
+                    (Arc::clone(&existing.grant.tag), existing),
+                    (tag, writer),
+                ]),
+            })),
+            Self::Resident(value) => Self::Shared(Box::new(SharedSlot {
+                resident: Some(value),
+                writers: HashMap::from([(tag, writer)]),
+            })),
+            Self::Empty | Self::Shared(_) => unreachable!(),
+        };
+    }
+
+    fn has_writers(&self) -> bool {
+        matches!(self, Self::Writer(..))
+            || matches!(self, Self::Shared(shared) if !shared.writers.is_empty())
+    }
+
+    fn normalize(&mut self) {
+        if let Self::Shared(shared) = self {
+            if shared.writers.is_empty() {
+                *self = shared.resident.take().map_or(Self::Empty, Self::Resident);
+            }
+        }
+    }
+
+    fn retain_writers(&mut self, mut keep: impl FnMut(&Staged) -> bool) {
+        match self {
+            Self::Writer(writer) if !keep(writer) => *self = Self::Empty,
+            Self::Shared(shared) => shared.writers.retain(|_, writer| keep(writer)),
+            _ => {}
+        }
+        self.normalize();
+    }
+
+    fn take_writer(&mut self, tag: &str) -> Staged {
+        match self {
+            Self::Writer(..) => {
+                let Self::Writer(writer) = std::mem::replace(self, Self::Empty) else {
+                    unreachable!();
+                };
+                writer
+            }
+            Self::Shared(shared) => shared.writers.remove(tag).unwrap(),
+            _ => unreachable!(),
+        }
+    }
+
+    fn publish(&mut self, writer: Staged, now: Instant) {
+        let resident = Resident {
+            block: writer.block,
+            temporary: writer.temporary,
+            readers: 0,
+            deadline: now,
+            epoch: 0,
+            prefetched: false,
+        };
+        match self {
+            Self::Empty => *self = Self::Resident(resident),
+            Self::Shared(shared) => {
+                // The first successful writer owns the resident bytes.
+                shared.resident.get_or_insert(resident);
+                self.normalize();
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+// Keep busy shard locks from sharing a cache line on x86 and Apple Silicon.
+#[repr(align(128))]
 #[derive(Default)]
 struct ResidentShard {
     table: HashTable<u32>,
     slots: Vec<Option<ResidentSlot>>,
     vacant: Vec<u32>,
+    // Back-pointers in the slots let expiry visit only active writers.
+    staged_ids: Vec<u32>,
     prefetched: HashSet<u32>,
     recency: VecDeque<(u64, u32)>,
-    staging: NativeIndex<ObjectKeyData, StagedWriters, RandomState>,
     staging_bytes: usize,
 }
 
 impl ResidentShard {
-    fn find(&self, key: ObjectKeyRef<'_>, hash: u64) -> Option<u32> {
+    fn find_slot(&self, key: ObjectKeyRef<'_>, hash: u64) -> Option<u32> {
         self.table
             .find(hash, |&id| self.slot(id).key.as_key() == key)
             .copied()
+    }
+
+    fn find(&self, key: ObjectKeyRef<'_>, hash: u64) -> Option<u32> {
+        self.find_slot(key, hash)
+            .filter(|&id| self.slot(id).value.resident().is_some())
     }
 
     fn slot(&self, id: u32) -> &ResidentSlot {
@@ -481,22 +627,21 @@ impl ResidentShard {
         self.slots[id as usize].as_mut().unwrap()
     }
 
-    fn insert(&mut self, key: ObjectKeyData, hash: u64, value: Resident) -> u32 {
-        use hashbrown::hash_table::Entry;
-        let existing_slots = &self.slots;
-        let entry = match self.table.entry(
-            hash,
-            |&id| existing_slots[id as usize].as_ref().unwrap().key == key,
-            |&id| existing_slots[id as usize].as_ref().unwrap().hash,
-        ) {
-            Entry::Occupied(entry) => return *entry.get(),
-            Entry::Vacant(entry) => entry,
-        };
+    fn resident(&self, id: u32) -> &Resident {
+        self.slot(id).value.resident().unwrap()
+    }
+
+    fn resident_mut(&mut self, id: u32) -> &mut Resident {
+        self.slot_mut(id).value.resident_mut().unwrap()
+    }
+
+    fn insert_slot(&mut self, key: ObjectKeyData, hash: u64, value: SlotValue) -> u32 {
         let slot = Some(ResidentSlot {
             hash,
             key,
             value,
             tick: 0,
+            staged_position: None,
         });
         let id = if let Some(id) = self.vacant.pop() {
             self.slots[id as usize] = slot;
@@ -506,11 +651,13 @@ impl ResidentShard {
             self.slots.push(slot);
             id
         };
-        entry.insert(id);
+        let slots = &self.slots;
+        self.table
+            .insert_unique(hash, id, |&id| slots[id as usize].as_ref().unwrap().hash);
         id
     }
 
-    fn remove(&mut self, id: u32) -> ResidentSlot {
+    fn remove_slot(&mut self, id: u32) -> ResidentSlot {
         let hash = self.slot(id).hash;
         self.table
             .find_entry(hash, |&found| found == id)
@@ -521,8 +668,58 @@ impl ResidentShard {
         self.slots[id as usize].take().unwrap()
     }
 
+    fn remove_resident(&mut self, id: u32, keep_tick: bool) -> Resident {
+        self.prefetched.remove(&id);
+        let slot = self.slot_mut(id);
+        if let SlotValue::Shared(shared) = &mut slot.value {
+            if !keep_tick {
+                slot.tick = 0;
+            }
+            return shared.resident.take().unwrap();
+        }
+        let SlotValue::Resident(value) = self.remove_slot(id).value else {
+            unreachable!();
+        };
+        value
+    }
+
+    fn staged_slots(&self) -> impl Iterator<Item = &ResidentSlot> {
+        self.staged_ids.iter().map(|&id| self.slot(id))
+    }
+
+    fn resident_count(&self) -> usize {
+        self.table.len()
+            - self
+                .staged_slots()
+                .filter(|slot| slot.value.resident().is_none())
+                .count()
+    }
+
+    fn track_staged(&mut self, id: u32) {
+        let position = NonZeroU32::new(u32::try_from(self.staged_ids.len() + 1).unwrap());
+        self.staged_ids.push(id);
+        self.slot_mut(id).staged_position = position;
+    }
+
+    fn untrack_staged(&mut self, id: u32) {
+        let index = self.slot_mut(id).staged_position.take().unwrap().get() as usize - 1;
+        self.staged_ids.swap_remove(index);
+        if let Some(&moved) = self.staged_ids.get(index) {
+            self.slot_mut(moved).staged_position = NonZeroU32::new(index as u32 + 1);
+        }
+    }
+
+    fn prune_staged_slot(&mut self, id: u32) {
+        if !self.slot(id).value.has_writers() {
+            self.untrack_staged(id);
+            if self.slot(id).value.resident().is_none() {
+                self.remove_slot(id);
+            }
+        }
+    }
+
     fn mark_prefetched(&mut self, id: u32, now: Instant) {
-        let entry = &mut self.slot_mut(id).value;
+        let entry = self.resident_mut(id);
         if entry.is_locked(now) {
             entry.prefetched = true;
             self.prefetched.insert(id);
@@ -550,7 +747,7 @@ impl ResidentShard {
         while self.recency.front().is_some_and(|&(tick, id)| {
             self.slots[id as usize]
                 .as_ref()
-                .is_none_or(|slot| slot.tick != tick)
+                .is_none_or(|slot| slot.tick != tick || slot.value.resident().is_none())
         }) {
             self.recency.pop_front();
         }
@@ -562,7 +759,7 @@ impl ResidentShard {
             self.recency.retain(|&(tick, id)| {
                 slots[id as usize]
                     .as_ref()
-                    .is_some_and(|slot| slot.tick == tick)
+                    .is_some_and(|slot| slot.tick == tick && slot.value.resident().is_some())
             });
         }
     }
@@ -604,14 +801,22 @@ impl<'a> ShardPlan<'a> {
         })
     }
 
+    fn group_positions(&self, shard: usize) -> &[usize] {
+        &self.data.order[self.data.offsets[shard]..self.data.offsets[shard + 1]]
+    }
+
+    fn probe(&self, position: usize) -> Probe<'a> {
+        Probe {
+            position,
+            key: self.batch.get_key(position).unwrap(),
+            hash: self.data.hashes[position],
+        }
+    }
+
     fn group(&self, shard: usize) -> impl DoubleEndedIterator<Item = Probe<'a>> + '_ {
-        self.data.order[self.data.offsets[shard]..self.data.offsets[shard + 1]]
+        self.group_positions(shard)
             .iter()
-            .map(|&position| Probe {
-                position,
-                key: self.batch.get_key(position).unwrap(),
-                hash: self.data.hashes[position],
-            })
+            .map(|&position| self.probe(position))
     }
 }
 
@@ -628,12 +833,7 @@ impl Default for ResidentIndex {
         let hash = RandomState::new();
         Self {
             id: NEXT_INDEX_ID.fetch_add(1, Ordering::Relaxed),
-            shards: std::array::from_fn(|_| {
-                RwLock::new(ResidentShard {
-                    staging: NativeIndex::with_hasher(hash.clone()),
-                    ..ResidentShard::default()
-                })
-            }),
+            shards: std::array::from_fn(|_| RwLock::new(ResidentShard::default())),
             hash,
         }
     }
@@ -720,7 +920,7 @@ impl ResidentIndex {
         let (index, hash) = self.locate(*key);
         let shard = self.shards[index].get_mut().unwrap();
         let id = shard.find(*key, hash)?;
-        Some(&mut shard.slot_mut(id).value)
+        Some(shard.resident_mut(id))
     }
 
     fn remove_unlocked(
@@ -734,13 +934,12 @@ impl ResidentIndex {
         let Some(id) = shard.find(key, hash) else {
             return Ok(None);
         };
-        if !force && shard.slot(id).value.is_locked(now) {
+        if !force && shard.resident(id).is_locked(now) {
             return Err(Code::Locked);
         }
         Ok(Some(
             shard
-                .remove(id)
-                .value
+                .remove_resident(id, false)
                 .block
                 .used_size
                 .load(Ordering::Relaxed),
@@ -751,71 +950,7 @@ impl ResidentIndex {
 #[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
 pub(super) struct NativeReadDeadline(Instant);
 
-// Most keys have a single in-flight writer. Keep that writer inline and
-// allocate a tag table only when multiple generations overlap.
-#[derive(Default)]
-struct StagedWriters {
-    first: Option<(Arc<str>, Staged)>,
-    additional: HashMap<Arc<str>, Staged>,
-    tick: AtomicU64,
-}
-
-impl StagedWriters {
-    fn values(&self) -> impl Iterator<Item = &Staged> {
-        self.first
-            .iter()
-            .map(|(_, value)| value)
-            .chain(self.additional.values())
-    }
-
-    fn get(&self, tag: &str) -> Option<&Staged> {
-        if let Some((first, staged)) = &self.first {
-            if first.as_ref() == tag {
-                return Some(staged);
-            }
-        }
-        self.additional.get(tag)
-    }
-
-    fn remove(&mut self, tag: &str) -> Option<Staged> {
-        if self
-            .first
-            .as_ref()
-            .is_some_and(|(first, _)| first.as_ref() == tag)
-        {
-            return self.first.take().map(|(_, staged)| staged);
-        }
-        self.additional.remove(tag)
-    }
-
-    fn insert(&mut self, tag: Arc<str>, value: Staged) {
-        if self.first.is_none() {
-            self.first = Some((tag, value));
-        } else {
-            self.additional.insert(tag, value);
-        }
-    }
-
-    fn retain(&mut self, mut keep: impl FnMut(&Staged) -> bool) {
-        if self.first.as_ref().is_some_and(|(_, staged)| !keep(staged)) {
-            self.first = None;
-        }
-        self.additional.retain(|_, staged| keep(staged));
-    }
-
-    fn is_empty(&self) -> bool {
-        self.first.is_none() && self.additional.is_empty()
-    }
-}
-
 impl ResidentShard {
-    fn staged_writers(&self, key: ObjectKeyRef<'_>, hash: u64) -> Option<&StagedWriters> {
-        self.staging
-            .raw_entry()
-            .from_key_hashed_nocheck(hash, &key)
-            .map(|(_, writers)| writers)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn stage_write(
         &mut self,
@@ -829,35 +964,30 @@ impl ResidentShard {
         staging_tick: Option<u64>,
     ) -> Outcome {
         self.staging_bytes += block.size;
+        let id = self
+            .find_slot(key, hash)
+            .unwrap_or_else(|| self.insert_slot(key.into_owned(), hash, SlotValue::Empty));
         let grant = Arc::new(WriteGrant {
+            slot: id,
+            tag: Arc::clone(tag),
             deadline,
             state: Mutex::new(WriteState {
                 active: true,
                 initialized,
             }),
         });
-        let writers = self
-            .staging
-            .raw_entry_mut()
-            .from_key_hashed_nocheck(hash, &key);
-        let writers = match writers {
-            hashbrown::hash_map::RawEntryMut::Occupied(row) => row.into_mut(),
-            hashbrown::hash_map::RawEntryMut::Vacant(row) => {
-                row.insert_hashed_nocheck(hash, key.into_owned(), StagedWriters::default())
-                    .1
-            }
-        };
-        if let Some(tick) = staging_tick {
-            *writers.tick.get_mut() = (*writers.tick.get_mut()).max(tick);
+        self.slot_mut(id).value.stage(Staged {
+            block: Arc::clone(&block),
+            grant: Arc::clone(&grant),
+            temporary,
+        });
+        if self.slot(id).staged_position.is_none() {
+            self.track_staged(id);
         }
-        writers.insert(
-            Arc::clone(tag),
-            Staged {
-                block: Arc::clone(&block),
-                grant: Arc::clone(&grant),
-                temporary,
-            },
-        );
+        if let Some(tick) = staging_tick {
+            let slot = self.slot_mut(id);
+            slot.tick = slot.tick.max(tick);
+        }
         (
             Code::Success as u32,
             Some(MemoryHandle {
@@ -874,22 +1004,17 @@ impl ResidentShard {
         tag: &str,
         now: Instant,
     ) -> bool {
-        if let hashbrown::hash_map::RawEntryMut::Occupied(mut row) = self
-            .staging
-            .raw_entry_mut()
-            .from_key_hashed_nocheck(hash, &key)
-        {
-            let writers = row.get_mut();
-            if let Some(staged) = writers.get(tag) {
-                if staged.grant.is_live(now) {
+        if let Some(id) = self.find_slot(key, hash) {
+            let value = &mut self.slot_mut(id).value;
+            if let Some(writer) = value.writer(tag) {
+                if writer.grant.is_live(now) {
                     return false;
                 }
-                staged.grant.revoke();
-                self.staging_bytes -= staged.block.size;
-                writers.remove(tag);
-            }
-            if writers.is_empty() {
-                row.remove();
+                writer.grant.revoke();
+                let size = value.take_writer(tag).block.size;
+                value.normalize();
+                self.staging_bytes -= size;
+                self.prune_staged_slot(id);
             }
         }
         true
@@ -904,15 +1029,42 @@ impl ResidentShard {
         now: Instant,
         admit: bool,
     ) -> (Code, Option<u32>) {
-        let hashbrown::hash_map::RawEntryMut::Occupied(mut row) = self
-            .staging
-            .raw_entry_mut()
-            .from_key_hashed_nocheck(hash, &key)
-        else {
+        let Some(id) = self.find_slot(key, hash) else {
             return (Code::Missing, None);
         };
-        let writers = row.get_mut();
-        let Some(staged) = writers.get(tag) else {
+        self.finish_slot(id, handle, tag, now, admit)
+    }
+
+    fn finish_reserved_slot(
+        &mut self,
+        handle: Option<&MemoryHandle>,
+        tag: &str,
+        now: Instant,
+        admit: bool,
+    ) -> Option<(Code, Option<u32>)> {
+        let handle = handle?;
+        let Access::Write(grant) = &handle.access else {
+            return None;
+        };
+        let slot = self.slots.get(grant.slot as usize)?.as_ref()?;
+        let staged = slot.value.writer(tag)?;
+        // Reused slot IDs and grants from other indexes must go through the
+        // normal key check, including its Missing versus WrongState result.
+        if !Arc::ptr_eq(grant, &staged.grant) {
+            return None;
+        }
+        Some(self.publish_generation(grant.slot, grant, tag, now, admit))
+    }
+
+    fn finish_slot(
+        &mut self,
+        id: u32,
+        handle: Option<&MemoryHandle>,
+        tag: &str,
+        now: Instant,
+        admit: bool,
+    ) -> (Code, Option<u32>) {
+        let Some(staged) = self.slot(id).value.writer(tag) else {
             return (Code::Missing, None);
         };
         let Some(MemoryHandle {
@@ -925,6 +1077,17 @@ impl ResidentShard {
         if !Arc::ptr_eq(grant, &staged.grant) {
             return (Code::WrongState, None);
         }
+        self.publish_generation(id, grant, tag, now, admit)
+    }
+
+    fn publish_generation(
+        &mut self,
+        id: u32,
+        grant: &WriteGrant,
+        tag: &str,
+        now: Instant,
+        admit: bool,
+    ) -> (Code, Option<u32>) {
         {
             let mut writer = grant.state.lock().unwrap();
             if !writer.active || now >= grant.deadline || (admit && !writer.initialized) {
@@ -932,31 +1095,22 @@ impl ResidentShard {
             }
             writer.active = false;
         }
-        let staged = writers.remove(tag).unwrap();
-        self.staging_bytes -= staged.block.size;
-        let owned_key = if writers.is_empty() {
-            Some(row.remove_entry().0)
-        } else {
-            if admit {
-                *writers.tick.get_mut() = 0;
+        let value = &mut self.slot_mut(id).value;
+        let was_resident = value.resident().is_some();
+        let staged = value.take_writer(tag);
+        let size = staged.block.size;
+        if admit {
+            value.publish(staged, now);
+            if !was_resident {
+                // Discard the staging tick before recording the commit tick.
+                self.slot_mut(id).tick = 0;
             }
-            None
-        };
-        let id = admit.then(|| {
-            self.insert(
-                owned_key.unwrap_or_else(|| key.into_owned()),
-                hash,
-                Resident {
-                    block: staged.block,
-                    temporary: staged.temporary,
-                    readers: 0,
-                    deadline: now,
-                    epoch: 0,
-                    prefetched: false,
-                },
-            )
-        });
-        (Code::Success, id)
+        } else {
+            value.normalize();
+        }
+        self.staging_bytes -= size;
+        self.prune_staged_slot(id);
+        (Code::Success, admit.then_some(id))
     }
 }
 
@@ -976,7 +1130,7 @@ struct Index {
 impl Drop for Index {
     fn drop(&mut self) {
         for shard in self.resident.shards_mut() {
-            for staged in shard.staging.values().flat_map(StagedWriters::values) {
+            for staged in shard.staged_slots().flat_map(|slot| slot.value.writers()) {
                 staged.grant.revoke();
             }
         }
@@ -1007,11 +1161,13 @@ impl Index {
             tick += 1;
             let (index, hash) = self.resident.locate(key);
             let shard = self.resident.shards[index].get_mut().unwrap();
-            if let Some(id) = shard.find(key, hash) {
-                shard.record(id, tick);
-                shard.compact_recency();
-            } else if let Some(writers) = shard.staging.get_mut(&key) {
-                *writers.tick.get_mut() = tick;
+            if let Some(id) = shard.find_slot(key, hash) {
+                if shard.slot(id).value.resident().is_some() {
+                    shard.record(id, tick);
+                    shard.compact_recency();
+                } else {
+                    shard.slot_mut(id).tick = tick;
+                }
             }
         }
         *self.ticks.get_mut() = tick;
@@ -1023,7 +1179,7 @@ impl Index {
         count_override: Option<usize>,
         now: Instant,
     ) -> Vec<EvictionCandidate> {
-        // Staging-only entries lack a resident slot and retain their own tick.
+        // Staging-only entries carry a tick but have no resident recency record.
         let mut streams = self.resident.shards.each_mut().map(|lock| {
             let shard = lock.get_mut().unwrap();
             shard.compact_recency();
@@ -1033,19 +1189,22 @@ impl Index {
         let mut staged_count = 0;
         let mut staged_candidates = Vec::new();
         for (index, shard) in streams.iter().enumerate() {
-            for (key, writers) in &shard.staging {
-                let tick = writers.tick.load(Ordering::Relaxed);
-                if tick != 0 {
+            for slot in shard.staged_slots() {
+                if slot.value.resident().is_none() && slot.tick != 0 {
                     staged_count += 1;
-                    if writers.values().any(|entry| !entry.grant.is_live(now)) {
-                        staged_candidates.push((tick, index, key.as_key().into_owned()));
+                    if slot.value.writers().any(|entry| !entry.grant.is_live(now)) {
+                        staged_candidates.push((slot.tick, index, slot.key.as_key().into_owned()));
                     }
                 }
             }
         }
         staged_candidates.sort_unstable_by_key(|&(tick, _, _)| tick);
         let mut staged_candidates = staged_candidates.into_iter().peekable();
-        let count = staged_count + streams.iter().map(|shard| shard.table.len()).sum::<usize>();
+        let count = staged_count
+            + streams
+                .iter()
+                .map(|shard| shard.resident_count())
+                .sum::<usize>();
         let target = count_override.unwrap_or_else(|| ((count as f64 * ratio) as usize).max(1));
         let mut heap = BinaryHeap::new();
         let mut offsets = [0; RESIDENT_SHARDS];
@@ -1054,13 +1213,10 @@ impl Index {
                 *offset += 1;
                 if shard.slots[id as usize].as_ref().is_some_and(|slot| {
                     slot.tick == tick
-                        && (!slot.value.is_locked(now)
-                            || shard
-                                .staging
-                                .get(&slot.key.as_key())
-                                .is_some_and(|writers| {
-                                    writers.values().any(|entry| !entry.grant.is_live(now))
-                                }))
+                        && slot.value.resident().is_some_and(|value| {
+                            !value.is_locked(now)
+                                || slot.value.writers().any(|entry| !entry.grant.is_live(now))
+                        })
                 }) {
                     return Some((tick, id));
                 }
@@ -1106,16 +1262,15 @@ impl Index {
             EvictionCandidate::Staged(key) => self.evict(key.as_key(), now),
             EvictionCandidate::Resident { shard, id } => {
                 let resident = self.resident.shards[shard].get_mut().unwrap();
-                if !resident.staging.is_empty()
-                    && resident
-                        .staging
-                        .contains_key(&resident.slot(id).key.as_key())
-                {
+                if resident.slot(id).staged_position.is_some() {
                     let key = resident.slot(id).key.as_key().into_owned();
                     return self.evict(key.as_key(), now);
                 }
-                let slot = resident.remove(id);
-                let size = slot.value.block.used_size.load(Ordering::Relaxed);
+                let slot = resident.remove_slot(id);
+                let SlotValue::Resident(value) = slot.value else {
+                    unreachable!()
+                };
+                let size = value.block.used_size.load(Ordering::Relaxed);
                 Some((ObjectKeyIdentity::from_data(slot.key), true, Some(size)))
             }
         }
@@ -1134,11 +1289,15 @@ impl Index {
         for lock in &self.resident.shards {
             let shard = lock.read().unwrap();
             count += shard.table.len();
-            for writers in shard.staging.values() {
-                if writers.values().any(|staged| now >= staged.grant.deadline) {
+            for slot in shard.staged_slots() {
+                if slot
+                    .value
+                    .writers()
+                    .any(|staged| now >= staged.grant.deadline)
+                {
                     return None;
                 }
-                count += usize::from(writers.tick.load(Ordering::Relaxed) != 0);
+                count -= usize::from(slot.tick == 0 && slot.value.resident().is_none());
             }
         }
         let target = count_override.unwrap_or_else(|| ((count as f64 * ratio) as usize).max(1));
@@ -1158,9 +1317,11 @@ impl Index {
                         continue;
                     };
                     if slot.tick != tick
-                        || slot.value.is_locked(now)
-                        || (!shard.staging.is_empty()
-                            && shard.staging.contains_key(&slot.key.as_key()))
+                        || slot.staged_position.is_some()
+                        || slot
+                            .value
+                            .resident()
+                            .is_none_or(|entry| entry.is_locked(now))
                     {
                         continue;
                     }
@@ -1187,11 +1348,16 @@ impl Index {
                 for &(tick, _, id) in group {
                     if shard.slots[id as usize].as_ref().is_some_and(|slot| {
                         slot.tick == tick
-                            && !slot.value.is_locked(now)
-                            && (shard.staging.is_empty()
-                                || !shard.staging.contains_key(&slot.key.as_key()))
+                            && slot.staged_position.is_none()
+                            && slot
+                                .value
+                                .resident()
+                                .is_some_and(|entry| !entry.is_locked(now))
                     }) {
-                        let ResidentSlot { key, value, .. } = shard.remove(id);
+                        let ResidentSlot { key, value, .. } = shard.remove_slot(id);
+                        let SlotValue::Resident(value) = value else {
+                            unreachable!()
+                        };
                         let size = value.block.used_size.load(Ordering::Relaxed);
                         blocks.push(value.block);
                         evicted.push((tick, (ObjectKeyIdentity::from_data(key), true, Some(size))));
@@ -1225,8 +1391,11 @@ impl Index {
                 if probe.position >= end {
                     break;
                 }
-                if let Some(id) = shard.find(probe.key, probe.hash) {
-                    if shard.slot(id).value.temporary {
+                let resident = shard
+                    .find_slot(probe.key, probe.hash)
+                    .and_then(|id| shard.slot(id).value.resident().map(|entry| (id, entry)));
+                if let Some((id, entry)) = resident {
+                    if entry.temporary {
                         return None;
                     }
                     slots[probe.position] = Some(id);
@@ -1251,7 +1420,7 @@ impl Index {
             {
                 let id = slots[probe.position].unwrap();
                 if probe.position >= covered {
-                    let entry = &mut shard.slot_mut(id).value;
+                    let entry = shard.resident_mut(id);
                     entry.lock_read(now, ttl, 1);
                     if !entry.prefetched {
                         shard.mark_prefetched(id, now);
@@ -1275,10 +1444,13 @@ impl Index {
                 .skip_while(|probe| probe.position >= end)
             {
                 let tick = first_tick + (end - probe.position - 1) as u64;
-                if let Some(id) = shard.find(probe.key, probe.hash) {
-                    shard.record(id, tick);
-                } else if let Some(writers) = shard.staging.get(&probe.key) {
-                    writers.tick.fetch_max(tick, Ordering::Relaxed);
+                if let Some(id) = shard.find_slot(probe.key, probe.hash) {
+                    if shard.slot(id).value.resident().is_some() {
+                        shard.record(id, tick);
+                    } else {
+                        let slot = shard.slot_mut(id);
+                        slot.tick = slot.tick.max(tick);
+                    }
                 }
             }
             shard.compact_recency();
@@ -1288,7 +1460,7 @@ impl Index {
     fn forget_absent_key(&mut self, key: ObjectKeyRef<'_>) {
         let (index, hash) = self.resident.locate(key);
         let shard = self.resident.shards[index].get_mut().unwrap();
-        if !shard.staging.contains_key(&key) && shard.find(key, hash).is_none() {
+        if shard.find_slot(key, hash).is_none() {
             if let Some(policy) = self.eviction.get_mut().unwrap().as_mut() {
                 policy.remove(key);
             }
@@ -1298,13 +1470,11 @@ impl Index {
     fn is_evictable(&self, key: ObjectKeyRef<'_>, now: Instant) -> bool {
         let (shard, hash) = self.resident.locate(key);
         let resident = self.resident.shards[shard].read().unwrap();
-        resident
-            .find(key, hash)
-            .is_some_and(|id| !resident.slot(id).value.is_locked(now))
-            || resident
-                .staging
-                .get(&key)
-                .is_some_and(|writers| writers.values().any(|entry| !entry.grant.is_live(now)))
+        resident.find_slot(key, hash).is_some_and(|id| {
+            let value = &resident.slot(id).value;
+            value.resident().is_some_and(|entry| !entry.is_locked(now))
+                || value.writers().any(|entry| !entry.grant.is_live(now))
+        })
     }
 
     fn evict(&mut self, key: ObjectKeyRef<'_>, now: Instant) -> Option<PolicyRelease> {
@@ -1362,41 +1532,35 @@ impl Index {
         force: bool,
         clear: bool,
     ) -> (Code, Option<usize>) {
-        let (index, _) = self.resident.locate(key);
+        let (index, hash) = self.resident.locate(key);
         let shard = self.resident.shards[index].get_mut().unwrap();
-        let mut removed = false;
-        if let Some(writers) = shard.staging.get_mut(&key) {
-            writers.retain(|staged| {
+        let Some(id) = shard.find_slot(key, hash) else {
+            return (Code::Missing, None);
+        };
+        let mut freed = 0;
+        if shard.slot(id).staged_position.is_some() {
+            let value = &mut shard.slot_mut(id).value;
+            value.retain_writers(|staged| {
                 if !force && staged.grant.is_live(now) {
                     return true;
                 }
                 staged.grant.revoke();
-                shard.staging_bytes -= staged.block.size;
-                removed = true;
+                freed += staged.block.size;
                 false
             });
-            if writers.is_empty() {
-                shard.staging.remove(&key);
-            } else if !clear {
+            let has_writers = value.has_writers();
+            shard.staging_bytes -= freed;
+            if has_writers && !clear {
                 return (Code::Locked, None);
             }
+            shard.prune_staged_slot(id);
         }
         let size = match self.resident.remove_unlocked(key, now, force) {
             Ok(size) => size,
             Err(code) => return (code, None),
         };
-        if removed || size.is_some() {
-            // A successful removal leaves no resident to check again.
-            if !self.resident.shards[index]
-                .get_mut()
-                .unwrap()
-                .staging
-                .contains_key(&key)
-            {
-                if let Some(policy) = self.eviction.get_mut().unwrap().as_mut() {
-                    policy.remove(key);
-                }
-            }
+        if freed != 0 || size.is_some() {
+            self.forget_absent_key(key);
             (Code::Success, size)
         } else {
             (Code::Missing, None)
@@ -1590,7 +1754,10 @@ impl RustDramL1 {
             false,
             Some(layout),
         )
-        .map(|outcomes| WriteLeaseBatch(outcomes.into_iter().map(|(_, lease)| lease).collect()))
+        .map(|outcomes| WriteLeaseBatch {
+            batch: batch.clone(),
+            handles: outcomes.into_iter().map(|(_, lease)| lease).collect(),
+        })
     }
 
     fn finish_write_leases(
@@ -1601,10 +1768,18 @@ impl RustDramL1 {
         tag: &str,
         admit: bool,
     ) -> PyResult<Py<PyBytes>> {
-        if batch.len() != leases.0.len() {
+        if batch.len() != leases.handles.len() {
             return Err(PyValueError::new_err("one handle per key required"));
         }
-        let codes = self.complete_write_leases(py, batch, &leases.0, tag, admit);
+        // A slot hint can skip key resolution only for the reserved key view.
+        let codes = self.complete_write_leases(
+            py,
+            batch,
+            &leases.handles,
+            tag,
+            admit,
+            batch.same_view(&leases.batch),
+        );
         Ok(PyBytes::new(py, &codes).unbind())
     }
 
@@ -1654,7 +1829,7 @@ impl RustDramL1 {
                         );
                         results[probe.position] = if let Some(id) = id {
                             touches.push((id, base + (len - probe.position - 1) as u64));
-                            let resident = &mut shard.slot_mut(id).value;
+                            let resident = shard.resident_mut(id);
                             resident.lock_read(now, self.read_ttl, count);
                             (code as u32, Some(resident.read_handle(count)))
                         } else {
@@ -1745,7 +1920,7 @@ impl RustDramL1 {
                     break;
                 };
                 let now = Instant::now();
-                let entry = &mut shard.slot_mut(id).value;
+                let entry = shard.resident_mut(id);
                 entry.lock_read(now, self.read_ttl, 1);
                 if !entry.prefetched {
                     shard.mark_prefetched(id, now);
@@ -1845,8 +2020,8 @@ impl RustDramL1 {
                     return None;
                 }
                 for probe in plan.group(index) {
-                    let id = shard.find(probe.key, probe.hash)?;
-                    let entry = &shard.slot(id).value;
+                    let id = shard.find_slot(probe.key, probe.hash)?;
+                    let entry = shard.slot(id).value.resident()?;
                     if !entry.is_locked(now) {
                         return None;
                     }
@@ -1926,8 +2101,9 @@ impl RustDramL1 {
                         .slots
                         .iter()
                         .flatten()
+                        .filter(|slot| slot.value.resident().is_some())
+                        .chain(shard.staged_slots())
                         .map(|slot| &slot.key)
-                        .chain(shard.staging.keys())
                 })
                 .map(|key| ObjectKeyIdentity::from_data(key.as_key().into_owned()))
                 .collect()
@@ -2074,7 +2250,12 @@ impl RustDramL1 {
             for shard in state.resident.shards_mut() {
                 let slots = &mut shard.slots;
                 shard.prefetched.retain(|&id| {
-                    let entry = &mut slots[id as usize].as_mut().unwrap().value;
+                    let entry = slots[id as usize]
+                        .as_mut()
+                        .unwrap()
+                        .value
+                        .resident_mut()
+                        .unwrap();
                     if entry.is_locked(now) {
                         bytes += entry.block.used_size.load(Ordering::Relaxed);
                         true
@@ -2100,13 +2281,18 @@ impl RustDramL1 {
             let mut staging_bytes = 0;
             for shard in state.resident.shards_mut() {
                 staging_bytes += shard.staging_bytes;
-                for staged in shard.staging.values().flat_map(StagedWriters::values) {
+                for staged in shard.staged_slots().flat_map(|slot| slot.value.writers()) {
                     staging_count += 1;
                     write_locked += usize::from(staged.grant.is_live(now));
                     temporary += usize::from(staged.temporary);
                 }
-                resident_count += shard.table.len();
-                for entry in shard.slots.iter().flatten().map(|slot| &slot.value) {
+                resident_count += shard.resident_count();
+                for entry in shard
+                    .slots
+                    .iter()
+                    .flatten()
+                    .filter_map(|slot| slot.value.resident())
+                {
                     read_locked += usize::from(entry.is_locked(now));
                     temporary += usize::from(entry.temporary);
                 }
@@ -2152,10 +2338,7 @@ impl RustDramL1 {
                     if matches!(code, Code::Success) && entry.temporary && entry.readers == 0 {
                         let (index, hash) = state.resident.locate(key);
                         let shard = state.resident.shards[index].get_mut().unwrap();
-                        let slot = shard.remove(shard.find(key, hash).unwrap());
-                        if let Some(writers) = shard.staging.get_mut(&key) {
-                            *writers.tick.get_mut() = slot.tick;
-                        }
+                        shard.remove_resident(shard.find(key, hash).unwrap(), true);
                         state.forget_absent_key(key);
                     }
                     code as u32
@@ -2244,11 +2427,13 @@ impl RustDramL1 {
                 if seen
                     .find(probe.hash, |key: &Probe<'_>| key.key == probe.key)
                     .is_some()
-                    || (!allow_resident && shard.find(probe.key, probe.hash).is_some())
-                    || shard
-                        .staged_writers(probe.key, probe.hash)
-                        .and_then(|writers| writers.get(tag))
-                        .is_some_and(|staged| staged.grant.is_live(now))
+                    || shard.find_slot(probe.key, probe.hash).is_some_and(|id| {
+                        let value = &shard.slot(id).value;
+                        (!allow_resident && value.resident().is_some())
+                            || value
+                                .writer(tag)
+                                .is_some_and(|staged| staged.grant.is_live(now))
+                    })
                 {
                     continue;
                 }
@@ -2327,11 +2512,14 @@ impl RustDramL1 {
                     continue;
                 }
                 for probe in plan.group(index) {
-                    let Some(id) = shard.find(probe.key, probe.hash) else {
+                    let Some(id) = shard.find_slot(probe.key, probe.hash) else {
                         result[probe.position].0 = Code::Missing as u32;
                         continue;
                     };
-                    let entry = &mut shard.slot_mut(id).value;
+                    let Some(entry) = shard.slot_mut(id).value.resident_mut() else {
+                        result[probe.position].0 = Code::Missing as u32;
+                        continue;
+                    };
                     if !entry.is_locked(now) {
                         continue;
                     }
@@ -2340,10 +2528,9 @@ impl RustDramL1 {
                     let removed = (unlocked && entry.temporary)
                         .then(|| entry.block.used_size.load(Ordering::Relaxed));
                     if removed.is_some() {
-                        let slot = shard.remove(id);
-                        if let Some(writers) = shard.staging.get(&probe.key) {
-                            writers.tick.fetch_max(slot.tick, Ordering::Relaxed);
-                        } else {
+                        let has_writers = shard.slot(id).staged_position.is_some();
+                        shard.remove_resident(id, true);
+                        if !has_writers {
                             removed_keys.push(probe.key);
                         }
                     } else if unlocked && entry.prefetched {
@@ -2403,12 +2590,13 @@ impl RustDramL1 {
     ) -> PyResult<Vec<u32>> {
         let handles = owned_handles(batch, handles)?;
         Ok(self
-            .complete_write_leases(py, batch, &handles, tag, admit)
+            .complete_write_leases(py, batch, &handles, tag, admit, false)
             .into_iter()
             .map(u32::from)
             .collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn complete_write_leases(
         &self,
         py: Python<'_>,
@@ -2416,6 +2604,7 @@ impl RustDramL1 {
         handles: &[Option<MemoryHandle>],
         tag: &str,
         admit: bool,
+        same_view: bool,
     ) -> Vec<u8> {
         py.detach(|| {
             let state = self.state.read().unwrap();
@@ -2428,18 +2617,20 @@ impl RustDramL1 {
                 for index in plan.active_shards() {
                     let mut shard = state.resident.shards[index].write().unwrap();
                     let now = Instant::now();
-                    for probe in plan.group(index) {
-                        let (code, id) = shard.finish_write(
-                            probe.key,
-                            probe.hash,
-                            handles[probe.position].as_ref(),
-                            tag,
-                            now,
-                            admit,
-                        );
-                        results[probe.position] = code as u8;
+                    for &position in plan.group_positions(index) {
+                        let handle = handles[position].as_ref();
+                        let direct = if same_view {
+                            shard.finish_reserved_slot(handle, tag, now, admit)
+                        } else {
+                            None
+                        };
+                        let (code, id) = direct.unwrap_or_else(|| {
+                            let probe = plan.probe(position);
+                            shard.finish_write(probe.key, probe.hash, handle, tag, now, admit)
+                        });
+                        results[position] = code as u8;
                         if let Some(id) = id {
-                            touches.push((id, base + (len - probe.position - 1) as u64));
+                            touches.push((id, base + (len - position - 1) as u64));
                         }
                     }
                     // Forward completion preserves duplicate-key outcomes;

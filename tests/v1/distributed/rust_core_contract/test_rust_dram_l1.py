@@ -55,6 +55,29 @@ def test_retained_handle_prevents_reuse_after_delete() -> None:
 
 
 @pytest.mark.parametrize("eviction", ["python", "rust"])
+def test_temporary_reader_releases_resident_while_another_writer_is_staged(
+    eviction: str,
+) -> None:
+    l1 = native.RustDramL1(16, alignment=8, eviction=eviction)
+    batch = native.ObjectKeyBatch([b"a"], [0], "model")
+    _, old = l1.reserve_write(batch, 3, [True], "first")[0]
+    old.write(b"old")
+    assert l1.finish_write(batch, [old], "first") == [L1Error.SUCCESS.value]
+    _, reader = l1.reserve_read(batch)[0]
+    _, new = l1.reserve_write(batch, 3, [False], "second", allow_resident=True)[0]
+    new.write(b"new")
+
+    assert l1.finish_read(batch, [reader]) == [L1Error.SUCCESS.value]
+    assert l1.residents(batch) == [None]
+    assert l1.staging_bytes() == 3
+    assert l1.finish_write(batch, [old], "second") == [L1Error.KEY_IN_WRONG_STATE.value]
+    assert l1.finish_write(batch, [new], "second") == [L1Error.SUCCESS.value]
+    assert l1.staging_bytes() == 0
+    assert l1.reserve_read(batch)[0][1].read() == b"new"
+    assert reader.read() == b"old"
+
+
+@pytest.mark.parametrize("eviction", ["python", "rust"])
 def test_write_expiry_cannot_publish_a_new_generation(eviction: str) -> None:
     l1 = native.RustDramL1(16, alignment=8, write_ttl_ms=50, eviction=eviction)
     batch = native.ObjectKeyBatch([b"a"], [0], "model")
@@ -176,6 +199,22 @@ def test_packed_regions_and_completion_support_batch_views_across_indexes() -> N
         assert list(zip(*columns, strict=False)) == read.host_regions(offset)
         assert read.total_used_size() == 16
         assert l1.finish_read_arrays(view, 1)[0] == [L1Error.SUCCESS.value] * 2
+
+
+def test_packed_completion_rejects_reordered_keys_and_reused_slots() -> None:
+    l1 = native.RustDramL1(32, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    layout = object()
+    writers = l1.reserve_write_leases(batch, 8, "owner", layout)
+    wrong_state = bytes([L1Error.KEY_IN_WRONG_STATE.value] * 2)
+    success = bytes([L1Error.SUCCESS.value] * 2)
+
+    assert l1.finish_write_leases(batch[::-1], writers, "owner", True) == wrong_state
+    assert l1.finish_write_leases(batch, writers, "owner", False) == success
+    replacement = l1.reserve_write_leases(batch, 8, "owner", layout)
+    assert l1.finish_write_leases(batch, writers, "owner", True) == wrong_state
+    assert l1.residents(batch) == [None, None]
+    assert l1.finish_write_leases(batch, replacement, "owner", True) == success
 
 
 def test_owner_drop_revokes_outstanding_write_grants() -> None:
