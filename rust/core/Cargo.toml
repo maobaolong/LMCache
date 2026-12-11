@@ -12,7 +12,7 @@ name = "lmcache_rust_core"
 crate-type = ["cdylib"]
 
 [dependencies]
-hashbrown = { version = "0.15", default-features = false, features = ["equivalent"] }
+hashbrown = { version = "0.15", default-features = false, features = ["equivalent", "raw-entry"] }
 num-bigint = "0.4"
 libc = "0.2"
 # CUDA release wheels include free-threaded CPython 3.14 (cp314t).

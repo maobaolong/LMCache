@@ -32,6 +32,7 @@ pytest.importorskip("lmcache.cuda_ops", reason="Requires lmcache.cuda_ops")
 from lmcache.v1.common.kv_format.types import LayoutHints  # noqa: E402
 from lmcache.v1.distributed.config import (  # noqa: E402
     DRAML1ManagerConfig,
+    EvictionConfig,
     L1MemoryManagerConfig,
 )
 from lmcache.v1.distributed.l1_manager.rust_dram import RustDramL1Manager  # noqa: E402
@@ -416,9 +417,10 @@ def test_rust_dram_batch_uses_direct_copy(allocator: LazyMemoryAllocator) -> Non
     ctx, _ = _make_context("nhd_16")
     l1 = RustDramL1Manager(
         DRAML1ManagerConfig(
-            L1MemoryManagerConfig(size_in_bytes=128 << 20, use_lazy=False),
+            L1MemoryManagerConfig(size_in_bytes=128 << 20, use_lazy=False, shm_name=""),
             implementation="rust",
             eviction_implementation="rust",
+            eviction=EvictionConfig("LRU"),
         )
     )
     count = 3

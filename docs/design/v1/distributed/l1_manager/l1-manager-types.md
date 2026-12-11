@@ -194,3 +194,24 @@ Both modes report completed deletions through the existing L1 observer and
 metrics path. Memory views keep their existing leases, including after a
 successful discard. L2 eviction and the store and prefetch policy paths
 continue through their existing interfaces.
+
+### Packed Rust DRAM reads
+
+The resident index has 64 shards. Packed reads share the registry lock
+and hold at most one resident shard lock at a time. Lookup takes read
+locks in request order and stops at the first miss. Readout and release
+also preserve request order. Staging, allocation, maintenance and
+eviction retain the exclusive registry lock.
+
+Lock the registry before a resident shard. A packed request releases
+its shard lock before entering the eviction policy. Recency stays in
+one total order, with earlier positions in a batch touched last so that
+eviction favors trailing chunks. Queued observers continue to receive
+movement and version events in policy order.
+
+The lookup creates a deadline before taking read locks. In Rust,
+readout and release recheck it while holding each shard lock. A delayed
+release must leave renewed read locks untouched. The MP session still
+claims each position once. Direct transfers retain the batch's memory
+handles through stream completion, including when the index's read
+locks expire first.

@@ -27,7 +27,7 @@ from lmcache.v1.distributed.api import ObjectKey
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.distributed._rust_core import ObjectKeyBatch
+    from lmcache.v1.distributed._rust_core import NativeReadDeadline, ObjectKeyBatch
     from lmcache.v1.distributed.l1_manager.rust_dram import RustDramL1Manager
 
 
@@ -38,6 +38,7 @@ class NativeReadCapture:
     start_chunk: int
     lookup_key: IPCCacheServerKey
     deadline: float
+    native_deadline: "NativeReadDeadline"
     _claimed: bytearray = field(init=False, repr=False)
     _claim_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -73,7 +74,7 @@ class NativeReadCapture:
             return selected
 
     def finish(self, batch: "ObjectKeyBatch") -> None:
-        self.owner.finish_native_read(batch, self.deadline)
+        self.owner.finish_native_read(batch, self.deadline, self.native_deadline)
 
 
 logger = init_logger(__name__)

@@ -217,3 +217,19 @@ def test_native_lookup_retains_and_touches_only_the_prefix() -> None:
         b"b",
         b"a",
     ]
+
+
+def test_expired_native_release_cannot_consume_renewed_reads() -> None:
+    l1 = native.RustDramL1(64, alignment=8, external=True, read_ttl_ms=100)
+    keys = native.ObjectKeyBatch([b"a", b"z"], [0], "model")
+    reservations = l1.reserve_write(keys, 1, [False] * 2, layout=object())
+    l1.finish_write(keys, [handle for _, handle in reservations])
+    first = l1.new_read_deadline()
+    assert l1.lookup_prefix(keys, 0) == 2
+    time.sleep(0.12)
+    second = l1.new_read_deadline()
+    assert l1.lookup_prefix(keys, 0) == 2
+    l1.finish_read_arrays(keys, 1, first)
+    assert l1.read_locked_leases(keys, second) is not None
+    l1.finish_read_arrays(keys, 1, second)
+    assert l1.read_locked_leases(keys, second) is None

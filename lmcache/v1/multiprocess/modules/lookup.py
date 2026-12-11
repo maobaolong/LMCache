@@ -544,6 +544,7 @@ class LookupModule(DiscoverableModule):
             )
             if not batch.has_duplicates():
                 now = time.monotonic()
+                native_deadline = native_owner.new_native_read_deadline()
                 found = native_owner.lookup_native_prefix(batch, start_chunk)
                 self._register_prefetch_job(
                     _PrefetchJob(
@@ -569,6 +570,7 @@ class LookupModule(DiscoverableModule):
                             start_chunk,
                             key,
                             now + native_owner.config.read_ttl_seconds,
+                            native_deadline,
                         ),
                     )
                 )

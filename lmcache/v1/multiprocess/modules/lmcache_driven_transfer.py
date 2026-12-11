@@ -1568,10 +1568,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     if obj_group_id in skipped_groups:
                         continue
                     skip = group_skips[obj_group_id]
+                    window_objs: Sequence[MemoryObj | None] | None
                     if native_batch is not None and capture is not None:
                         native_buffers = (
                             capture.owner.read_native_batch(
-                                native_release, capture.deadline
+                                native_release,
+                                capture.deadline,
+                                capture.native_deadline,
                             )
                             if native_release is not None and len(native_release)
                             else None

@@ -59,7 +59,11 @@ from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.distributed._rust_core import MemoryHandle, ObjectKeyBatch
+    from lmcache.v1.distributed._rust_core import (
+        MemoryHandle,
+        NativeReadDeadline,
+        ObjectKeyBatch,
+    )
 
 _READ_ERRORS = {error.value: error for error in L1Error}
 _READ_SUCCESS = L1Error.SUCCESS.value
@@ -501,7 +505,10 @@ class RustDramL1Manager(
             )
         )
 
-    @l1_mgr_synchronized
+    def new_native_read_deadline(self) -> "NativeReadDeadline":
+        """Capture the deadline before a packed lookup acquires any read locks."""
+        return self._core.new_read_deadline()
+
     def lookup_native_prefix(self, batch: "ObjectKeyBatch", covered: int) -> int:
         """Retain the contiguous prefix past the engine-covered chunks."""
         return self._core.lookup_prefix(batch, covered)
@@ -514,45 +521,52 @@ class RustDramL1Manager(
     def touch_native_batch(self, batch: "ObjectKeyBatch") -> None:
         self._touch_native_batch(batch)
 
-    @l1_mgr_synchronized
     def read_native_batch(
-        self, batch: "ObjectKeyBatch", deadline: float
+        self,
+        batch: "ObjectKeyBatch",
+        deadline: float,
+        native_deadline: "NativeReadDeadline | None" = None,
     ) -> RustTransferBatch | None:
         if time.monotonic() >= deadline:
             return None
         pool = self._pool
         if pool is None:
             return None
-        leases = self._core.read_locked_leases(batch)
+        leases = self._core.read_locked_leases(batch, native_deadline)
         if leases is None:
             return None
         return RustTransferBatch(pool, list(leases), self.l1_manager_id)
 
-    @l1_mgr_synchronized
-    def finish_native_read(self, batch: "ObjectKeyBatch", deadline: float) -> None:
+    def finish_native_read(
+        self,
+        batch: "ObjectKeyBatch",
+        deadline: float,
+        native_deadline: "NativeReadDeadline | None" = None,
+    ) -> None:
         if not len(batch) or time.monotonic() >= deadline:
             return
-        codes, removed = self._core.finish_read_arrays(batch, 1)
-        method, event = "on_l1_keys_read_finished", EventType.L1_READ_FINISHED
-        if self._event_bus.has_subscribers(event) or any(
-            listener.wants_key_batch(method) for listener in self._listeners
-        ):
-            self._notify(
-                method,
-                event,
-                [
-                    _policy_key(batch[pos])
-                    for pos, code in enumerate(codes)
-                    if code == _READ_SUCCESS
-                ],
-            )
-        else:
-            for listener in self._listeners:
-                listener.on_native_key_count(method, codes.count(_READ_SUCCESS))
-        if removed:
-            self._report_deleted(
-                {_policy_key(batch[pos]): size for pos, size in removed}
-            )
+        codes, removed = self._core.finish_read_arrays(batch, 1, native_deadline)
+        with self._lock:
+            method, event = "on_l1_keys_read_finished", EventType.L1_READ_FINISHED
+            if self._event_bus.has_subscribers(event) or any(
+                listener.wants_key_batch(method) for listener in self._listeners
+            ):
+                self._notify(
+                    method,
+                    event,
+                    [
+                        _policy_key(batch[pos])
+                        for pos, code in enumerate(codes)
+                        if code == _READ_SUCCESS
+                    ],
+                )
+            else:
+                for listener in self._listeners:
+                    listener.on_native_key_count(method, codes.count(_READ_SUCCESS))
+            if removed:
+                self._report_deleted(
+                    {_policy_key(batch[pos]): size for pos, size in removed}
+                )
 
     @l1_mgr_synchronized
     def reserve_read(
