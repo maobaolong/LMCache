@@ -51,19 +51,55 @@ impl Arena {
         let extent = size.checked_add(alignment - 1)? & !(alignment - 1);
         let mut allocator = arena.lock().unwrap();
         let (&offset, &available) = allocator.free.iter().find(|(_, len)| **len >= extent)?;
-        allocator.free.remove(&offset);
-        if available > extent {
-            allocator.free.insert(offset + extent, available - extent);
+        allocator.consume(offset, available, extent);
+        Some(Block::new(arena, offset, size, extent, layout))
+    }
+
+    fn allocate_batch(
+        arena: &Arc<Mutex<Self>>,
+        size: usize,
+        alignment: usize,
+        layout: Option<Arc<Py<PyAny>>>,
+        count: usize,
+    ) -> Option<Vec<Arc<Block>>> {
+        if count == 0 {
+            return Some(Vec::new());
         }
-        allocator.used += extent;
-        Some(Arc::new(Block {
-            arena: Arc::clone(arena),
-            offset,
-            size,
-            extent,
-            layout,
-            used_size: AtomicUsize::new(size),
-        }))
+        let extent = size.checked_add(alignment - 1)? & !(alignment - 1);
+        let total = extent.checked_mul(count)?;
+        let contiguous = {
+            let mut allocator = arena.lock().unwrap();
+            let (&offset, &available) = allocator.free.iter().find(|(_, len)| **len >= extent)?;
+            // Taking a later, larger extent would change first-fit order.
+            if available >= total {
+                allocator.consume(offset, available, total);
+                Some(offset)
+            } else {
+                None
+            }
+        };
+        // Blocks release into the same arena on drop. The lock must be gone
+        // before the fallback can roll back a partially allocated batch.
+        match contiguous {
+            Some(offset) => Some(
+                (0..count)
+                    .map(|index| {
+                        Block::new(arena, offset + index * extent, size, extent, layout.clone())
+                    })
+                    .collect(),
+            ),
+            None => (0..count)
+                .map(|_| Self::allocate(arena, size, alignment, layout.clone()))
+                .collect(),
+        }
+    }
+
+    fn consume(&mut self, offset: usize, available: usize, extent: usize) {
+        self.free.remove(&offset);
+        if available > extent {
+            self.free.insert(offset + extent, available - extent);
+        }
+        self.used += extent;
     }
 
     fn release(&mut self, mut offset: usize, mut extent: usize) {
@@ -93,6 +129,25 @@ struct Block {
     extent: usize,
     layout: Option<Arc<Py<PyAny>>>,
     used_size: AtomicUsize,
+}
+
+impl Block {
+    fn new(
+        arena: &Arc<Mutex<Arena>>,
+        offset: usize,
+        size: usize,
+        extent: usize,
+        layout: Option<Arc<Py<PyAny>>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            arena: Arc::clone(arena),
+            offset,
+            size,
+            extent,
+            layout,
+            used_size: AtomicUsize::new(size),
+        })
+    }
 }
 
 impl Drop for Block {
@@ -661,10 +716,8 @@ impl RustDramL1 {
                 }
                 eligible.push((position, key));
             }
-            let blocks: Option<Vec<_>> = eligible
-                .iter()
-                .map(|_| Arena::allocate(&self.arena, size, self.alignment, layout.clone()))
-                .collect();
+            let blocks =
+                Arena::allocate_batch(&self.arena, size, self.alignment, layout, eligible.len());
             if let Some(blocks) = blocks {
                 state.staging_bytes += blocks.len() * size;
                 let deadline = Instant::now() + self.write_ttl;
@@ -1380,6 +1433,57 @@ mod tests {
         drop(first);
         drop(second);
         assert!(Arena::allocate(&arena, 24, 8, None).is_none());
+    }
+
+    #[test]
+    fn contiguous_batch_preserves_aligned_offsets_and_reclaims_space() {
+        let arena = Arc::new(Mutex::new(Arena {
+            bytes: None,
+            capacity: 40,
+            segment: 24,
+            free: BTreeMap::from([(0, 24), (24, 16)]),
+            used: 0,
+        }));
+        let blocks = Arena::allocate_batch(&arena, 5, 8, None, 2).unwrap();
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|block| (block.offset, block.extent))
+                .collect::<Vec<_>>(),
+            [(0, 8), (8, 8)]
+        );
+        let next = Arena::allocate(&arena, 5, 8, None).unwrap();
+        assert_eq!(next.offset, 16);
+        drop((blocks, next));
+        let allocator = arena.lock().unwrap();
+        assert_eq!(allocator.free, BTreeMap::from([(0, 24), (24, 16)]));
+        assert_eq!(allocator.used, 0);
+    }
+
+    #[test]
+    fn fragmented_batch_keeps_first_fit_and_rolls_back_on_oom() {
+        let arena = Arc::new(Mutex::new(Arena {
+            bytes: None,
+            capacity: 40,
+            segment: 40,
+            free: BTreeMap::from([(0, 8), (16, 24)]),
+            used: 8,
+        }));
+        let blocks = Arena::allocate_batch(&arena, 5, 8, None, 2).unwrap();
+        assert_eq!(
+            blocks.iter().map(|block| block.offset).collect::<Vec<_>>(),
+            [0, 16]
+        );
+        assert!(Arena::allocate_batch(&arena, 5, 8, None, 3).is_none());
+        {
+            let allocator = arena.lock().unwrap();
+            assert_eq!(allocator.free, BTreeMap::from([(24, 16)]));
+            assert_eq!(allocator.used, 24);
+        }
+        drop(blocks);
+        let allocator = arena.lock().unwrap();
+        assert_eq!(allocator.free, BTreeMap::from([(0, 8), (16, 24)]));
+        assert_eq!(allocator.used, 8);
     }
 
     #[test]
