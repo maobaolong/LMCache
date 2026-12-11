@@ -239,6 +239,29 @@ def test_one_packed_writer_keeps_only_its_own_buffer_after_abort() -> None:
     assert l1.memory_usage() == (0, count * 8)
 
 
+def test_packed_success_only_skips_keys_owned_by_another_batch() -> None:
+    l1 = native.RustDramL1(16, alignment=8, external=True, eviction="rust")
+    keys = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    layout = object()
+    owner = l1.reserve_write_leases(keys[:1], 8, "owner", layout)
+    rejected = l1.reserve_write_leases(keys[:1], 8, "owner", layout)
+    assert l1.finish_write_leases(keys[:1], rejected, "owner", True) == bytes(
+        [L1Error.KEY_IN_WRONG_STATE.value]
+    )
+    assert l1.finish_write_leases(
+        keys[:1], rejected, "owner", True, success_only=True
+    ) == bytes([L1Error.KEY_NOT_EXIST.value])
+
+    mixed = l1.reserve_write_leases(keys, 8, "owner", layout)
+    assert l1.finish_write_leases(
+        keys, mixed, "owner", True, success_only=True
+    ) == bytes([L1Error.KEY_NOT_EXIST.value, L1Error.SUCCESS.value])
+    assert l1.residents(keys) == [None, 8]
+    assert l1.finish_write_leases(keys[:1], owner, "owner", True) == bytes(
+        [L1Error.SUCCESS.value]
+    )
+
+
 def test_owner_drop_revokes_outstanding_write_grants() -> None:
     l1 = native.RustDramL1(8, alignment=8)
     batch = native.ObjectKeyBatch([b"a"], [0], "model")

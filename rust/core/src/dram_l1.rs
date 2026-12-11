@@ -11,8 +11,8 @@ use std::cmp::Reverse;
 use std::collections::{hash_map::RandomState, BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 // These codes follow lmcache.v1.distributed.error.L1Error.
@@ -174,9 +174,90 @@ impl Drop for Block {
     }
 }
 
+const WRITE_ACTIVE: u8 = 1;
+const WRITE_INITIALIZED: u8 = 2;
+const WRITE_MUTATING: u8 = 4;
+
 struct WriteState {
-    active: bool,
-    initialized: bool,
+    flags: AtomicU8,
+    mutation: Mutex<()>,
+}
+
+struct WriteMutation<'a> {
+    state: &'a WriteState,
+    _lock: MutexGuard<'a, ()>,
+}
+
+impl WriteState {
+    fn new(initialized: bool) -> Self {
+        Self {
+            flags: AtomicU8::new(WRITE_ACTIVE | if initialized { WRITE_INITIALIZED } else { 0 }),
+            mutation: Mutex::new(()),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & WRITE_ACTIVE != 0
+    }
+
+    fn mutate(&self, deadline: Instant) -> Option<WriteMutation<'_>> {
+        let guard = WriteMutation {
+            state: self,
+            _lock: self.mutation.lock().unwrap(),
+        };
+        // Mark the guarded operation before checking activity, so a racing
+        // completion either disables it or waits until the bytes are ready.
+        let old = self.flags.fetch_or(WRITE_MUTATING, Ordering::AcqRel);
+        (old & WRITE_ACTIVE != 0 && Instant::now() < deadline).then_some(guard)
+    }
+
+    fn close(&self, require_initialized: bool) -> bool {
+        let ready = WRITE_ACTIVE | WRITE_INITIALIZED;
+        // External DMA writers start initialized. The event callback normally
+        // closes them without competing with a host mutation.
+        match self.flags.compare_exchange(
+            ready,
+            WRITE_INITIALIZED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(bits) if bits & WRITE_ACTIVE == 0 => return false,
+            Err(_) => {}
+        }
+
+        let _guard = self.mutation.lock().unwrap();
+        let mut flags = self.flags.load(Ordering::Acquire);
+        while flags & WRITE_ACTIVE != 0 && (!require_initialized || flags & WRITE_INITIALIZED != 0)
+        {
+            match self.flags.compare_exchange_weak(
+                flags,
+                flags & !WRITE_ACTIVE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(changed) => flags = changed,
+            }
+        }
+        false
+    }
+}
+
+impl WriteMutation<'_> {
+    fn initialize(&self) {
+        self.state
+            .flags
+            .fetch_or(WRITE_INITIALIZED, Ordering::Relaxed);
+    }
+}
+
+impl Drop for WriteMutation<'_> {
+    fn drop(&mut self) {
+        self.state
+            .flags
+            .fetch_and(!WRITE_MUTATING, Ordering::Release);
+    }
 }
 
 // A compatibility handle can outlive its batch. It retains its own buffer
@@ -186,7 +267,7 @@ const WRITE_GRANTS_PER_PAGE: usize = 32;
 struct WriteGrantPage {
     tag: Arc<str>,
     deadline: Instant,
-    states: [Mutex<WriteState>; WRITE_GRANTS_PER_PAGE],
+    states: [WriteState; WRITE_GRANTS_PER_PAGE],
 }
 
 struct WriteGrantPages<'a> {
@@ -213,12 +294,7 @@ impl<'a> WriteGrantPages<'a> {
             self.current = Some(Arc::new(WriteGrantPage {
                 tag: Arc::clone(self.tag),
                 deadline: self.deadline,
-                states: std::array::from_fn(|_| {
-                    Mutex::new(WriteState {
-                        active: true,
-                        initialized: self.initialized,
-                    })
-                }),
+                states: std::array::from_fn(|_| WriteState::new(self.initialized)),
             }));
             self.next = 0;
         }
@@ -240,7 +316,7 @@ struct WriteGrantRef {
 }
 
 impl WriteGrantRef {
-    fn state(&self) -> &Mutex<WriteState> {
+    fn state(&self) -> &WriteState {
         &self.page.states[self.offset as usize]
     }
 
@@ -257,11 +333,11 @@ impl WriteGrantRef {
     }
 
     fn is_live(&self, now: Instant) -> bool {
-        now < self.deadline() && self.state().lock().unwrap().active
+        now < self.deadline() && self.state().is_active()
     }
 
     fn revoke(&self) {
-        self.state().lock().unwrap().active = false;
+        self.state().close(false);
     }
 }
 
@@ -317,16 +393,16 @@ impl MemoryHandle {
         let Access::Write(grant) = &self.access else {
             return Err(PyRuntimeError::new_err("a write handle is required"));
         };
-        let state = grant.state().lock().unwrap();
-        if !state.active || Instant::now() >= grant.deadline() {
-            return Err(PyRuntimeError::new_err("no live write reservation"));
-        }
+        let _mutation = grant
+            .state()
+            .mutate(grant.deadline())
+            .ok_or_else(|| PyRuntimeError::new_err("no live write reservation"))?;
         self.block.used_size.store(size, Ordering::Relaxed);
         Ok(())
     }
 
     fn writer_is_active(&self) -> bool {
-        matches!(&self.access, Access::Write(grant) if grant.state().lock().unwrap().active)
+        matches!(&self.access, Access::Write(grant) if grant.state().is_active())
     }
 
     /// Initialize this live staging buffer with exactly its reserved byte length.
@@ -341,17 +417,17 @@ impl MemoryHandle {
             let Access::Write(grant) = &self.access else {
                 return Err(PyRuntimeError::new_err("no live write reservation"));
             };
-            let mut state = grant.state().lock().unwrap();
-            if !state.active || Instant::now() >= grant.deadline() {
-                return Err(PyRuntimeError::new_err("no live write reservation"));
-            }
+            let mutation = grant
+                .state()
+                .mutate(grant.deadline())
+                .ok_or_else(|| PyRuntimeError::new_err("no live write reservation"))?;
             let mut arena = self.block.arena.lock().unwrap();
             let start = self.block.offset;
             let bytes = arena.bytes.as_mut().ok_or_else(|| {
                 PyRuntimeError::new_err("external buffers are accessed through their owner")
             })?;
             bytes[start..start + self.block.size].copy_from_slice(data);
-            state.initialized = true;
+            mutation.initialize();
             Ok(())
         })
     }
@@ -1155,12 +1231,8 @@ impl ResidentShard {
         now: Instant,
         admit: bool,
     ) -> (Code, Option<u32>) {
-        {
-            let mut writer = grant.state().lock().unwrap();
-            if !writer.active || now >= grant.deadline() || (admit && !writer.initialized) {
-                return (Code::WrongState, None);
-            }
-            writer.active = false;
+        if now >= grant.deadline() || !grant.state().close(admit) {
+            return (Code::WrongState, None);
         }
         let value = &mut self.slot_mut(id).value;
         let was_resident = value.resident().is_some();
@@ -1827,6 +1899,8 @@ impl RustDramL1 {
         })
     }
 
+    /// With success_only, positions without a lease report Missing.
+    #[pyo3(signature = (batch, leases, tag, admit, *, success_only=false))]
     fn finish_write_leases(
         &self,
         py: Python<'_>,
@@ -1834,9 +1908,17 @@ impl RustDramL1 {
         leases: &WriteLeaseBatch,
         tag: &str,
         admit: bool,
+        success_only: bool,
     ) -> PyResult<Py<PyBytes>> {
         if batch.len() != leases.handles.len() {
             return Err(PyValueError::new_err("one handle per key required"));
+        }
+        if success_only && leases.handles.iter().all(Option::is_none) {
+            return PyBytes::new_with(py, batch.len(), |codes| {
+                codes.fill(Code::Missing as u8);
+                Ok(())
+            })
+            .map(Bound::unbind);
         }
         // A slot hint can skip key resolution only for the reserved key view.
         let codes = self.complete_write_leases(
@@ -1846,6 +1928,7 @@ impl RustDramL1 {
             tag,
             admit,
             batch.same_view(&leases.batch),
+            success_only,
         );
         Ok(PyBytes::new(py, &codes).unbind())
     }
@@ -2658,7 +2741,7 @@ impl RustDramL1 {
     ) -> PyResult<Vec<u32>> {
         let handles = owned_handles(batch, handles)?;
         Ok(self
-            .complete_write_leases(py, batch, &handles, tag, admit, false)
+            .complete_write_leases(py, batch, &handles, tag, admit, false, false)
             .into_iter()
             .map(u32::from)
             .collect())
@@ -2673,20 +2756,29 @@ impl RustDramL1 {
         tag: &str,
         admit: bool,
         same_view: bool,
+        success_only: bool,
     ) -> Vec<u8> {
         py.detach(|| {
             let state = self.state.read().unwrap();
             if state.native_lru {
                 let len = handles.len();
+                let mut results = vec![Code::Missing as u8; len];
+                let sparse = success_only && handles.iter().any(Option::is_none);
                 let plan = state.resident.plan(batch);
                 let base = state.ticks_for_batch(len);
-                let mut results = vec![Code::Missing as u8; len];
                 let mut touches = Vec::new();
                 for index in plan.active_shards() {
+                    let positions = plan.group_positions(index);
+                    if sparse && !positions.iter().any(|&pos| handles[pos].is_some()) {
+                        continue;
+                    }
                     let mut shard = state.resident.shards[index].write().unwrap();
                     let now = Instant::now();
-                    for &position in plan.group_positions(index) {
+                    for &position in positions {
                         let handle = handles[position].as_ref();
+                        if sparse && handle.is_none() {
+                            continue;
+                        }
                         let direct = if same_view {
                             shard.finish_reserved_slot(handle, tag, now, admit)
                         } else {
@@ -2717,7 +2809,11 @@ impl RustDramL1 {
                 .keys()
                 .zip(handles)
                 .map(|(key, handle)| {
-                    state.finish_write(key, handle.as_ref(), tag, now, admit) as u8
+                    if success_only && handle.is_none() {
+                        Code::Missing as u8
+                    } else {
+                        state.finish_write(key, handle.as_ref(), tag, now, admit) as u8
+                    }
                 })
                 .collect();
             if admit {
@@ -2746,6 +2842,28 @@ fn owned_handles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writer_close_waits_for_in_progress_buffer_mutation() {
+        let state = WriteState::new(false);
+        let mutation = state
+            .mutate(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let (started, start_signal) = std::sync::mpsc::channel();
+        let (done, done_signal) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                started.send(()).unwrap();
+                done.send(state.close(true)).unwrap();
+            });
+            start_signal.recv().unwrap();
+            assert!(done_signal.recv_timeout(Duration::from_millis(20)).is_err());
+            mutation.initialize();
+            drop(mutation);
+            assert!(done_signal.recv_timeout(Duration::from_secs(1)).unwrap());
+        });
+        assert!(!state.is_active());
+    }
 
     #[test]
     fn allocation_and_coalescing_respect_registration_boundaries() {

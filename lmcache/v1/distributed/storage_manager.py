@@ -367,7 +367,7 @@ class StorageManager:
         extra_attributes: dict[str, object] | None,
     ) -> None:
         manager.finish_write_batch(
-            batch, objects, _L1_WRITE_TAG, commit, extra_attributes
+            batch, objects, _L1_WRITE_TAG, commit, extra_attributes, success_only=True
         )
 
     @enable_tracing()

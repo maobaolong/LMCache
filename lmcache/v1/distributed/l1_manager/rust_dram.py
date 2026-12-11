@@ -788,10 +788,11 @@ class RustDramL1Manager(
         objects: RustTransferBatch,
         tag: str,
         commit: bool,
+        success_only: bool,
     ) -> list[int] | bytes:
         if objects.write_leases is not None:
             return self._core.finish_write_leases(
-                batch, objects.write_leases, tag, commit
+                batch, objects.write_leases, tag, commit, success_only=success_only
             )
         if commit:
             return self._core.finish_write(batch, objects.handles, tag)
@@ -804,8 +805,10 @@ class RustDramL1Manager(
         tag: str,
         commit: bool,
         extra_attributes: dict[str, object] | None,
+        *,
+        success_only: bool = False,
     ) -> list[int] | bytes:
-        """Commit or abort the exact writers held by the stream completion."""
+        """Complete the writers, optionally skipping lookups for missing leases."""
         if commit:
             method = "on_l1_keys_write_finished"
             event = EventType.L1_WRITE_FINISHED
@@ -817,7 +820,9 @@ class RustDramL1Manager(
                 if observe:
                     handles = objects.handles
                     resident = self._core.residents(batch)
-                    codes = self._complete_transfer_write(batch, objects, tag, True)
+                    codes = self._complete_transfer_write(
+                        batch, objects, tag, True, success_only
+                    )
                     stored = {
                         _policy_key(batch[pos], extra_attributes): handle.used_size
                         for pos, handle in enumerate(handles)
@@ -827,14 +832,16 @@ class RustDramL1Manager(
                     }
                     self._notify_sizes(method, event, stored)
                     return codes
-            codes = self._complete_transfer_write(batch, objects, tag, True)
+            codes = self._complete_transfer_write(
+                batch, objects, tag, True, success_only
+            )
             if listeners:
                 with self._lock:
                     count = codes.count(L1Error.SUCCESS.value)
                     for listener in listeners:
                         listener.on_native_key_count(method, count)
             return codes
-        codes = self._complete_transfer_write(batch, objects, tag, False)
+        codes = self._complete_transfer_write(batch, objects, tag, False, success_only)
         with self._lock:
             count = codes.count(L1Error.SUCCESS.value)
             for listener in self._listeners:
