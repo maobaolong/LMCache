@@ -54,6 +54,28 @@ DramL1Manager DevDaxL1Manager GdsL1Manager
                  + hot-plug, owns_range
 ```
 
+## DRAM resident index
+
+A tagged DRAM pool can select the Rust resident table with
+`resident_index="rust"`. The routing stays in the existing
+`DramL1Manager` and uses the same `L1ManagerInterface`. Committed entries
+are owned by Rust's shard tables and point to the ordinary Python
+`L1ObjectState`. The Python `ObjectKey` hash and equality still define
+identity. Shard-local batch lookups scatter results back to input positions,
+preserving duplicates and misses for prefetch. Maintenance snapshots use
+insertion order so bulk delete and close follow existing manager ordering.
+
+The manager lock spans all table accesses and the matching lock-count
+updates. A prefetch gathers the row's resident entries under that lock,
+takes the TTL read locks, then reports the reservation through the existing
+listener and event path. The Rust index does not allocate buffers, commit
+staging entries, take read locks, or select eviction candidates.
+
+This is the resident-index portion of
+[ApostaC's L1 prototype](https://github.com/ApostaC/LMCache/blob/169889a8f824c5411a03a697e8635a82c43402b7/rust/l1_index/src/index.rs).
+The standalone benchmark in the source fork measures more work in Rust than
+the integrated path, so its timings do not establish serving performance.
+
 ## Addressing a particular L1
 
 Callers never hold a "the L1" reference. `StorageManager.l1_managers()`

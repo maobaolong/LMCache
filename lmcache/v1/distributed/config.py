@@ -563,6 +563,9 @@ class EvictionConfig:
 class DRAML1ManagerConfig(L1ManagerConfig):
     """DRAM configuration parsed from a tagged --l1-manager JSON object."""
 
+    resident_index: Literal["python", "rust"] = "python"
+    """Storage for committed objects in this DRAM L1."""
+
     @classmethod
     def from_dict(
         cls,
@@ -593,8 +596,20 @@ class DRAML1ManagerConfig(L1ManagerConfig):
             defaults,
             read_ttl,
             write_ttl,
-            {"use_lazy", "init_size_gb", "shm_name", "use_hugepages", "mlock"},
+            {
+                "use_lazy",
+                "init_size_gb",
+                "shm_name",
+                "use_hugepages",
+                "mlock",
+                "resident_index",
+            },
         )
+        resident_index = values.get("resident_index", "python")
+        if resident_index == "rust":
+            config.resident_index = "rust"
+        elif resident_index != "python":
+            raise ValueError("DRAM resident_index must be 'python' or 'rust'")
         use_lazy = _l1_bool(values, "use_lazy", True)
         hugepages = _l1_bool(values, "use_hugepages", False)
         shm_name = values.get("shm_name", "")

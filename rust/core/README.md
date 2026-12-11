@@ -1,8 +1,8 @@
 # LMCache Rust core
 
 The extension exports `lmcache.v1.distributed._rust_core.ObjectKeyIdentity` with the
-six identity fields used by LMCache. The existing Python dataclass and server
-keep their current implementation.
+six identity fields used by LMCache. It also exports the sharded resident
+table for DRAM managers configured with `resident_index="rust"`.
 
 The main Linux CUDA and Apple Silicon CPU release wheels bundle the prebuilt
 extension. A regular source install uses Python and needs no Rust toolchain.

@@ -70,6 +70,8 @@ TTLs must be positive integers. Unknown fields are rejected.
        ``shm_name`` (empty), ``use_hugepages`` (false), ``mlock`` (false,
        see :doc:`configuration`). Shared memory and
        hugepages require eager allocation. Shared-memory names must be unique.
+       Set ``resident_index`` to ``"rust"`` to use the experimental native
+       resident table. The default is ``"python"``.
    * - ``DEVDAX``
      - Required ``path``; optional ``offset_gb`` (0), the offset into the
        device where the mapping starts, so several servers can share one
@@ -109,9 +111,28 @@ manager may free space before a later write would otherwise fail.
 
 Legacy single-L1 flags, including ``--l1-size-gb``, remain supported. Do not
 combine ``--l1-manager`` with legacy capacity or backend-selection flags.
+
 Python callers can use ``DRAML1ManagerConfig``, ``DevDaxL1ManagerConfig``,
 ``GDSL1ManagerConfig`` and ``ShadowL1ManagerConfig``; their ``from_dict``
 methods implement the JSON schema.
+
+Rust resident index
+-------------------
+
+With a Rust-core-enabled LMCache build, enable the index on a tagged DRAM pool:
+
+.. code-block:: bash
+
+    lmcache server --chunk-size 256 \
+        --l1-manager '{"type":"DRAM","tag":"_default","size_gb":8,"resident_index":"rust"}' \
+        --eviction-policy LRU
+
+The Rust table stores committed keys and their resident state references.
+DRAM prefetch submits each request row to it in one call. The manager continues
+to own the DRAM allocator, writer tags, lock TTLs, read locks, listeners and
+eviction policy. The opt-in fails at startup if the installed Rust core
+does not export the index. For a source install, build LMCache with
+``LMCACHE_BUILD_RUST_CORE=1``.
 
 Placement, affinity, and reads
 ------------------------------

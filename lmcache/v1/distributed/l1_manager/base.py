@@ -27,6 +27,7 @@ from lmcache.v1.distributed.internal_api import (
     L1ObjectMeta,
     L1OperationResult,
 )
+from lmcache.v1.distributed.l1_manager.resident_index import NativeResidentIndex
 from lmcache.v1.distributed.memory_manager import L1MemoryManagerProtocol
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
@@ -206,21 +207,28 @@ class BaseL1Manager(L1ManagerInterface):
     )
 
     def __init__(
-        self, config: L1ManagerConfig, memory_manager: L1MemoryManagerProtocol
-    ):
+        self,
+        config: L1ManagerConfig,
+        memory_manager: L1MemoryManagerProtocol,
+        *,
+        resident_index: NativeResidentIndex | None = None,
+    ) -> None:
         """Bind the state machine to the medium's memory manager.
 
         Args:
             config: Lifetime and reporting settings for this L1.
             memory_manager: Allocator facade for the medium; this manager owns
                 it from now on and closes it in :meth:`close`.
+            resident_index: Optional native table for committed objects.
         """
         self._config = config
         self._l1_manager_id = next_l1_manager_id()
         self._lock = threading.Lock()
 
         # Resident objects: readable, never write-locked.
-        self._objects: dict[ObjectKey, L1ObjectState] = {}
+        self._objects: dict[ObjectKey, L1ObjectState] | NativeResidentIndex = (
+            {} if resident_index is None else resident_index
+        )
         # Staging objects: key -> writer tag -> write-locked object that is
         # invisible to readers until it is admitted by finish_write.
         self._staging: dict[ObjectKey, dict[str, L1ObjectState]] = {}
@@ -929,8 +937,9 @@ class BaseL1Manager(L1ManagerInterface):
                 len(self._objects),
                 staging_count,
             )
-            all_keys = list(self._objects.keys())
-            all_memory_objs = [entry.memory_obj for entry in self._objects.values()]
+            entries = list(self._objects.items())
+            all_keys = [key for key, _ in entries]
+            all_memory_objs = [entry.memory_obj for _, entry in entries]
             all_meta = [self._object_meta(obj) for obj in all_memory_objs]
             self._memory_manager.free(all_memory_objs)
             self._objects.clear()

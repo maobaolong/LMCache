@@ -17,7 +17,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchTaskSpec,
 )
-from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.config import DRAML1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import (
     L1ManagerInterface,
@@ -71,8 +71,12 @@ class RecordingListener(L1ManagerListener):
         pass
 
 
-@pytest.fixture
-def l1(monkeypatch: pytest.MonkeyPatch) -> Iterator[L1ManagerInterface]:
+@pytest.fixture(params=["python", "rust"])
+def l1(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> Iterator[L1ManagerInterface]:
+    if request.param == "rust":
+        pytest.importorskip("lmcache.v1.distributed._rust_core")
     monkeypatch.setattr(
         memory_management,
         "_allocate_cpu_memory",
@@ -80,8 +84,9 @@ def l1(monkeypatch: pytest.MonkeyPatch) -> Iterator[L1ManagerInterface]:
     )
     monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
     embedded = DramL1Manager(
-        L1ManagerConfig(
-            L1MemoryManagerConfig(size_in_bytes=CAPACITY, use_lazy=False, shm_name="")
+        DRAML1ManagerConfig(
+            L1MemoryManagerConfig(size_in_bytes=CAPACITY, use_lazy=False, shm_name=""),
+            resident_index=request.param,
         )
     )
     yield embedded
