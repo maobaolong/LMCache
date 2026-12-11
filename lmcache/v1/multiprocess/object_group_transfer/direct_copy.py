@@ -12,6 +12,7 @@ from typing import Any, Sequence
 from lmcache import device_ops
 from lmcache.v1.common.attn_window import recalculate_blocks_to_skip
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.memory_management import HostMemoryBatch
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import UnfullChunkBulkyTransfer
 from lmcache.v1.multiprocess.object_group_transfer.planning import resolve_chunk_range
@@ -123,6 +124,16 @@ def direct_transfer_supported(
     return True
 
 
+def _direct_copy_region(obj: MemoryObj | None) -> tuple[int, int, int] | None:
+    if obj is None:
+        return None
+    if obj.raw_tensor is None:
+        raise ValueError(
+            "memory_obj.raw_tensor is None; ensure the MemoryObj has been allocated."
+        )
+    return obj.data_ptr, obj.meta.address, obj.get_size()
+
+
 def run_direct_transfer(
     cache_context: BaseCacheContext,
     block_ids_host: Sequence[Sequence[int]],
@@ -207,19 +218,22 @@ def run_direct_transfer(
     start_chunk, end_chunk = resolve_chunk_range(
         len(memory_objs), chunk_range, num_objects_to_skip
     )
+    regions = (
+        memory_objs.host_regions() if isinstance(memory_objs, HostMemoryBatch) else None
+    )
     for chunk_idx in range(start_chunk, end_chunk):
-        memory_obj = memory_objs[chunk_idx]
-        if memory_obj is None:
+        region = (
+            regions[chunk_idx]
+            if regions is not None
+            else _direct_copy_region(memory_objs[chunk_idx])
+        )
+        if region is None:
             if is_h2d:
                 raise ValueError(
                     f"MemoryObj is None for chunk {chunk_idx}, cannot perform H2D copy"
                 )
             continue
-        if memory_obj.raw_tensor is None:
-            raise ValueError(
-                "memory_obj.raw_tensor is None; ensure the MemoryObj has been "
-                "allocated."
-            )
+        address, offset, size = region
         chunk_start_token = chunk_idx * lmcache_chunk_size
         chunk_end_token = chunk_start_token + lmcache_chunk_size
         effective_start = max(chunk_start_token, skip_first_n_tokens)
@@ -241,9 +255,9 @@ def run_direct_transfer(
             )
         objects.append(
             device_ops.DirectCopyObject(
-                memory_obj.data_ptr,
-                memory_obj.meta.address,
-                memory_obj.get_size(),
+                address,
+                offset,
+                size,
                 chunk_idx,
                 skip_blocks,
             )

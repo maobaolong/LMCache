@@ -27,7 +27,7 @@ from lmcache.v1.distributed.api import ObjectKey
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.distributed._rust_core import ObjectKeyBatch
+    from lmcache.v1.distributed._rust_core import NativeReadDeadline, ObjectKeyBatch
     from lmcache.v1.distributed.l1_manager.rust_dram import RustDramL1Manager
 
 
@@ -38,6 +38,7 @@ class NativeReadCapture:
     start_chunk: int
     lookup_key: IPCCacheServerKey
     deadline: float
+    native_deadline: "NativeReadDeadline"
     _claimed: bytearray = field(init=False, repr=False)
     _claim_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -46,6 +47,8 @@ class NativeReadCapture:
 
     def match(self, batch: "ObjectKeyBatch", start_chunk: int) -> bool:
         pos = start_chunk - self.start_chunk
+        if pos == 0 and len(batch) == len(self.batch):
+            return self.batch.matches(batch)
         return 0 <= pos <= len(self.batch) - len(batch) and self.batch[
             pos : pos + len(batch)
         ].matches(batch)
@@ -59,12 +62,17 @@ class NativeReadCapture:
         if start < 0 or stop > len(self.batch):
             raise ValueError("Requested positions are outside the native read capture")
         with self._claim_lock:
-            if time.monotonic() >= self.deadline or (
-                whole and any(self._claimed[start:stop])
-            ):
+            if time.monotonic() >= self.deadline:
                 return self.batch[:0]
-            if self._claimed.find(1, start, stop) < 0:
-                selected = self.batch[start:stop]
+            already_claimed = self._claimed.find(1, start, stop) >= 0
+            if whole and already_claimed:
+                return self.batch[:0]
+            if not already_claimed:
+                selected = (
+                    self.batch
+                    if start == 0 and stop == len(self.batch)
+                    else self.batch[start:stop]
+                )
             else:
                 selected = self.batch.select(
                     [i for i in range(start, stop) if not self._claimed[i]]
@@ -73,7 +81,7 @@ class NativeReadCapture:
             return selected
 
     def finish(self, batch: "ObjectKeyBatch") -> None:
-        self.owner.finish_native_read(batch, self.deadline)
+        self.owner.finish_native_read(batch, self.deadline, self.native_deadline)
 
 
 logger = init_logger(__name__)

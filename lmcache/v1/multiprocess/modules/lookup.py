@@ -376,18 +376,14 @@ class LookupModule(DiscoverableModule):
         """
         check_chunk_hash_key(self._ctx, key)
         model_name, world_size = key.model_name, key.world_size
-        self._ctx.event_bus.publish(
-            Event(
-                event_type=EventType.MP_REQUEST_START,
-                session_id=key.request_id,
-            )
-        )
-        self._ctx.event_bus.publish(
-            Event(
-                event_type=EventType.MP_LOOKUP_PREFETCH_START,
-                session_id=key.request_id,
-            )
-        )
+        for event_type in (
+            EventType.MP_REQUEST_START,
+            EventType.MP_LOOKUP_PREFETCH_START,
+        ):
+            if self._ctx.event_bus.has_subscribers(event_type):
+                self._ctx.event_bus.publish(
+                    Event(event_type=event_type, session_id=key.request_id)
+                )
 
         layout_desc = self._ctx.layout_desc_registry.find(model_name, world_size)
         if layout_desc is None:
@@ -544,6 +540,7 @@ class LookupModule(DiscoverableModule):
             )
             if not batch.has_duplicates():
                 now = time.monotonic()
+                native_deadline = native_owner.new_native_read_deadline()
                 found = native_owner.lookup_native_prefix(batch, start_chunk)
                 self._register_prefetch_job(
                     _PrefetchJob(
@@ -565,10 +562,13 @@ class LookupModule(DiscoverableModule):
                         token_hasher=token_hasher,
                         native_read=NativeReadCapture(
                             native_owner,
-                            batch[start_chunk : start_chunk + found],
+                            batch
+                            if start_chunk == 0 and found == num_chunks
+                            else batch[start_chunk : start_chunk + found],
                             start_chunk,
                             key,
                             now + native_owner.config.read_ttl_seconds,
+                            native_deadline,
                         ),
                     )
                 )
@@ -741,6 +741,10 @@ class LookupModule(DiscoverableModule):
             )
             return 0
 
+        if job.native_read is not None:
+            # The native lookup acquired its reader leases before registering
+            # the job. Consume that same job, with its identity check.
+            return self._consume_prefetch_result(job)
         if not self._ctx.storage_manager.wait_prefetch_status(job.handle, timeout):
             return None
         return self.query_prefetch_status(request_id)
@@ -1119,6 +1123,15 @@ class LookupModule(DiscoverableModule):
                 if self._prefetch_jobs.get(job.request_id) is not job:
                     return 0
                 del self._prefetch_jobs[job.request_id]
+            if not self._ctx.event_bus.has_subscribers(
+                EventType.MP_LOOKUP_PREFETCH_END
+            ):
+                found_count = job.start_chunk + len(native.batch)
+                session = self._ctx.session_manager.get_or_create(
+                    job.request_id, job.token_hasher
+                )
+                session.record_prefetch_result(found_count, (0,), native_read=native)
+                return found_count * job.chunk_size
         result = self._ctx.storage_manager.query_prefetch_status(job.handle)
         if result is None:
             return None

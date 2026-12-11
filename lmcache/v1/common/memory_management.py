@@ -2,6 +2,7 @@
 """Shared memory object contracts and metadata."""
 
 # Standard
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Any, List, Optional, Tuple, Union
@@ -393,6 +394,15 @@ class MemoryObj(metaclass=abc.ABCMeta):
         """
         Get the allocator that allocates this memory object
         """
+        raise NotImplementedError
+
+
+class HostMemoryBatch(Sequence[MemoryObj | None]):
+    """Retained allocations in local pinned memory, with compatible object access."""
+
+    @abc.abstractmethod
+    def host_regions(self) -> list[tuple[int, int, int] | None]:
+        """Return address, pool offset and logical byte count for each allocation."""
         raise NotImplementedError
 
 

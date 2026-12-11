@@ -2,15 +2,25 @@
 
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef};
 use hashbrown::HashMap;
-use std::collections::{hash_map::RandomState, BTreeMap};
+use std::collections::hash_map::RandomState;
 
 const MAX_PENDING_KEYS: usize = 16_384;
 pub(super) type PolicyEvent = (&'static str, Vec<(ObjectKeyIdentity, u64)>);
 pub(super) type PolicyRelease = (ObjectKeyIdentity, bool, Option<usize>);
 
+struct RecencyEntry {
+    key: ObjectKeyData,
+    version: u64,
+    previous: Option<usize>,
+    next: Option<usize>,
+}
+
 pub(super) struct EvictionState {
-    versions: HashMap<ObjectKeyData, u64, RandomState>,
-    order: BTreeMap<u64, ObjectKeyData>,
+    positions: HashMap<ObjectKeyData, usize, RandomState>,
+    entries: Vec<Option<RecencyEntry>>,
+    available: Vec<usize>,
+    first: Option<usize>,
+    last: Option<usize>,
     next_version: u64,
     queued: bool,
     pending: Option<Vec<PolicyEvent>>,
@@ -20,8 +30,11 @@ pub(super) struct EvictionState {
 impl EvictionState {
     pub(super) fn new(queued: bool) -> Self {
         Self {
-            versions: HashMap::default(),
-            order: BTreeMap::new(),
+            positions: HashMap::default(),
+            entries: Vec::new(),
+            available: Vec::new(),
+            first: None,
+            last: None,
             next_version: 0,
             queued,
             pending: Some(Vec::new()),
@@ -30,11 +43,16 @@ impl EvictionState {
     }
 
     pub(super) fn version(&self, key: ObjectKeyRef<'_>) -> Option<u64> {
-        self.versions.get(&key).copied()
+        let position = *self.positions.get(&key)?;
+        Some(self.entries[position].as_ref().unwrap().version)
     }
 
-    pub(super) fn oldest(&self) -> impl ExactSizeIterator<Item = ObjectKeyRef<'_>> {
-        self.order.values().map(ObjectKeyData::as_key)
+    pub(super) fn len(&self) -> usize {
+        self.positions.len()
+    }
+
+    pub(super) fn oldest(&self) -> impl Iterator<Item = ObjectKeyRef<'_>> {
+        self.in_recency_order().map(|entry| entry.key.as_key())
     }
 
     pub(super) fn record<'a>(
@@ -46,18 +64,14 @@ impl EvictionState {
         // Within a request retain prefixes longer than later chunks.
         for key in keys.rev() {
             let version = self.next_version + 1;
-            let data = if let Some(previous) = self.versions.get_mut(&key) {
-                let data = self.order.remove(previous).unwrap();
-                *previous = version;
-                data
+            if let Some(&position) = self.positions.get(&key) {
+                self.move_to_end(position, version);
             } else if kind != "touched" {
-                self.versions.insert(key.into_owned(), version);
-                key.into_owned()
+                self.insert(key, version);
             } else {
                 continue;
-            };
+            }
             self.next_version = version;
-            self.order.insert(version, data);
             if self.queued && self.pending.is_some() {
                 event.push(key);
                 if self.pending_keys + event.len() > MAX_PENDING_KEYS {
@@ -84,20 +98,24 @@ impl EvictionState {
     }
 
     pub(super) fn remove(&mut self, key: ObjectKeyRef<'_>) {
-        if let Some(version) = self.versions.remove(&key) {
-            self.order.remove(&version);
+        if let Some(position) = self.positions.remove(&key) {
+            let entry = self.unlink(position);
+            self.available.push(position);
             if self.queued && self.pending.is_some() {
                 self.push(
                     "removed",
-                    vec![(ObjectKeyIdentity::from_data(key.into_owned()), version)],
+                    vec![(ObjectKeyIdentity::from_data(entry.key), entry.version)],
                 );
             }
         }
     }
 
     pub(super) fn reset(&mut self) {
-        self.versions.clear();
-        self.order.clear();
+        self.positions.clear();
+        self.entries.clear();
+        self.available.clear();
+        self.first = None;
+        self.last = None;
         self.pending = None;
     }
 
@@ -109,8 +127,8 @@ impl EvictionState {
         self.pending.replace(Vec::new()).unwrap_or_else(|| {
             let mut events = vec![("snapshot", Vec::new())];
             // Replay each run in admission order. Policies process each batch backwards.
-            for (&version, key) in &self.order {
-                let kind = if is_resident(key.as_key()) {
+            for entry in self.in_recency_order() {
+                let kind = if is_resident(entry.key.as_key()) {
                     "created"
                 } else {
                     "reserved"
@@ -119,8 +137,8 @@ impl EvictionState {
                     events.push((kind, Vec::new()));
                 }
                 events.last_mut().unwrap().1.push((
-                    ObjectKeyIdentity::from_data(key.as_key().into_owned()),
-                    version,
+                    ObjectKeyIdentity::from_data(entry.key.as_key().into_owned()),
+                    entry.version,
                 ));
             }
             for (_, keys) in &mut events {
@@ -128,6 +146,63 @@ impl EvictionState {
             }
             events
         })
+    }
+
+    fn in_recency_order(&self) -> impl Iterator<Item = &RecencyEntry> {
+        let mut position = self.first;
+        std::iter::from_fn(move || {
+            let entry = self.entries[position?].as_ref().unwrap();
+            position = entry.next;
+            Some(entry)
+        })
+    }
+
+    fn insert(&mut self, key: ObjectKeyRef<'_>, version: u64) {
+        let position = self.available.pop().unwrap_or_else(|| {
+            self.entries.push(None);
+            self.entries.len() - 1
+        });
+        self.positions.insert(key.into_owned(), position);
+        self.append(position, key.into_owned(), version);
+    }
+
+    fn move_to_end(&mut self, position: usize, version: u64) {
+        if self.last == Some(position) {
+            self.entries[position].as_mut().unwrap().version = version;
+        } else {
+            let entry = self.unlink(position);
+            self.append(position, entry.key, version);
+        }
+    }
+
+    fn append(&mut self, position: usize, key: ObjectKeyData, version: u64) {
+        self.entries[position] = Some(RecencyEntry {
+            key,
+            version,
+            previous: self.last,
+            next: None,
+        });
+        if let Some(last) = self.last {
+            self.entries[last].as_mut().unwrap().next = Some(position);
+        } else {
+            self.first = Some(position);
+        }
+        self.last = Some(position);
+    }
+
+    fn unlink(&mut self, position: usize) -> RecencyEntry {
+        let entry = self.entries[position].take().unwrap();
+        if let Some(previous) = entry.previous {
+            self.entries[previous].as_mut().unwrap().next = entry.next;
+        } else {
+            self.first = entry.next;
+        }
+        if let Some(next) = entry.next {
+            self.entries[next].as_mut().unwrap().previous = entry.previous;
+        } else {
+            self.last = entry.previous;
+        }
+        entry
     }
 
     fn push(&mut self, kind: &'static str, event: Vec<(ObjectKeyIdentity, u64)>) {

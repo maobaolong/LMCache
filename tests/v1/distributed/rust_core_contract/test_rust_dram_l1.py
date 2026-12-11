@@ -192,3 +192,44 @@ def test_policy_reaps_expired_staging_without_deleting_a_live_read(mode: str) ->
     assert l1.staging_bytes() == 0
     assert reader.read() == b"x"
     assert l1.residents(key) == [1]
+
+
+def test_native_lookup_retains_and_touches_only_the_prefix() -> None:
+    l1 = native.RustDramL1(64, alignment=8, external=True, eviction="rust")
+    resident = native.ObjectKeyBatch([b"a", b"b", b"d", b"e"], [0], "model")
+    reservations = l1.reserve_write(resident, 1, [False] * 4, layout=object())
+    writers = [handle for _, handle in reservations]
+    l1.finish_write(resident, writers)
+    del reservations, writers
+
+    request = native.ObjectKeyBatch([b"a", b"b", b"missing", b"d"], [0], "model")
+    assert l1.lookup_prefix(request, 1) == 1
+    assert l1.prefetch_locked_bytes() == 1
+    assert l1.read_locked_leases(request[:1]) is None
+    assert l1.read_locked_leases(request[1:2]) is not None
+    assert l1.read_locked_leases(request[3:]) is None
+    l1.finish_read_arrays(request[1:2], 1)
+    assert l1.prefetch_locked_bytes() == 0
+
+    assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)] == [
+        b"e",
+        b"d",
+        b"b",
+        b"a",
+    ]
+
+
+def test_expired_native_release_cannot_consume_renewed_reads() -> None:
+    l1 = native.RustDramL1(64, alignment=8, external=True, read_ttl_ms=100)
+    keys = native.ObjectKeyBatch([b"a", b"z"], [0], "model")
+    reservations = l1.reserve_write(keys, 1, [False] * 2, layout=object())
+    l1.finish_write(keys, [handle for _, handle in reservations])
+    first = l1.new_read_deadline()
+    assert l1.lookup_prefix(keys, 0) == 2
+    time.sleep(0.12)
+    second = l1.new_read_deadline()
+    assert l1.lookup_prefix(keys, 0) == 2
+    l1.finish_read_arrays(keys, 1, first)
+    assert l1.read_locked_leases(keys, second) is not None
+    l1.finish_read_arrays(keys, 1, second)
+    assert l1.read_locked_leases(keys, second) is None

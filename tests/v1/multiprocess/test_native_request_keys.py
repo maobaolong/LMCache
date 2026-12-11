@@ -26,8 +26,9 @@ from lmcache.v1.multiprocess.modules.lookup import LookupModule
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 
 
+@pytest.mark.parametrize("status_rpc", ["query", "wait"])
 def test_native_request_store_lookup_retrieve_and_release(
-    monkeypatch: pytest.MonkeyPatch, free_tcp_port: int
+    monkeypatch: pytest.MonkeyPatch, free_tcp_port: int, status_rpc: str
 ) -> None:
     pytest.importorskip("lmcache.v1.distributed._rust_core")
     config = parse_args(
@@ -85,6 +86,11 @@ def test_native_request_store_lookup_retrieve_and_release(
         client = RequestClientFactory.create(f"grpc://127.0.0.1:{free_tcp_port}")
         close.callback(client.close)
 
+        def read_status(request_id: str) -> int | None:
+            if status_rpc == "query":
+                return client.query_prefetch_status(request_id).result(timeout=5)
+            return client.wait_prefetch_status(request_id, 2.0).result(timeout=5)
+
         def reject_object_key(*args: object, **kwargs: object) -> None:
             pytest.fail("Packed MP fast path constructed a Python ObjectKey")
 
@@ -116,9 +122,8 @@ def test_native_request_store_lookup_retrieve_and_release(
         second = replace(first, request_id="second")
         for req in (first, second):
             client.lookup(req, 1).result(timeout=5)
-            assert (
-                client.wait_prefetch_status(req.request_id, 2.0).result(timeout=5) == 4
-            )
+            assert read_status(req.request_id) == 4
+            assert read_status(req.request_id) == 0
 
         for _ in range(2):
             client.free_lookup_locks(first, 1, ()).result(timeout=5)
@@ -136,10 +141,10 @@ def test_native_request_store_lookup_retrieve_and_release(
         # must consume the earlier capture, not the newer lock on chunk two.
         retry = replace(first, request_id="retry")
         client.lookup(retry, 1).result(timeout=5)
-        assert client.wait_prefetch_status("retry", 2.0).result(timeout=5) == 4
+        assert read_status("retry") == 4
         suffix = replace(retry, start=2)
         client.lookup(suffix, 1).result(timeout=5)
-        assert client.wait_prefetch_status("retry", 2.0).result(timeout=5) == 4
+        assert read_status("retry") == 4
         extra_only = replace(retry, end=0, chunk_hashes=b"")
         for _ in range(2):
             client.free_lookup_locks(extra_only, 1, ((0, 4),)).result(timeout=5)
