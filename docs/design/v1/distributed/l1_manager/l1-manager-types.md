@@ -204,10 +204,13 @@ also preserve request order. Staging, allocation, maintenance and
 eviction retain the exclusive registry lock.
 
 Lock the registry before a resident shard. A packed request releases
-its shard lock before entering the eviction policy. Recency stays in
-one total order, with earlier positions in a batch touched last so that
-eviction favors trailing chunks. Queued observers continue to receive
-movement and version events in policy order.
+its resident shard lock before entering the eviction policy. The
+built-in policy keeps 64 recency lists. Each update takes one policy
+shard lock and assigns a global version while holding it. Eviction
+merges the heads by version while holding the registry exclusively.
+Earlier positions in a request are still touched last, even when
+concurrent requests interleave. Queued observers still use the
+original single event sequence and version checks.
 
 The lookup creates a deadline before taking read locks. In Rust,
 readout and release recheck it while holding each shard lock. A delayed

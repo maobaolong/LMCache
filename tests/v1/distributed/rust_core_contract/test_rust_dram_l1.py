@@ -233,3 +233,26 @@ def test_expired_native_release_cannot_consume_renewed_reads() -> None:
     assert l1.read_locked_leases(keys, second) is not None
     l1.finish_read_arrays(keys, 1, second)
     assert l1.read_locked_leases(keys, second) is None
+
+
+def test_lru_evicts_the_globally_oldest_keys_after_touch() -> None:
+    l1 = native.RustDramL1(2048, alignment=8, external=True, eviction="rust")
+    hashes = [i.to_bytes(2, "little") for i in range(128)]
+    batch = native.ObjectKeyBatch(hashes, [0], "model")
+    l1.finish_write(
+        batch,
+        [
+            handle
+            for _, handle in l1.reserve_write(batch, 1, [False] * 128, layout=object())
+        ],
+    )
+    touched = hashes[::3] + hashes[6:8]
+    l1.touch_policy_keys(native.ObjectKeyBatch(touched, [0], "model"))
+
+    expected = list(reversed(hashes))
+    for key in reversed(touched):
+        expected.remove(key)
+        expected.append(key)
+    actual = [key.chunk_hash for key, _, _ in l1.evict_lru(0.25)]
+    actual.extend(key.chunk_hash for key, _, _ in l1.evict_lru(1.0))
+    assert actual == expected
