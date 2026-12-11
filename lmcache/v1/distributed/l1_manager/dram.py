@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pinned-DRAM L1 manager."""
 
-# Standard
-from collections.abc import Iterable
-
 # First Party
 from lmcache.v1.distributed.api import (
     L1BackendType,
@@ -12,7 +9,7 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
 )
-from lmcache.v1.distributed.config import DRAML1ManagerConfig, L1ManagerConfig
+from lmcache.v1.distributed.config import L1ManagerConfig
 from lmcache.v1.distributed.internal_api import L1PrefetchProbe
 from lmcache.v1.distributed.l1_manager.base import (
     BaseL1Manager,
@@ -20,7 +17,6 @@ from lmcache.v1.distributed.l1_manager.base import (
     l1_mgr_synchronized,
     validate_read_locks,
 )
-from lmcache.v1.distributed.l1_manager.resident_index import NativeResidentIndex
 from lmcache.v1.distributed.memory_manager import L1MemoryManager
 
 
@@ -38,12 +34,7 @@ class DramL1Manager(BaseL1Manager, L1PrefetchProbe):
             config: L1 settings; ``gds_l1_config`` and ``devdax_path`` must be
                 unset (the factory picks another medium for those).
         """
-        residents = None
-        if isinstance(config, DRAML1ManagerConfig) and config.resident_index == "rust":
-            residents = NativeResidentIndex()
-        super().__init__(
-            config, L1MemoryManager(config.memory_config), resident_index=residents
-        )
+        super().__init__(config, L1MemoryManager(config.memory_config))
 
     @l1_mgr_synchronized
     def reserve_prefetch_hits(
@@ -66,13 +57,8 @@ class DramL1Manager(BaseL1Manager, L1PrefetchProbe):
         positions: list[int] = []
         reserved: list[ObjectKey] = []
         entries: list[L1ObjectState] = []
-        table = self._objects
-        matches: Iterable[L1ObjectState | None]
-        if isinstance(table, NativeResidentIndex):
-            matches = table.get_many(keys)
-        else:
-            matches = map(table.get, keys)
-        for position, (key, entry) in enumerate(zip(keys, matches, strict=True)):
+        for position, key in enumerate(keys):
+            entry = self._objects.get(key)
             if entry is None:
                 continue
             for _ in range(count):

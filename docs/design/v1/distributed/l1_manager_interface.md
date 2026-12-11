@@ -54,27 +54,25 @@ DramL1Manager DevDaxL1Manager GdsL1Manager
                  + hot-plug, owns_range
 ```
 
-## DRAM resident index
+## Native DRAM implementation
 
-A tagged DRAM pool can select the Rust resident table with
-`resident_index="rust"`. The routing stays in the existing
-`DramL1Manager` and uses the same `L1ManagerInterface`. Committed entries
-are owned by Rust's shard tables and point to the ordinary Python
-`L1ObjectState`. The Python `ObjectKey` hash and equality still define
-identity. Shard-local batch lookups scatter results back to input positions,
-preserving duplicates and misses for prefetch. Maintenance snapshots use
-insertion order so bulk delete and close follow existing manager ordering.
+The opt-in Rust DRAM manager implements the full lifecycle. Python adapts
+the MP API to packed key batches, owns the pinned PyTorch allocation and
+dispatches listener notifications after state changes. Rust owns aligned
+suballocation, tagged writes, admission, resident and temporary entries,
+read and write TTLs, read locks, recency, and native LRU eviction. Retained
+views carry a lease so a block cannot be reused while an exported view
+still references it. Deleting an expired writer invalidates its grant.
 
-The manager lock spans all table accesses and the matching lock-count
-updates. A prefetch gathers the row's resident entries under that lock,
-takes the TTL read locks, then reports the reservation through the existing
-listener and event path. The Rust index does not allocate buffers, commit
-staging entries, take read locks, or select eviction candidates.
-
-This is the resident-index portion of
-[ApostaC's L1 prototype](https://github.com/ApostaC/LMCache/blob/169889a8f824c5411a03a697e8635a82c43402b7/rust/l1_index/src/index.rs).
-The standalone benchmark in the source fork measures more work in Rust than
-the integrated path, so its timings do not establish serving performance.
+The [ApostaC prototype](https://github.com/ApostaC/LMCache/tree/169889a8f824c5411a03a697e8635a82c43402b7/rust/l1_index)
+supplies the prehashed shard tables, reusable slots, inline short hashes,
+batch grouping, and per-shard recency logs. The newest tick identifies a live
+log record. The oldest live heads are merged, skipping readers and live
+writers in the same native transaction that applies eviction. Within each
+request, LRU retains earlier chunks longer, matching the production prefix
+policy. The transaction lock covers cross-shard state changes and allocator
+accounting, so the standalone prototype's fine-grained lock scaling does not
+describe the backend.
 
 ## Addressing a particular L1
 

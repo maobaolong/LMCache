@@ -38,6 +38,7 @@ from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
     L1ManagerConfig,
     L1MemoryManagerConfig,
@@ -115,8 +116,6 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
     # First Party
     from lmcache.v1.distributed.config import (
         EvictionConfig,
-        L1ManagerConfig,
-        L1MemoryManagerConfig,
         StorageManagerConfig,
     )
     from lmcache.v1.distributed.storage_manager import StorageManager
@@ -705,15 +704,22 @@ def test_inline_strategy_store_shape_mismatch_releases_reservations() -> None:
     assert _obj_key(2, 1) not in sm.objs
 
 
-@pytest.mark.parametrize("use_shm", [False, True], ids=["inline", "shm"])
+@pytest.mark.parametrize(
+    ("use_shm", "implementation"),
+    [
+        pytest.param(False, "python", id="inline"),
+        pytest.param(True, "python", id="shm"),
+        pytest.param(False, "rust", id="rust-inline"),
+    ],
+)
 @pytest.mark.parametrize("window_tokens", [-1, 512], ids=["full", "sliding"])
 def test_single_compressed_group_worker_server_roundtrip(
-    use_shm: bool, window_tokens: int, unused_tcp_port: int
+    use_shm: bool, implementation: str, window_tokens: int, unused_tcp_port: int
 ) -> None:
-    """A single compressed group survives real RPC, storage and retrieval.
+    """Round-trip compressed tensors over real RPC, storage and retrieval.
 
-    Both transports must preserve the physical slot layout and the absolute
-    chunk positions when a sliding window drops the leading chunks.
+    Preserve physical slots and absolute chunk positions when the sliding
+    window drops the leading chunks.
     """
     chunk_tokens = 512
     tokens_per_block = 256
@@ -721,15 +727,21 @@ def test_single_compressed_group_worker_server_roundtrip(
     num_blocks = 6
     # macOS shm_open caps names at 31 bytes incl. leading '/'.
     shm_name = f"lmcache_l1_pool_{uuid4().hex[:12]}" if use_shm else ""
+    if implementation == "rust":
+        pytest.importorskip("lmcache.v1.distributed._rust_core")
+    eviction = EvictionConfig(eviction_policy="LRU")
     config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
-            memory_config=L1MemoryManagerConfig(
-                size_in_bytes=8 * 1024 * 1024,
-                use_lazy=False,
-                shm_name=shm_name,
-            )
+        l1_manager_config=DRAML1ManagerConfig.from_dict(
+            {
+                "tag": "_default",
+                "size_gb": 8 / 1024,
+                "implementation": implementation,
+                "use_lazy": False,
+                "shm_name": shm_name,
+            },
+            eviction,
         ),
-        eviction_config=EvictionConfig(eviction_policy="LRU"),
+        eviction_config=eviction,
     )
     engine = MPCacheServerContext(config, chunk_size=chunk_tokens)
     module = EngineDrivenTransferModule(engine)

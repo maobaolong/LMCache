@@ -27,7 +27,6 @@ from lmcache.v1.distributed.config import (
     L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
-    parse_args,
 )
 from lmcache.v1.distributed.error import L1Error, L1ReconfigureError
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
@@ -355,78 +354,6 @@ def test_single_manager_write_prefetch_and_read(
     assert store.get_l1_usage() == (4096, 4096)
     assert store.report_status()["l1_manager"] == manager.report_status()
     store.publish_capacity()
-
-
-def test_rust_resident_index_from_server_config(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Route writes, batched prefetch and deletion through the configured L1."""
-    native = pytest.importorskip("lmcache.v1.distributed._rust_core")
-    monkeypatch.setattr(
-        memory_management,
-        "_allocate_cpu_memory",
-        lambda size, *args, **kwargs: torch.empty(size, dtype=torch.uint8),
-    )
-    monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
-    config = parse_args(
-        [
-            "--l1-manager",
-            '{"type":"DRAM","tag":"_default","size_gb":0.001,'
-            '"use_lazy":false,"resident_index":"rust"}',
-            "--eviction-policy",
-            "noop",
-        ]
-    )
-    calls: list[list[ObjectKey]] = []
-    native_index = native.ResidentIndex
-
-    class TracedIndex:
-        # Record the actual native batched call, keeping native storage active.
-        def __init__(self) -> None:
-            self.index = native_index()
-
-        def __len__(self) -> int:
-            return len(self.index)
-
-        def __getattr__(self, name: str) -> object:
-            return getattr(self.index, name)
-
-        def get_many(self, keys: list[ObjectKey]) -> list[object]:
-            calls.append(keys)
-            return self.index.get_many(keys)
-
-    monkeypatch.setattr(native, "ResidentIndex", TracedIndex)
-    store = StorageManager(config)
-    try:
-        first = ObjectKey(b"same", "model", 0, tags={"a": "first"})
-        second = ObjectKey(b"same", "model", 0, tags={"a": "second"})
-        missing = ObjectKey(b"same", "model", 0, tags={"a": "miss"})
-        keys = [first, second]
-        objects = store.reserve_write(keys, LAYOUT)
-        for index, obj in enumerate(objects.values(), start=1):
-            assert obj.tensor is not None
-            obj.tensor.fill_(index)
-        store.finish_write(keys, l1_owners_of(objects))
-        query = [ObjectKey(identity=key.identity) for key in keys] + [missing]
-        handle = store.submit_prefetch_task(
-            single_row_spec(query, LAYOUT, allowed_l2_memory_tags=frozenset())
-        )
-        result = store.query_prefetch_status(handle)
-        assert calls == [query]
-        assert result is not None and result.hit_cells[0].popcount() == 2
-        with store.read_prefetched_results(keys, result.l1_owners) as read:
-            assert read is not None
-            for index, obj in enumerate(read, start=1):
-                assert obj.tensor is not None and torch.all(obj.tensor == index)
-        store.finish_read_prefetched(keys, l1_owners=result.l1_owners)
-        manager = store.l1_managers()[0]
-        assert manager.delete(keys) == {key: L1Error.SUCCESS for key in keys}
-        assert manager.reserve_read(keys) == {
-            key: (L1Error.KEY_NOT_EXIST, None) for key in keys
-        }
-        assert store.memcheck()
-    finally:
-        store.close()
 
 
 def test_single_l1_completion_trace_replays_without_process_local_owners(

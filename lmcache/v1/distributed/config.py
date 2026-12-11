@@ -28,6 +28,7 @@ from lmcache.v1.platform import current_device_spec
 logger = init_logger(__name__)
 
 _L1ConfigT = TypeVar("_L1ConfigT", bound="L1ManagerConfig")
+L1EvictionImplementation = Literal["python", "queued", "rust"]
 
 
 def _l1_number(
@@ -563,8 +564,18 @@ class EvictionConfig:
 class DRAML1ManagerConfig(L1ManagerConfig):
     """DRAM configuration parsed from a tagged --l1-manager JSON object."""
 
-    resident_index: Literal["python", "rust"] = "python"
-    """Storage for committed objects in this DRAM L1."""
+    implementation: Literal["python", "rust"] = "python"
+    eviction_implementation: L1EvictionImplementation = "python"
+
+    @staticmethod
+    def _validate_rust_pool(
+        use_lazy: bool, shm_name: str, hugepages: bool, mlock: bool
+    ) -> None:
+        if use_lazy or shm_name or hugepages or mlock:
+            raise ValueError(
+                "Rust DRAM requires a preallocated private pool without "
+                "shared memory, hugepages or mlock"
+            )
 
     @classmethod
     def from_dict(
@@ -602,19 +613,31 @@ class DRAML1ManagerConfig(L1ManagerConfig):
                 "shm_name",
                 "use_hugepages",
                 "mlock",
-                "resident_index",
+                "implementation",
+                "eviction_implementation",
             },
         )
-        resident_index = values.get("resident_index", "python")
-        if resident_index == "rust":
-            config.resident_index = "rust"
-        elif resident_index != "python":
-            raise ValueError("DRAM resident_index must be 'python' or 'rust'")
-        use_lazy = _l1_bool(values, "use_lazy", True)
+        implementation = values.get("implementation", "python")
+        if implementation != "python" and implementation != "rust":
+            raise ValueError("DRAM implementation must be 'python' or 'rust'")
+        config.implementation = "rust" if implementation == "rust" else "python"
+        native_lru = (
+            implementation == "rust"
+            and config.eviction is not None
+            and config.eviction.eviction_policy == "LRU"
+        )
+        config.eviction_implementation = cast(
+            L1EvictionImplementation,
+            values.get("eviction_implementation", "rust" if native_lru else "python"),
+        )
+        use_lazy = _l1_bool(values, "use_lazy", implementation == "python")
         hugepages = _l1_bool(values, "use_hugepages", False)
         shm_name = values.get("shm_name", "")
         if not isinstance(shm_name, str):
             raise ValueError("shm_name must be a string")
+        mlock = _l1_bool(values, "mlock", False)
+        if implementation == "rust":
+            cls._validate_rust_pool(use_lazy, shm_name, hugepages, mlock)
         if shm_name and use_lazy:
             raise ValueError("shm_name cannot coexist with use_lazy")
         config.memory_config = replace(
@@ -623,11 +646,39 @@ class DRAML1ManagerConfig(L1ManagerConfig):
             init_size_in_bytes=int(_l1_number(values, "init_size_gb", 20) * (1 << 30)),
             shm_name=shm_name,
             use_hugepages=hugepages,
-            mlock=_l1_bool(values, "mlock", False),
+            mlock=mlock,
         )
         if hugepages:
             _check_hugepage_availability(config.memory_config.size_in_bytes)
+        config._validate_eviction_implementation()
         return config
+
+    def validate_implementation(self) -> None:
+        """Check that the DRAM pool and eviction implementations are compatible."""
+        self._validate_eviction_implementation()
+        if self.implementation == "python":
+            return
+        if self.implementation != "rust":
+            raise ValueError("DRAM implementation must be 'python' or 'rust'")
+        memory = self.memory_config
+        if self.gds_l1_config is not None or memory.devdax_path:
+            raise ValueError("Rust DRAM implementation requires a DRAM pool")
+        self._validate_rust_pool(
+            memory.use_lazy, memory.shm_name, memory.use_hugepages, memory.mlock
+        )
+
+    def _validate_eviction_implementation(self) -> None:
+        mode = self.eviction_implementation
+        if mode not in ("python", "queued", "rust"):
+            raise ValueError("eviction_implementation must be python, queued or rust")
+        if mode != "python" and self.implementation != "rust":
+            raise ValueError("Native eviction state requires a Rust DRAM pool")
+        if mode == "rust" and (
+            self.eviction is None or self.eviction.eviction_policy != "LRU"
+        ):
+            raise ValueError(
+                "Rust eviction implementation requires eviction_policy LRU"
+            )
 
 
 @dataclass
@@ -1050,7 +1101,8 @@ def add_storage_manager_args(
         help=(
             "Tagged L1 JSON: type (DRAM, DEVDAX, GDS, SHADOW), tag and backend "
             "fields. Owned L1s require size_gb; SHADOW requires segment and "
-            "must follow an owned L1. Repeat for multiple L1s."
+            "must follow an owned L1. DRAM accepts implementation 'python' "
+            "(default) or 'rust' (preallocated pool). Repeat for multiple L1s."
         ),
     )
     # L1 Memory Manager Config
