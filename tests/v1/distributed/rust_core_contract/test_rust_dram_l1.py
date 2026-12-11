@@ -3,6 +3,8 @@
 """Storage and lifetime contracts for the native DRAM L1."""
 
 # Standard
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import time
 
 # Third Party
@@ -51,8 +53,9 @@ def test_retained_handle_prevents_reuse_after_delete() -> None:
     assert l1.reserve_write(batch, 8, [False])[0][0] == L1Error.SUCCESS.value
 
 
-def test_write_expiry_cannot_publish_a_new_generation() -> None:
-    l1 = native.RustDramL1(16, alignment=8, write_ttl_ms=50)
+@pytest.mark.parametrize("eviction", ["python", "rust"])
+def test_write_expiry_cannot_publish_a_new_generation(eviction: str) -> None:
+    l1 = native.RustDramL1(16, alignment=8, write_ttl_ms=50, eviction=eviction)
     batch = native.ObjectKeyBatch([b"a"], [0], "model")
     _, old = l1.reserve_write(batch, 8, [False])[0]
     time.sleep(0.075)
@@ -65,8 +68,9 @@ def test_write_expiry_cannot_publish_a_new_generation() -> None:
     assert l1.reserve_read(batch)[0][1].read() == b"new-data"
 
 
-def test_failed_batch_reservation_rolls_back_the_pool() -> None:
-    l1 = native.RustDramL1(8, alignment=8)
+@pytest.mark.parametrize("eviction", ["python", "rust"])
+def test_failed_batch_reservation_rolls_back_the_pool(eviction: str) -> None:
+    l1 = native.RustDramL1(8, alignment=8, eviction=eviction)
     batch = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
     assert (
         l1.reserve_write(batch, 1, [False, False])
@@ -86,8 +90,9 @@ def test_unwritten_space_cannot_be_published() -> None:
     assert l1.memory_usage() == (0, 8)
 
 
-def test_duplicate_key_does_not_consume_a_second_allocation() -> None:
-    l1 = native.RustDramL1(8, alignment=8)
+@pytest.mark.parametrize("eviction", ["python", "rust"])
+def test_duplicate_key_does_not_consume_a_second_allocation(eviction: str) -> None:
+    l1 = native.RustDramL1(8, alignment=8, eviction=eviction)
     batch = native.ObjectKeyBatch([b"a", b"a"], [0], "model")
     results = l1.reserve_write(batch, 8, [False, False])
     assert [code for code, _ in results] == [
@@ -95,6 +100,61 @@ def test_duplicate_key_does_not_consume_a_second_allocation() -> None:
         L1Error.KEY_NOT_WRITABLE.value,
     ]
     assert l1.memory_usage() == (8, 8)
+
+
+def test_packed_writers_race_for_each_key_and_can_abort() -> None:
+    count = 128
+    l1 = native.RustDramL1(count * 16, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch(
+        [i.to_bytes(2, "little") for i in range(count)], [0], "model"
+    )
+    start = Barrier(2)
+    layout = object()
+
+    def reserve():
+        start.wait(timeout=5)
+        return [
+            handle
+            for _, handle in l1.reserve_write(
+                batch, 8, [False] * count, "shared", layout=layout
+            )
+        ]
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(reserve)
+        second = executor.submit(reserve)
+        left, right = first.result(timeout=5), second.result(timeout=5)
+    assert all((a is None) != (b is None) for a, b in zip(left, right, strict=True))
+    assert l1.staging_bytes() == count * 8
+    assert l1.memory_usage() == (count * 8, count * 16)
+    codes = l1.finish_write_and_delete(batch, left, "shared")
+    codes += l1.finish_write_and_delete(batch, right, "shared")
+    assert codes.count(L1Error.SUCCESS.value) == count
+    assert l1.staging_bytes() == 0
+    del first, second, left, right
+    assert l1.memory_usage() == (0, count * 16)
+
+
+def test_counted_eviction_keeps_a_released_lease_alive() -> None:
+    l1 = native.RustDramL1(16, alignment=8, external=True, eviction="rust")
+    keys = native.ObjectKeyBatch([b"hot", b"cold"], [0], "model")
+    handles = [
+        handle
+        for _, handle in l1.reserve_write(keys, 8, [False, False], layout=object())
+    ]
+    assert l1.finish_write(keys, handles) == [L1Error.SUCCESS.value] * 2
+    del handles
+    assert l1.lookup_prefix(keys, 0) == 2
+    read = l1.read_lease_batch(keys)
+    assert len(read) == 2
+    assert l1.evict_lru(1.0, count=1) == []
+    l1.finish_read_arrays(keys, 1)
+    assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0, count=1)] == [b"cold"]
+    assert l1.memory_usage() == (16, 16)
+    del read
+    assert l1.memory_usage() == (8, 16)
+    assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0, count=1)] == [b"hot"]
+    assert l1.memory_usage() == (0, 16)
 
 
 def test_owner_drop_revokes_outstanding_write_grants() -> None:
@@ -106,8 +166,11 @@ def test_owner_drop_revokes_outstanding_write_grants() -> None:
         handle.write(b"late-dma")
 
 
-def test_admission_reserves_the_winning_resident_before_returning() -> None:
-    l1 = native.RustDramL1(16, alignment=8)
+@pytest.mark.parametrize("eviction", ["python", "rust"])
+def test_admission_reserves_the_winning_resident_before_returning(
+    eviction: str,
+) -> None:
+    l1 = native.RustDramL1(16, alignment=8, eviction=eviction)
     batch = native.ObjectKeyBatch([b"a"], [0], "model")
     _, first = l1.reserve_write(batch, 1, [False], "first")[0]
     _, second = l1.reserve_write(batch, 1, [False], "second")[0]

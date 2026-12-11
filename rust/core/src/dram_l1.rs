@@ -43,28 +43,96 @@ struct Arena {
 }
 
 impl Arena {
+    fn allocate_batch(
+        arena: &Arc<Mutex<Self>>,
+        size: usize,
+        alignment: usize,
+        layout: Option<&Arc<Py<PyAny>>>,
+        count: usize,
+    ) -> Option<Vec<Arc<Block>>> {
+        let extent = size.checked_add(alignment - 1)? & !(alignment - 1);
+        let mut allocator = arena.lock().unwrap();
+        let mut remaining = count;
+        let mut ranges = Vec::new();
+        while remaining != 0 {
+            let Some((&offset, &available)) =
+                allocator.free.iter().find(|(_, len)| **len >= extent)
+            else {
+                for (offset, cells) in ranges {
+                    allocator.release(offset, cells * extent);
+                }
+                return None;
+            };
+            let cells = remaining.min(available / extent);
+            let used = extent * cells;
+            allocator.free.remove(&offset);
+            if available > used {
+                allocator.free.insert(offset + used, available - used);
+            }
+            allocator.used += used;
+            ranges.push((offset, cells));
+            remaining -= cells;
+        }
+        drop(allocator);
+        Some(
+            ranges
+                .into_iter()
+                .flat_map(|(offset, cells)| {
+                    (0..cells).map(move |position| offset + position * extent)
+                })
+                .map(|offset| {
+                    Arc::new(Block {
+                        arena: Arc::clone(arena),
+                        offset,
+                        size,
+                        extent,
+                        layout: layout.cloned(),
+                        used_size: AtomicUsize::new(size),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    #[cfg(test)]
     fn allocate(
         arena: &Arc<Mutex<Self>>,
         size: usize,
         alignment: usize,
         layout: Option<Arc<Py<PyAny>>>,
     ) -> Option<Arc<Block>> {
-        let extent = size.checked_add(alignment - 1)? & !(alignment - 1);
-        let mut allocator = arena.lock().unwrap();
-        let (&offset, &available) = allocator.free.iter().find(|(_, len)| **len >= extent)?;
-        allocator.free.remove(&offset);
-        if available > extent {
-            allocator.free.insert(offset + extent, available - extent);
+        Self::allocate_batch(arena, size, alignment, layout.as_ref(), 1)?.pop()
+    }
+
+    fn release_batch(blocks: Vec<Arc<Block>>) {
+        let Some(first) = blocks.first() else {
+            return;
+        };
+        let arena = Arc::clone(&first.arena);
+        // A pinned reader holds another Arc after a key leaves the index.
+        // Only coalesce extents for which eviction owns the last reference.
+        let mut regions: Vec<_> = blocks
+            .into_iter()
+            .filter_map(|block| {
+                Arc::try_unwrap(block).ok().map(|mut block| {
+                    let extent = std::mem::take(&mut block.extent);
+                    (block.offset, extent)
+                })
+            })
+            .collect();
+        regions.sort_unstable_by_key(|&(offset, _)| offset);
+        let mut arena = arena.lock().unwrap();
+        let mut regions = regions.into_iter().peekable();
+        while let Some((offset, mut extent)) = regions.next() {
+            while let Some(&(next, size)) = regions.peek() {
+                if next != offset + extent || next / arena.segment != offset / arena.segment {
+                    break;
+                }
+                extent += size;
+                regions.next();
+            }
+            arena.release(offset, extent);
         }
-        allocator.used += extent;
-        Some(Arc::new(Block {
-            arena: Arc::clone(arena),
-            offset,
-            size,
-            extent,
-            layout,
-            used_size: AtomicUsize::new(size),
-        }))
     }
 
     fn release(&mut self, mut offset: usize, mut extent: usize) {
@@ -98,7 +166,9 @@ struct Block {
 
 impl Drop for Block {
     fn drop(&mut self) {
-        self.arena.lock().unwrap().release(self.offset, self.extent);
+        if self.extent != 0 {
+            self.arena.lock().unwrap().release(self.offset, self.extent);
+        }
     }
 }
 
@@ -232,6 +302,32 @@ impl MemoryHandle {
     }
 }
 
+/// One Python owner for a packed read. Materialize individual leases only
+/// when compatibility callers need MemoryObj views.
+#[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
+pub(super) struct ReadLeaseBatch(Vec<MemoryHandle>);
+
+#[pymethods]
+impl ReadLeaseBatch {
+    fn __len__(&self) -> usize {
+        self.0.len()
+    }
+
+    fn handles(&self) -> Vec<MemoryHandle> {
+        self.0.clone()
+    }
+
+    fn host_regions(&self, base: usize) -> Vec<(u128, usize, usize)> {
+        self.0
+            .iter()
+            .map(|lease| {
+                let offset = lease.offset();
+                (base as u128 + offset as u128, offset, lease.used_size())
+            })
+            .collect()
+    }
+}
+
 struct Staged {
     block: Arc<Block>,
     grant: Arc<WriteGrant>,
@@ -314,6 +410,8 @@ struct ResidentShard {
     vacant: Vec<u32>,
     prefetched: HashSet<u32>,
     recency: VecDeque<(u64, u32)>,
+    staging: NativeIndex<ObjectKeyData, StagedWriters, RandomState>,
+    staging_bytes: usize,
 }
 
 impl ResidentShard {
@@ -331,9 +429,9 @@ impl ResidentShard {
         self.slots[id as usize].as_mut().unwrap()
     }
 
-    fn insert(&mut self, key: ObjectKeyRef<'_>, hash: u64, value: Resident) {
-        if self.find(key, hash).is_some() {
-            return;
+    fn insert(&mut self, key: ObjectKeyRef<'_>, hash: u64, value: Resident) -> u32 {
+        if let Some(id) = self.find(key, hash) {
+            return id;
         }
         let slot = Some(ResidentSlot {
             hash,
@@ -352,6 +450,7 @@ impl ResidentShard {
         let slots = &self.slots;
         self.table
             .insert_unique(hash, id, |&id| slots[id as usize].as_ref().unwrap().hash);
+        id
     }
 
     fn remove(&mut self, id: u32) -> ResidentSlot {
@@ -456,7 +555,12 @@ impl Default for ResidentIndex {
     fn default() -> Self {
         let hash = RandomState::new();
         Self {
-            shards: std::array::from_fn(|_| RwLock::new(ResidentShard::default())),
+            shards: std::array::from_fn(|_| {
+                RwLock::new(ResidentShard {
+                    staging: NativeIndex::with_hasher(hash.clone()),
+                    ..ResidentShard::default()
+                })
+            }),
             hash,
         }
     }
@@ -531,14 +635,6 @@ impl ResidentIndex {
         let shard = self.shards[index].get_mut().unwrap();
         let id = shard.find(*key, hash)?;
         Some(&mut shard.slot_mut(id).value)
-    }
-
-    fn insert(&mut self, key: ObjectKeyRef<'_>, value: Resident) {
-        let (index, hash) = self.locate(key);
-        self.shards[index]
-            .get_mut()
-            .unwrap()
-            .insert(key, hash, value);
     }
 
     fn remove_unlocked(
@@ -626,6 +722,161 @@ impl StagedWriters {
     }
 }
 
+impl ResidentShard {
+    fn staged_writers(&self, key: ObjectKeyRef<'_>, hash: u64) -> Option<&StagedWriters> {
+        self.staging
+            .raw_entry()
+            .from_key_hashed_nocheck(hash, &key)
+            .map(|(_, writers)| writers)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_write(
+        &mut self,
+        key: ObjectKeyRef<'_>,
+        hash: u64,
+        block: Arc<Block>,
+        tag: &Arc<str>,
+        deadline: Instant,
+        initialized: bool,
+        temporary: bool,
+        staging_tick: Option<u64>,
+    ) -> Outcome {
+        self.staging_bytes += block.size;
+        let grant = Arc::new(WriteGrant {
+            deadline,
+            state: Mutex::new(WriteState {
+                active: true,
+                initialized,
+            }),
+        });
+        let writers = self
+            .staging
+            .raw_entry_mut()
+            .from_key_hashed_nocheck(hash, &key);
+        let writers = match writers {
+            hashbrown::hash_map::RawEntryMut::Occupied(row) => row.into_mut(),
+            hashbrown::hash_map::RawEntryMut::Vacant(row) => {
+                row.insert_hashed_nocheck(hash, key.into_owned(), StagedWriters::default())
+                    .1
+            }
+        };
+        if let Some(tick) = staging_tick {
+            *writers.tick.get_mut() = (*writers.tick.get_mut()).max(tick);
+        }
+        writers.insert(
+            Arc::clone(tag),
+            Staged {
+                block: Arc::clone(&block),
+                grant: Arc::clone(&grant),
+                temporary,
+            },
+        );
+        (
+            Code::Success as u32,
+            Some(MemoryHandle {
+                block,
+                access: Access::Write(grant),
+            }),
+        )
+    }
+
+    fn discard_expired_writer(
+        &mut self,
+        key: ObjectKeyRef<'_>,
+        hash: u64,
+        tag: &str,
+        now: Instant,
+    ) -> bool {
+        if let hashbrown::hash_map::RawEntryMut::Occupied(mut row) = self
+            .staging
+            .raw_entry_mut()
+            .from_key_hashed_nocheck(hash, &key)
+        {
+            let writers = row.get_mut();
+            if let Some(staged) = writers.get(tag) {
+                if staged.grant.is_live(now) {
+                    return false;
+                }
+                staged.grant.revoke();
+                self.staging_bytes -= staged.block.size;
+                writers.remove(tag);
+            }
+            if writers.is_empty() {
+                row.remove();
+            }
+        }
+        true
+    }
+
+    // Use the precomputed hash and the batch tick while the caller owns the shard.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_write(
+        &mut self,
+        key: ObjectKeyRef<'_>,
+        hash: u64,
+        handle: Option<&MemoryHandle>,
+        tag: &str,
+        now: Instant,
+        admit: bool,
+        tick: Option<u64>,
+    ) -> Code {
+        let hashbrown::hash_map::RawEntryMut::Occupied(mut row) = self
+            .staging
+            .raw_entry_mut()
+            .from_key_hashed_nocheck(hash, &key)
+        else {
+            return Code::Missing;
+        };
+        let writers = row.get_mut();
+        let Some(staged) = writers.get(tag) else {
+            return Code::Missing;
+        };
+        let Some(MemoryHandle {
+            access: Access::Write(grant),
+            ..
+        }) = handle
+        else {
+            return Code::WrongState;
+        };
+        if !Arc::ptr_eq(grant, &staged.grant) {
+            return Code::WrongState;
+        }
+        {
+            let mut writer = grant.state.lock().unwrap();
+            if !writer.active || now >= grant.deadline || (admit && !writer.initialized) {
+                return Code::WrongState;
+            }
+            writer.active = false;
+        }
+        let staged = writers.remove(tag).unwrap();
+        self.staging_bytes -= staged.block.size;
+        if writers.is_empty() {
+            row.remove();
+        } else if admit {
+            *writers.tick.get_mut() = 0;
+        }
+        if admit {
+            let id = self.insert(
+                key,
+                hash,
+                Resident {
+                    block: staged.block,
+                    temporary: staged.temporary,
+                    readers: 0,
+                    deadline: now,
+                    epoch: 0,
+                    prefetched: false,
+                },
+            );
+            if let Some(tick) = tick {
+                self.record(id, tick);
+            }
+        }
+        Code::Success
+    }
+}
+
 enum EvictionCandidate {
     Resident { shard: usize, id: u32 },
     Staged(ObjectKeyData),
@@ -634,8 +885,6 @@ enum EvictionCandidate {
 #[derive(Default)]
 struct Index {
     resident: ResidentIndex,
-    staging: NativeIndex<ObjectKeyData, StagedWriters, RandomState>,
-    staging_bytes: usize,
     eviction: Mutex<Option<EvictionState>>,
     native_lru: bool,
     ticks: AtomicU64,
@@ -643,8 +892,8 @@ struct Index {
 
 impl Drop for Index {
     fn drop(&mut self) {
-        for writers in self.staging.values() {
-            for staged in writers.values() {
+        for shard in self.resident.shards_mut() {
+            for staged in shard.staging.values().flat_map(StagedWriters::values) {
                 staged.grant.revoke();
             }
         }
@@ -678,41 +927,43 @@ impl Index {
             if let Some(id) = shard.find(key, hash) {
                 shard.record(id, tick);
                 shard.compact_recency();
-            } else if let Some(writers) = self.staging.get_mut(&key) {
+            } else if let Some(writers) = shard.staging.get_mut(&key) {
                 *writers.tick.get_mut() = tick;
             }
         }
         *self.ticks.get_mut() = tick;
     }
 
-    fn native_eviction_candidates(&mut self, ratio: f64, now: Instant) -> Vec<EvictionCandidate> {
+    fn native_eviction_candidates(
+        &mut self,
+        ratio: f64,
+        count_override: Option<usize>,
+        now: Instant,
+    ) -> Vec<EvictionCandidate> {
         // Staging-only entries lack a resident slot and retain their own tick.
-        let mut staged_count = 0;
-        let mut staged_candidates: Vec<_> = self
-            .staging
-            .iter()
-            .filter_map(|(key, writers)| {
-                let tick = writers.tick.load(Ordering::Relaxed);
-                if tick == 0 {
-                    return None;
-                }
-                staged_count += 1;
-                writers
-                    .values()
-                    .any(|entry| !entry.grant.is_live(now))
-                    .then_some((tick, key))
-            })
-            .collect();
-        staged_candidates.sort_unstable_by_key(|&(tick, _)| tick);
-        let mut staged_candidates = staged_candidates.into_iter().peekable();
         let mut streams = self.resident.shards.each_mut().map(|lock| {
             let shard = lock.get_mut().unwrap();
             shard.compact_recency();
             shard.prune_recency_front();
             shard
         });
+        let mut staged_count = 0;
+        let mut staged_candidates = Vec::new();
+        for (index, shard) in streams.iter().enumerate() {
+            for (key, writers) in &shard.staging {
+                let tick = writers.tick.load(Ordering::Relaxed);
+                if tick != 0 {
+                    staged_count += 1;
+                    if writers.values().any(|entry| !entry.grant.is_live(now)) {
+                        staged_candidates.push((tick, index, key.as_key().into_owned()));
+                    }
+                }
+            }
+        }
+        staged_candidates.sort_unstable_by_key(|&(tick, _, _)| tick);
+        let mut staged_candidates = staged_candidates.into_iter().peekable();
         let count = staged_count + streams.iter().map(|shard| shard.table.len()).sum::<usize>();
-        let target = ((count as f64 * ratio) as usize).max(1);
+        let target = count_override.unwrap_or_else(|| ((count as f64 * ratio) as usize).max(1));
         let mut heap = BinaryHeap::new();
         let mut offsets = [0; RESIDENT_SHARDS];
         let advance = |shard: &mut ResidentShard, offset: &mut usize| {
@@ -721,9 +972,12 @@ impl Index {
                 if shard.slots[id as usize].as_ref().is_some_and(|slot| {
                     slot.tick == tick
                         && (!slot.value.is_locked(now)
-                            || self.staging.get(&slot.key.as_key()).is_some_and(|writers| {
-                                writers.values().any(|entry| !entry.grant.is_live(now))
-                            }))
+                            || shard
+                                .staging
+                                .get(&slot.key.as_key())
+                                .is_some_and(|writers| {
+                                    writers.values().any(|entry| !entry.grant.is_live(now))
+                                }))
                 }) {
                     return Some((tick, id));
                 }
@@ -737,13 +991,13 @@ impl Index {
         }
         let mut selected = Vec::new();
         while selected.len() < target {
-            if let Some(&(staged_tick, _)) = staged_candidates.peek() {
+            if let Some((staged_tick, _, _)) = staged_candidates.peek() {
                 if heap
                     .peek()
-                    .is_none_or(|&Reverse((tick, _, _))| staged_tick < tick)
+                    .is_none_or(|&Reverse((tick, _, _))| *staged_tick < tick)
                 {
                     selected.push(EvictionCandidate::Staged(
-                        staged_candidates.next().unwrap().1.as_key().into_owned(),
+                        staged_candidates.next().unwrap().2,
                     ));
                     continue;
                 }
@@ -769,8 +1023,10 @@ impl Index {
             EvictionCandidate::Staged(key) => self.evict(key.as_key(), now),
             EvictionCandidate::Resident { shard, id } => {
                 let resident = self.resident.shards[shard].get_mut().unwrap();
-                if !self.staging.is_empty()
-                    && self.staging.contains_key(&resident.slot(id).key.as_key())
+                if !resident.staging.is_empty()
+                    && resident
+                        .staging
+                        .contains_key(&resident.slot(id).key.as_key())
                 {
                     let key = resident.slot(id).key.as_key().into_owned();
                     return self.evict(key.as_key(), now);
@@ -780,6 +1036,92 @@ impl Index {
                 Some((ObjectKeyIdentity::from_data(slot.key), true, Some(size)))
             }
         }
+    }
+
+    /// Snapshot the oldest unlocked slots and revalidate them at deletion,
+    /// without stopping unrelated writers and readers across the registry.
+    /// Expired staging entries take the path that also revokes writer grants.
+    fn evict_grouped(
+        &self,
+        ratio: f64,
+        count_override: Option<usize>,
+    ) -> Option<Vec<PolicyRelease>> {
+        let now = Instant::now();
+        let mut count = 0;
+        for lock in &self.resident.shards {
+            let shard = lock.read().unwrap();
+            count += shard.table.len();
+            for writers in shard.staging.values() {
+                if writers.values().any(|staged| now >= staged.grant.deadline) {
+                    return None;
+                }
+                count += usize::from(writers.tick.load(Ordering::Relaxed) != 0);
+            }
+        }
+        let target = count_override.unwrap_or_else(|| ((count as f64 * ratio) as usize).max(1));
+        let mut evicted = Vec::new();
+        let mut candidates = Vec::new();
+        while evicted.len() < target {
+            let want = target - evicted.len();
+            let per_shard = (want.div_ceil(RESIDENT_SHARDS) * 2).clamp(1, 64).min(want);
+            let mut cutoff = u64::MAX;
+            candidates.clear();
+            for (index, lock) in self.resident.shards.iter().enumerate() {
+                let mut shard = lock.write().unwrap();
+                shard.prune_recency_front();
+                let mut selected = 0;
+                for &(tick, id) in &shard.recency {
+                    let Some(slot) = shard.slots[id as usize].as_ref() else {
+                        continue;
+                    };
+                    if slot.tick != tick
+                        || slot.value.is_locked(now)
+                        || (!shard.staging.is_empty()
+                            && shard.staging.contains_key(&slot.key.as_key()))
+                    {
+                        continue;
+                    }
+                    if selected == per_shard {
+                        cutoff = cutoff.min(tick);
+                        break;
+                    }
+                    candidates.push((tick, index, id));
+                    selected += 1;
+                }
+            }
+            candidates.sort_unstable_by_key(|&(tick, _, _)| tick);
+            let take = candidates
+                .partition_point(|&(tick, _, _)| tick < cutoff)
+                .min(want);
+            let oldest = &mut candidates[..take];
+            oldest.sort_unstable_by_key(|&(tick, shard, _)| (shard, tick));
+            let before = evicted.len();
+            let mut blocks = Vec::with_capacity(take);
+            for group in oldest.chunk_by(|left, right| left.1 == right.1) {
+                let index = group[0].1;
+                let mut shard = self.resident.shards[index].write().unwrap();
+                let now = Instant::now();
+                for &(tick, _, id) in group {
+                    if shard.slots[id as usize].as_ref().is_some_and(|slot| {
+                        slot.tick == tick
+                            && !slot.value.is_locked(now)
+                            && (shard.staging.is_empty()
+                                || !shard.staging.contains_key(&slot.key.as_key()))
+                    }) {
+                        let ResidentSlot { key, value, .. } = shard.remove(id);
+                        let size = value.block.used_size.load(Ordering::Relaxed);
+                        blocks.push(value.block);
+                        evicted.push((tick, (ObjectKeyIdentity::from_data(key), true, Some(size))));
+                    }
+                }
+            }
+            Arena::release_batch(blocks);
+            if before == evicted.len() {
+                break;
+            }
+        }
+        evicted.sort_unstable_by_key(|(tick, _)| *tick);
+        Some(evicted.into_iter().map(|(_, release)| release).collect())
     }
 
     fn lookup_grouped(
@@ -848,7 +1190,7 @@ impl Index {
                 let tick = first_tick + (end - probe.position - 1) as u64;
                 if let Some(id) = shard.find(probe.key, probe.hash) {
                     shard.record(id, tick);
-                } else if let Some(writers) = self.staging.get(&probe.key) {
+                } else if let Some(writers) = shard.staging.get(&probe.key) {
                     writers.tick.fetch_max(tick, Ordering::Relaxed);
                 }
             }
@@ -857,11 +1199,11 @@ impl Index {
     }
 
     fn forget_absent_key(&mut self, key: ObjectKeyRef<'_>) {
-        if !self.staging.contains_key(&key) {
+        let (index, hash) = self.resident.locate(key);
+        let shard = self.resident.shards[index].get_mut().unwrap();
+        if !shard.staging.contains_key(&key) && shard.find(key, hash).is_none() {
             if let Some(policy) = self.eviction.get_mut().unwrap().as_mut() {
-                if !self.resident.contains_exclusive(&key) {
-                    policy.remove(key);
-                }
+                policy.remove(key);
             }
         }
     }
@@ -872,42 +1214,38 @@ impl Index {
         resident
             .find(key, hash)
             .is_some_and(|id| !resident.slot(id).value.is_locked(now))
-            || self
+            || resident
                 .staging
                 .get(&key)
                 .is_some_and(|writers| writers.values().any(|entry| !entry.grant.is_live(now)))
     }
 
     fn evict(&mut self, key: ObjectKeyRef<'_>, now: Instant) -> Option<PolicyRelease> {
-        let staged_before = self.staging_bytes;
+        let (index, _) = self.resident.locate(key);
+        let staged_before = self.resident.shards[index].get_mut().unwrap().staging_bytes;
         let (code, size) = self.delete(key, now, false, false);
         let removed = matches!(code, Code::Success);
         // A live reader or writer can keep the key while expired writers are reclaimed.
-        (removed || staged_before != self.staging_bytes).then(|| {
-            (
-                ObjectKeyIdentity::from_data(key.into_owned()),
-                removed,
-                size.filter(|_| removed),
-            )
-        })
+        (removed || staged_before != self.resident.shards[index].get_mut().unwrap().staging_bytes)
+            .then(|| {
+                (
+                    ObjectKeyIdentity::from_data(key.into_owned()),
+                    removed,
+                    size.filter(|_| removed),
+                )
+            })
     }
 
     fn discard_expired_writer(&mut self, key: ObjectKeyRef<'_>, tag: &str, now: Instant) -> bool {
-        if let Some(writers) = self.staging.get_mut(&key) {
-            if let Some(staged) = writers.get(tag) {
-                if staged.grant.is_live(now) {
-                    return false;
-                }
-                staged.grant.revoke();
-                self.staging_bytes -= staged.block.size;
-                writers.remove(tag);
-            }
-            if writers.is_empty() {
-                self.staging.remove(&key);
-                self.forget_absent_key(key);
-            }
+        let (index, hash) = self.resident.locate(key);
+        let allowed = self.resident.shards[index]
+            .get_mut()
+            .unwrap()
+            .discard_expired_writer(key, hash, tag, now);
+        if allowed {
+            self.forget_absent_key(key);
         }
-        true
+        allowed
     }
 
     fn finish_write(
@@ -918,53 +1256,15 @@ impl Index {
         now: Instant,
         admit: bool,
     ) -> Code {
-        let Some(writers) = self.staging.get_mut(&key) else {
-            return Code::Missing;
-        };
-        let Some(staged) = writers.get(tag) else {
-            return Code::Missing;
-        };
-        let Some(MemoryHandle {
-            access: Access::Write(grant),
-            ..
-        }) = handle
-        else {
-            return Code::WrongState;
-        };
-        if !Arc::ptr_eq(grant, &staged.grant) {
-            return Code::WrongState;
-        }
-        {
-            let mut writer = grant.state.lock().unwrap();
-            if !writer.active || now >= grant.deadline || (admit && !writer.initialized) {
-                return Code::WrongState;
-            }
-            writer.active = false;
-        }
-        let staged = writers.remove(tag).unwrap();
-        self.staging_bytes -= staged.block.size;
-        if writers.is_empty() {
-            self.staging.remove(&key);
-        } else if admit {
-            *writers.tick.get_mut() = 0;
-        }
-        if admit {
-            self.resident.insert(
-                key,
-                Resident {
-                    block: staged.block,
-                    temporary: staged.temporary,
-                    readers: 0,
-                    deadline: now,
-                    epoch: 0,
-                    prefetched: false,
-                },
-            );
-        }
-        if !admit {
+        let (index, hash) = self.resident.locate(key);
+        let code = self.resident.shards[index]
+            .get_mut()
+            .unwrap()
+            .finish_write(key, hash, handle, tag, now, admit, None);
+        if !admit && matches!(code, Code::Success) {
             self.forget_absent_key(key);
         }
-        Code::Success
+        code
     }
 
     fn delete(
@@ -974,19 +1274,21 @@ impl Index {
         force: bool,
         clear: bool,
     ) -> (Code, Option<usize>) {
+        let (index, _) = self.resident.locate(key);
+        let shard = self.resident.shards[index].get_mut().unwrap();
         let mut removed = false;
-        if let Some(writers) = self.staging.get_mut(&key) {
+        if let Some(writers) = shard.staging.get_mut(&key) {
             writers.retain(|staged| {
                 if !force && staged.grant.is_live(now) {
                     return true;
                 }
                 staged.grant.revoke();
-                self.staging_bytes -= staged.block.size;
+                shard.staging_bytes -= staged.block.size;
                 removed = true;
                 false
             });
             if writers.is_empty() {
-                self.staging.remove(&key);
+                shard.staging.remove(&key);
             } else if !clear {
                 return (Code::Locked, None);
             }
@@ -997,7 +1299,12 @@ impl Index {
         };
         if removed || size.is_some() {
             // A successful removal leaves no resident to check again.
-            if !self.staging.contains_key(&key) {
+            if !self.resident.shards[index]
+                .get_mut()
+                .unwrap()
+                .staging
+                .contains_key(&key)
+            {
                 if let Some(policy) = self.eviction.get_mut().unwrap().as_mut() {
                     policy.remove(key);
                 }
@@ -1015,6 +1322,7 @@ pub(super) struct RustDramL1 {
     // Writers with cross-key or staging operations take the registry exclusively.
     // Packed reads share it and lock only the shard of the current key.
     state: RwLock<Index>,
+    eviction_gate: RwLock<()>,
     arena: Arc<Mutex<Arena>>,
     alignment: usize,
     write_ttl: Duration,
@@ -1075,6 +1383,7 @@ impl RustDramL1 {
         state.native_lru = native_lru;
         Ok(Self {
             state: RwLock::new(state),
+            eviction_gate: RwLock::new(()),
             arena: Arc::new(Mutex::new(Arena {
                 bytes,
                 capacity,
@@ -1112,6 +1421,16 @@ impl RustDramL1 {
             ));
         }
         Ok(py.detach(|| {
+            if let Some(results) = self.reserve_grouped(
+                batch,
+                size,
+                &temporary,
+                tag,
+                allow_resident,
+                layout.as_ref(),
+            ) {
+                return results;
+            }
             let mut state = self.state.write().unwrap();
             let now = Instant::now();
             let mut eligible = Vec::new();
@@ -1119,44 +1438,35 @@ impl RustDramL1 {
             let mut results = vec![outcome(Code::NotWritable); temporary.len()];
             for (position, key) in batch.keys().enumerate() {
                 if !seen.insert(key)
-                    || (!allow_resident && state.resident.contains_key(&key))
+                    || (!allow_resident && state.resident.contains_exclusive(&key))
                     || !state.discard_expired_writer(key, tag, now)
                 {
                     continue;
                 }
                 eligible.push((position, key));
             }
-            let blocks: Option<Vec<_>> = eligible
-                .iter()
-                .map(|_| Arena::allocate(&self.arena, size, self.alignment, layout.clone()))
-                .collect();
+            let blocks = Arena::allocate_batch(
+                &self.arena,
+                size,
+                self.alignment,
+                layout.as_ref(),
+                eligible.len(),
+            );
             if let Some(blocks) = blocks {
-                state.staging_bytes += blocks.len() * size;
                 let deadline = Instant::now() + self.write_ttl;
                 let writer_tag: Arc<str> = Arc::from(tag);
                 for ((position, key), block) in eligible.into_iter().zip(blocks) {
-                    let writers = state.staging.entry(key.into_owned()).or_default();
-                    let grant = Arc::new(WriteGrant {
+                    let (index, hash) = state.resident.locate(key);
+                    let shard = state.resident.shards[index].get_mut().unwrap();
+                    results[position] = shard.stage_write(
+                        key,
+                        hash,
+                        block,
+                        &writer_tag,
                         deadline,
-                        state: Mutex::new(WriteState {
-                            active: true,
-                            initialized: self.external,
-                        }),
-                    });
-                    writers.insert(
-                        Arc::clone(&writer_tag),
-                        Staged {
-                            block: Arc::clone(&block),
-                            grant: Arc::clone(&grant),
-                            temporary: temporary[position],
-                        },
-                    );
-                    results[position] = (
-                        Code::Success as u32,
-                        Some(MemoryHandle {
-                            block,
-                            access: Access::Write(grant),
-                        }),
+                        self.external,
+                        temporary[position],
+                        None,
                     );
                 }
             } else {
@@ -1200,6 +1510,42 @@ impl RustDramL1 {
         let handles = owned_handles(batch, handles)?;
         let count = read_locks.clamp(1, 128);
         Ok(py.detach(|| {
+            let state = self.state.read().unwrap();
+            if state.native_lru {
+                let len = handles.len();
+                let plan = state.resident.plan(batch.keys());
+                let base = state.ticks_for_batch(len);
+                let mut results = vec![outcome(Code::Missing); len];
+                for index in plan.active_shards() {
+                    let mut shard = state.resident.shards[index].write().unwrap();
+                    let now = Instant::now();
+                    for probe in plan.group(index) {
+                        let tick = base + (len - probe.position - 1) as u64;
+                        let code = shard.finish_write(
+                            probe.key,
+                            probe.hash,
+                            handles[probe.position].as_ref(),
+                            tag,
+                            now,
+                            true,
+                            Some(tick),
+                        );
+                        results[probe.position] = if matches!(code, Code::Success) {
+                            let id = shard
+                                .find(probe.key, probe.hash)
+                                .expect("committed resident");
+                            let resident = &mut shard.slot_mut(id).value;
+                            resident.lock_read(now, self.read_ttl, count);
+                            (code as u32, Some(resident.read_handle(count)))
+                        } else {
+                            outcome(code)
+                        };
+                    }
+                    shard.compact_recency();
+                }
+                return results;
+            }
+            drop(state);
             let mut state = self.state.write().unwrap();
             let now = Instant::now();
             let results: Vec<_> = batch
@@ -1259,6 +1605,8 @@ impl RustDramL1 {
     /// Lock the uncached suffix through the first miss and touch the full hit prefix.
     fn lookup_prefix(&self, py: Python<'_>, batch: &ObjectKeyBatch, covered: usize) -> usize {
         py.detach(|| {
+            // Grouped prefix discovery borrows permanent slot positions.
+            let _eviction = self.eviction_gate.read().unwrap();
             let state = self.state.read().unwrap();
             if state.native_lru && batch.keys().len() >= 32 {
                 if let Some(found) = state.lookup_grouped(batch, covered, self.read_ttl) {
@@ -1386,6 +1734,17 @@ impl RustDramL1 {
         })
     }
 
+    #[pyo3(signature = (batch, deadline=None))]
+    fn read_lease_batch(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        deadline: Option<&NativeReadDeadline>,
+    ) -> Option<ReadLeaseBatch> {
+        self.read_locked_leases(py, batch, deadline)
+            .map(ReadLeaseBatch)
+    }
+
     /// Release aggregate locks used by the Python L1 interface.
     /// The second field is the byte length of a deleted temporary object.
     fn finish_read_by_key(
@@ -1436,13 +1795,17 @@ impl RustDramL1 {
     fn keys(&self, py: Python<'_>) -> Vec<ObjectKeyIdentity> {
         py.detach(|| {
             let mut state = self.state.write().unwrap();
-            let Index {
-                resident, staging, ..
-            } = &mut *state;
-            resident
+            state
+                .resident
                 .shards_mut()
-                .flat_map(|shard| shard.slots.iter().flatten().map(|slot| &slot.key))
-                .chain(staging.keys())
+                .flat_map(|shard| {
+                    shard
+                        .slots
+                        .iter()
+                        .flatten()
+                        .map(|slot| &slot.key)
+                        .chain(shard.staging.keys())
+                })
                 .map(|key| ObjectKeyIdentity::from_data(key.as_key().into_owned()))
                 .collect()
         })
@@ -1525,15 +1888,25 @@ impl RustDramL1 {
         }))
     }
 
-    /// Select and discard LRU candidates under the same native index lock.
-    fn evict_lru(&self, py: Python<'_>, ratio: f64) -> Vec<PolicyRelease> {
+    /// Select and discard LRU candidates, optionally bounded by an exact count.
+    #[pyo3(signature = (ratio, *, count=None))]
+    fn evict_lru(&self, py: Python<'_>, ratio: f64, count: Option<usize>) -> Vec<PolicyRelease> {
         py.detach(|| {
-            let mut state = self.state.write().unwrap();
-            if !state.native_lru || !(ratio > 0.0 && ratio <= 1.0) {
+            if count == Some(0) || (count.is_none() && !(ratio > 0.0 && ratio <= 1.0)) {
                 return Vec::new();
             }
+            let _eviction = self.eviction_gate.write().unwrap();
+            let state = self.state.read().unwrap();
+            if !state.native_lru {
+                return Vec::new();
+            }
+            if let Some(released) = state.evict_grouped(ratio, count) {
+                return released;
+            }
+            drop(state);
+            let mut state = self.state.write().unwrap();
             let now = Instant::now();
-            let candidates = state.native_eviction_candidates(ratio, now);
+            let candidates = state.native_eviction_candidates(ratio, count, now);
             candidates
                 .into_iter()
                 .filter_map(|candidate| state.evict_candidate(candidate, now))
@@ -1599,14 +1972,16 @@ impl RustDramL1 {
             let mut staging_count = 0;
             let mut write_locked = 0;
             let mut temporary = 0;
-            for staged in state.staging.values().flat_map(|writers| writers.values()) {
-                staging_count += 1;
-                write_locked += usize::from(staged.grant.is_live(now));
-                temporary += usize::from(staged.temporary);
-            }
             let mut read_locked = 0;
             let mut resident_count = 0;
+            let mut staging_bytes = 0;
             for shard in state.resident.shards_mut() {
+                staging_bytes += shard.staging_bytes;
+                for staged in shard.staging.values().flat_map(StagedWriters::values) {
+                    staging_count += 1;
+                    write_locked += usize::from(staged.grant.is_live(now));
+                    temporary += usize::from(staged.temporary);
+                }
                 resident_count += shard.table.len();
                 for entry in shard.slots.iter().flatten().map(|slot| &slot.value) {
                     read_locked += usize::from(entry.is_locked(now));
@@ -1616,7 +1991,7 @@ impl RustDramL1 {
             HashMap::from([
                 ("total_object_count", resident_count + staging_count),
                 ("staging_object_count", staging_count),
-                ("staging_bytes", state.staging_bytes),
+                ("staging_bytes", staging_bytes),
                 ("temporary_count", temporary),
                 ("write_locked_count", write_locked),
                 ("read_locked_count", read_locked),
@@ -1655,7 +2030,7 @@ impl RustDramL1 {
                         let (index, hash) = state.resident.locate(key);
                         let shard = state.resident.shards[index].get_mut().unwrap();
                         let slot = shard.remove(shard.find(key, hash).unwrap());
-                        if let Some(writers) = state.staging.get_mut(&key) {
+                        if let Some(writers) = shard.staging.get_mut(&key) {
                             *writers.tick.get_mut() = slot.tick;
                         }
                         state.forget_absent_key(key);
@@ -1686,7 +2061,13 @@ impl RustDramL1 {
     }
 
     fn staging_bytes(&self) -> usize {
-        self.state.write().unwrap().staging_bytes
+        self.state
+            .write()
+            .unwrap()
+            .resident
+            .shards_mut()
+            .map(|shard| shard.staging_bytes)
+            .sum()
     }
 
     fn reset(&self, py: Python<'_>) {
@@ -1711,6 +2092,92 @@ impl RustDramL1 {
 }
 
 impl RustDramL1 {
+    /// Discover contenders without taking an exclusive registry lock. Claim
+    /// the whole byte budget up front, then publish each shard independently.
+    /// Under allocation pressure retry with the exclusive path so that races
+    /// and duplicate positions cannot produce a false batch OOM.
+    fn reserve_grouped(
+        &self,
+        batch: &ObjectKeyBatch,
+        size: usize,
+        temporary: &[bool],
+        tag: &str,
+        allow_resident: bool,
+        layout: Option<&Arc<Py<PyAny>>>,
+    ) -> Option<Vec<Outcome>> {
+        let state = self.state.read().unwrap();
+        if !state.native_lru || self.write_ttl.is_zero() {
+            return None;
+        }
+        let plan = state.resident.plan(batch.keys());
+        let mut results = vec![outcome(Code::NotWritable); temporary.len()];
+        let mut eligible = vec![false; temporary.len()];
+        let mut seen = HashTable::with_capacity(temporary.len());
+        let mut count = 0;
+        for index in plan.active_shards() {
+            let shard = state.resident.shards[index].read().unwrap();
+            let now = Instant::now();
+            for probe in plan.group(index) {
+                if seen
+                    .find(probe.hash, |key: &Probe<'_>| key.key == probe.key)
+                    .is_some()
+                    || (!allow_resident && shard.find(probe.key, probe.hash).is_some())
+                    || shard
+                        .staged_writers(probe.key, probe.hash)
+                        .and_then(|writers| writers.get(tag))
+                        .is_some_and(|staged| staged.grant.is_live(now))
+                {
+                    continue;
+                }
+                seen.insert_unique(probe.hash, probe, |key| key.hash);
+                eligible[probe.position] = true;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Some(results);
+        }
+        let mut blocks = Arena::allocate_batch(&self.arena, size, self.alignment, layout, count)?;
+        let writer_tag: Arc<str> = Arc::from(tag);
+        let base = state.ticks_for_batch(temporary.len());
+        for index in plan.active_shards() {
+            let mut probes = plan
+                .group(index)
+                .filter(|p| eligible[p.position])
+                .peekable();
+            if probes.peek().is_none() {
+                continue;
+            }
+            let mut shard = state.resident.shards[index].write().unwrap();
+            let now = Instant::now();
+            let deadline = now + self.write_ttl;
+            for probe in probes {
+                let resident = shard.find(probe.key, probe.hash);
+                if (!allow_resident && resident.is_some())
+                    || !shard.discard_expired_writer(probe.key, probe.hash, tag, now)
+                {
+                    continue;
+                }
+                let tick = base + (temporary.len() - probe.position - 1) as u64;
+                results[probe.position] = shard.stage_write(
+                    probe.key,
+                    probe.hash,
+                    blocks.pop().unwrap(),
+                    &writer_tag,
+                    deadline,
+                    self.external,
+                    temporary[probe.position],
+                    resident.is_none().then_some(tick),
+                );
+                if let Some(id) = resident {
+                    shard.record(id, tick);
+                }
+            }
+            shard.compact_recency();
+        }
+        Some(results)
+    }
+
     fn release_reads(
         &self,
         py: Python<'_>,
@@ -1751,7 +2218,7 @@ impl RustDramL1 {
                         .then(|| entry.block.used_size.load(Ordering::Relaxed));
                     if removed.is_some() {
                         let slot = shard.remove(id);
-                        if let Some(writers) = state.staging.get(&probe.key) {
+                        if let Some(writers) = shard.staging.get(&probe.key) {
                             writers.tick.fetch_max(slot.tick, Ordering::Relaxed);
                         } else {
                             removed_keys.push(probe.key);
@@ -1813,6 +2280,32 @@ impl RustDramL1 {
     ) -> PyResult<Vec<u32>> {
         let handles = owned_handles(batch, handles)?;
         Ok(py.detach(|| {
+            let state = self.state.read().unwrap();
+            if state.native_lru {
+                let len = handles.len();
+                let plan = state.resident.plan(batch.keys());
+                let base = state.ticks_for_batch(len);
+                let mut results = vec![Code::Missing as u32; len];
+                for index in plan.active_shards() {
+                    let mut shard = state.resident.shards[index].write().unwrap();
+                    let now = Instant::now();
+                    for probe in plan.group(index) {
+                        let tick = admit.then(|| base + (len - probe.position - 1) as u64);
+                        results[probe.position] = shard.finish_write(
+                            probe.key,
+                            probe.hash,
+                            handles[probe.position].as_ref(),
+                            tag,
+                            now,
+                            admit,
+                            tick,
+                        ) as u32;
+                    }
+                    shard.compact_recency();
+                }
+                return results;
+            }
+            drop(state);
             let mut state = self.state.write().unwrap();
             let now = Instant::now();
             let results: Vec<_> = batch
