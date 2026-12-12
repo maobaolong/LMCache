@@ -1350,7 +1350,7 @@ class PrefetchController(StorageControllerInterface):
     def _lock_l1_keys(self, request: InFlightPrefetchRequest) -> None:
         """Read-lock every key of the request that is resident in an allowed
         L1 manager and record the hits in ``l1_locked_keys`` and
-        ``found_cells``.
+        ``found_cells`` in request row order.
 
         Args:
             request: The request whose keys are looked up.
@@ -1359,7 +1359,6 @@ class PrefetchController(StorageControllerInterface):
             Locks are taken regardless of the lock mode; under ``NO_LOCK``
             they are released when the request finishes.
         """
-        flattened_keys = request.get_flattened_keys()
         num_rows = len(request.key_groups)
         num_cols = len(request.key_groups[0].keys)
         completed = False
@@ -1369,30 +1368,22 @@ class PrefetchController(StorageControllerInterface):
                     l1_manager.get_memory_tags(), request.allowed_l1_memory_tags
                 ):
                     continue
-                result = {
-                    key: reserved
-                    for row in request.key_groups
-                    for key, reserved in l1_manager.reserve_read(
-                        row.keys, row.num_kv_readers
-                    ).items()
-                }
-                res_bitmap = Bitmap(len(flattened_keys))
+                found = Bitmap2D.zeros(num_rows, num_cols)
+                # Cleanup needs earlier rows if a later reservation fails.
+                request.key_states.l1_locked_keys[l1_idx] = found
                 locked_keys: list[ObjectKey] = []
-                for i, key in enumerate(flattened_keys):
-                    error, _obj = result[key]
-                    if error != L1Error.SUCCESS:
-                        continue
-                    res_bitmap.set(i)
-                    locked_keys.append(key)
+                for row, row_bitmap in zip(request.key_groups, found, strict=True):
+                    reserved = l1_manager.reserve_read(row.keys, row.num_kv_readers)
+                    for column, key in enumerate(row.keys):
+                        error, _obj = reserved[key]
+                        if error == L1Error.SUCCESS:
+                            row_bitmap.set(column)
+                            locked_keys.append(key)
                 # Hits stay pinned for the request until it is consumed, like
                 # loads from L2, so they count against the watermark too.
                 if locked_keys:
                     l1_manager.track_prefetch_locked(locked_keys)
-                l1_found_bitmap = _scatter_bitmaps_full_global(
-                    res_bitmap, num_rows, num_cols
-                )
-                request.key_states.l1_locked_keys[l1_idx] = l1_found_bitmap
-                request.found_cells += l1_found_bitmap
+                request.found_cells += found
             completed = True
         finally:
             if not completed:
