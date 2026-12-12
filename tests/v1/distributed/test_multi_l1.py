@@ -16,11 +16,13 @@ import torch
 # First Party
 from lmcache.cli.commands.trace._dispatch import ReplayContext, build_default_dispatcher
 from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
     MemoryTags,
     ObjectKey,
+    PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.config import (
     EvictionConfig,
@@ -29,7 +31,7 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.error import L1Error, L1ReconfigureError
-from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1OperationResult
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 from lmcache.v1.mp_observability.event import Event, EventType
@@ -498,6 +500,38 @@ def test_failed_peer_lookup_releases_earlier_locks(
     with pytest.raises(RuntimeError, match="lookup failed"):
         store.submit_prefetch_task(single_row_spec([key(1)], LAYOUT, num_kv_readers=4))
     assert primary.report_status()["read_locked_count"] == 0
+    assert store.memcheck()
+
+
+def test_failed_later_row_lookup_releases_earlier_locks(
+    storage_factory: StorageFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, (manager,) = storage_factory((4096,))
+    first_key = key(1)
+    second_key = ObjectKey(first_key.chunk_hash, first_key.model_name, kv_rank=1)
+    objects = store.reserve_write([first_key], LAYOUT)
+    store.finish_write(list(objects), l1_owners_of(objects))
+    reserve_read = manager.reserve_read
+
+    def fail_second_row(
+        keys: list[ObjectKey], read_locks: int
+    ) -> dict[ObjectKey, L1OperationResult]:
+        if keys == [second_key]:
+            raise RuntimeError("lookup failed")
+        return reserve_read(keys, read_locks)
+
+    monkeypatch.setattr(manager, "reserve_read", fail_second_row)
+    spec = PrefetchTaskSpec(
+        key_groups=[
+            GroupedObjectKeys([first_key], 0, LAYOUT, num_kv_readers=4),
+            GroupedObjectKeys([second_key], 0, LAYOUT),
+        ],
+        allowed_l2_memory_tags=frozenset(),
+    )
+    with pytest.raises(RuntimeError, match="lookup failed"):
+        store.submit_prefetch_task(spec)
+    assert manager.report_status()["read_locked_count"] == 0
     assert store.memcheck()
 
 
