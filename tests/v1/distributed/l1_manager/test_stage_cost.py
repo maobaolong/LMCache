@@ -359,3 +359,13 @@ def test_width_and_rank_do_not_change_key_equality(width):
         assert set(m.evict(2)) == set(keys)
     finally:
         m.close()
+
+
+def test_named_writer_survives_default_abort(mgr):
+    mgr.reserve_write([A], [False], L, "background")
+    mgr.reserve_write([A], [False], L)
+    assert mgr.finish_write_and_delete([A])[A] is E.SUCCESS
+    assert mgr.get_staging_memory_usage() == 64
+    assert mgr.delete([A])[A] is E.KEY_IS_LOCKED
+    assert mgr.finish_write([A], "background")[A] is E.SUCCESS
+    assert mgr.memcheck()
