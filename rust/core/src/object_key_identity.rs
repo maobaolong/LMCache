@@ -42,10 +42,36 @@ impl From<ContextFields> for ObjectKeyContext {
     }
 }
 
+/// Store the usual rank inline. The Python contract also accepts arbitrary
+/// precision integers, so every constructor uses the same lossless conversion.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum KvRank {
+    Small(i64),
+    Large(Arc<BigInt>),
+}
+
+impl From<BigInt> for KvRank {
+    fn from(value: BigInt) -> Self {
+        match i64::try_from(&value) {
+            Ok(rank) => Self::Small(rank),
+            Err(_) => Self::Large(Arc::new(value)),
+        }
+    }
+}
+
+impl KvRank {
+    fn to_bigint(&self) -> BigInt {
+        match self {
+            Self::Small(rank) => BigInt::from(*rank),
+            Self::Large(rank) => (**rank).clone(),
+        }
+    }
+}
+
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct ObjectKeyData {
     chunk_hash: Vec<u8>,
-    kv_rank: BigInt,
+    kv_rank: KvRank,
     context: Arc<ObjectKeyContext>,
 }
 
@@ -53,7 +79,7 @@ pub(super) struct ObjectKeyData {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ObjectKeyRef<'a> {
     pub(super) chunk_hash: &'a [u8],
-    pub(super) kv_rank: &'a BigInt,
+    pub(super) kv_rank: &'a KvRank,
     pub(super) context: &'a Arc<ObjectKeyContext>,
 }
 
@@ -103,7 +129,7 @@ impl ObjectKeyIdentity {
     ) -> Self {
         Self::from_data(ObjectKeyData {
             chunk_hash,
-            kv_rank,
+            kv_rank: kv_rank.into(),
             context,
         })
     }
@@ -246,7 +272,7 @@ impl ObjectKeyIdentity {
             let mut hasher = DefaultHasher::new();
             // Preserve the original Python hash, including all context fields.
             self.data.chunk_hash.hash(&mut hasher);
-            self.data.kv_rank.hash(&mut hasher);
+            self.data.kv_rank.to_bigint().hash(&mut hasher);
             self.data.context.fields.hash(&mut hasher);
             hasher.finish()
         })
@@ -259,7 +285,7 @@ impl ObjectKeyIdentity {
     ) -> PyResult<(Bound<'py, PyType>, Bound<'py, PyTuple>)> {
         let args = (
             self.chunk_hash(py),
-            &self.data.kv_rank,
+            self.kv_rank(),
             self.model_name(py)?,
             &self.data.context.fields.object_group_id,
             self.cache_salt(py)?,
@@ -274,8 +300,8 @@ impl ObjectKeyIdentity {
     }
 
     #[getter]
-    fn kv_rank(&self) -> &BigInt {
-        &self.data.kv_rank
+    fn kv_rank(&self) -> BigInt {
+        self.data.kv_rank.to_bigint()
     }
 
     #[getter]
@@ -351,7 +377,7 @@ mod tests {
         assert!(Arc::ptr_eq(first.context, &first_context));
         assert_eq!(first.chunk_hash, b"first");
         assert_eq!(last.chunk_hash, b"last");
-        assert_eq!(last.kv_rank, &BigInt::from(5));
+        assert_eq!(last.kv_rank, &KvRank::Small(5));
         assert!(batch.get_key(4).is_none());
 
         let owned = first.into_owned();

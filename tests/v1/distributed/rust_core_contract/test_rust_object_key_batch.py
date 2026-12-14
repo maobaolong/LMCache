@@ -131,3 +131,14 @@ def test_packed_views_retain_only_complete_immutable_buffers() -> None:
     del payload, full
     assert [(k.chunk_hash, k.kv_rank) for k in view] == expected
     assert [k.chunk_hash for k in part] == [bytes(range(32, 64)), bytes(range(64, 96))]
+
+
+def test_rank_boundaries_match_across_key_representations() -> None:
+    ranks = [-(2**128), -(2**63) - 1, -(2**63), 0, 2**63 - 1, 2**63, 2**128]
+    keys = [native.ObjectKeyIdentity(b"x", rank, "m") for rank in ranks]
+    packed = native.ObjectKeyBatch.from_packed(b"x", 1, 0, 1, ranks, "m", 0, "", {})
+    assert packed.matches(native.ObjectKeyBatch.from_identities(keys))
+    assert packed.matches(native.ObjectKeyBatch([b"x"], ranks, "m"))
+    assert [k.kv_rank for k in packed] == ranks
+    assert len(set(keys)) == len(ranks)
+    assert set(keys) == set(packed)
