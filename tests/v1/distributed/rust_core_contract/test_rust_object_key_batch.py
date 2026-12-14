@@ -142,3 +142,13 @@ def test_rank_boundaries_match_across_key_representations() -> None:
     assert [k.kv_rank for k in packed] == ranks
     assert len(set(keys)) == len(ranks)
     assert set(keys) == set(packed)
+
+
+def test_mixed_hash_widths_keep_all_bytes() -> None:
+    hashes = [b"x" * n for n in (0, 31, 32, 33, 128)] + [b"x" * 31 + b"y"]
+    batch = native.ObjectKeyBatch(hashes, [0], "m")
+    assert not batch.has_duplicates()
+    assert [key.chunk_hash for key in batch] == hashes
+    assert set(batch) == {native.ObjectKeyIdentity(h, 0, "m") for h in hashes}
+    packed = native.ObjectKeyBatch.from_packed(hashes[2], 32, 0, 1, [0], "m", 0, "", {})
+    assert batch[2:3].matches(packed)

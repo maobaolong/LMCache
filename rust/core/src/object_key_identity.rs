@@ -68,9 +68,35 @@ impl KvRank {
     }
 }
 
-#[derive(PartialEq, Eq, Hash)]
+/// The MP wire format uses 32-byte digests. Keep those bytes in the table
+/// entry itself, while preserving arbitrary lengths from the public API.
+#[derive(PartialEq, Eq)]
+enum ChunkHash {
+    Digest([u8; 32]),
+    Other(Box<[u8]>),
+}
+
+impl From<&[u8]> for ChunkHash {
+    fn from(bytes: &[u8]) -> Self {
+        match bytes.try_into() {
+            Ok(digest) => Self::Digest(digest),
+            Err(_) => Self::Other(bytes.into()),
+        }
+    }
+}
+
+impl AsRef<[u8]> for ChunkHash {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Digest(digest) => digest,
+            Self::Other(bytes) => bytes,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
 pub(super) struct ObjectKeyData {
-    chunk_hash: Vec<u8>,
+    chunk_hash: ChunkHash,
     kv_rank: KvRank,
     context: Arc<ObjectKeyContext>,
 }
@@ -86,7 +112,7 @@ pub(super) struct ObjectKeyRef<'a> {
 impl ObjectKeyRef<'_> {
     pub(super) fn into_owned(self) -> ObjectKeyData {
         ObjectKeyData {
-            chunk_hash: self.chunk_hash.to_vec(),
+            chunk_hash: self.chunk_hash.into(),
             kv_rank: self.kv_rank.clone(),
             context: Arc::clone(self.context),
         }
@@ -99,10 +125,17 @@ impl hashbrown::Equivalent<ObjectKeyData> for ObjectKeyRef<'_> {
     }
 }
 
+// Raw table probes use borrowed slices. Never include the enum discriminant.
+impl Hash for ObjectKeyData {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_key().hash(state);
+    }
+}
+
 impl ObjectKeyData {
     pub(super) fn as_key(&self) -> ObjectKeyRef<'_> {
         ObjectKeyRef {
-            chunk_hash: &self.chunk_hash,
+            chunk_hash: self.chunk_hash.as_ref(),
             kv_rank: &self.kv_rank,
             context: &self.context,
         }
@@ -128,7 +161,10 @@ impl ObjectKeyIdentity {
         context: Arc<ObjectKeyContext>,
     ) -> Self {
         Self::from_data(ObjectKeyData {
-            chunk_hash,
+            chunk_hash: match chunk_hash.try_into() {
+                Ok(digest) => ChunkHash::Digest(digest),
+                Err(bytes) => ChunkHash::Other(bytes.into_boxed_slice()),
+            },
             kv_rank: kv_rank.into(),
             context,
         })
@@ -271,7 +307,7 @@ impl ObjectKeyIdentity {
         *self.cached_hash.get_or_init(|| {
             let mut hasher = DefaultHasher::new();
             // Preserve the original Python hash, including all context fields.
-            self.data.chunk_hash.hash(&mut hasher);
+            self.data.chunk_hash.as_ref().hash(&mut hasher);
             self.data.kv_rank.to_bigint().hash(&mut hasher);
             self.data.context.fields.hash(&mut hasher);
             hasher.finish()
@@ -296,7 +332,7 @@ impl ObjectKeyIdentity {
 
     #[getter]
     fn chunk_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.data.chunk_hash)
+        PyBytes::new(py, self.data.chunk_hash.as_ref())
     }
 
     #[getter]
