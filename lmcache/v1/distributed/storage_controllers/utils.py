@@ -9,7 +9,7 @@ and the L1 affinity resolver for L2 adapters.
 """
 
 # Standard
-from collections.abc import ItemsView, Iterator, Mapping
+from collections.abc import Callable, ItemsView, Iterator, Mapping
 from dataclasses import dataclass
 from typing import TypeVar
 
@@ -414,12 +414,16 @@ class MapState:
 def resolve_l1_affinity(
     adapter_config: L2AdapterConfigBase,
     l1_managers: Mapping[_K, L1ManagerInterface],
+    *,
+    select_index: Callable[[list[tuple[str, str]], list[tuple[str, str]]], int | None]
+    | None = None,
 ) -> _K:
     """Pick the L1 manager whose buffers an L2 adapter uses.
 
     Args:
         adapter_config: The L2 adapter's configuration.
         l1_managers: The L1 managers by key, in write-placement order.
+        select_index: Optional planner over wanted and available tag pairs.
 
     Returns:
         The key of the first L1 manager, in placement order, whose memory
@@ -434,11 +438,19 @@ def resolve_l1_affinity(
         L1 manager.
     """
     wanted = adapter_config.get_wanted_l1_memory_tags()
-    for tags in wanted:
-        for key, manager in l1_managers.items():
-            if manager.get_memory_tags() == tags:
-                return key
     available = [m.get_memory_tags() for m in l1_managers.values()]
+    if select_index is None:
+        for tags in wanted:
+            for key, candidate in zip(l1_managers, available, strict=True):
+                if candidate == tags:
+                    return key
+    else:
+        index = select_index(
+            [(t.segment.value, t.residency.value) for t in wanted],
+            [(t.segment.value, t.residency.value) for t in available],
+        )
+        if index is not None:
+            return list(l1_managers)[index]
     raise ValueError(
         f"No L1 has the memory tags wanted by L2 adapter "
         f"{get_type_name_for_config(adapter_config)!r}: wanted "

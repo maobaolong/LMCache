@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     # First Party
     from lmcache.lmcache_native import Bitmap
     from lmcache.v1.common.custom_types import IPCCacheServerKey
+    from lmcache.v1.distributed._rust_core import ObjectKeyBatch
 
 logger = init_logger(__name__)
 
@@ -658,6 +659,13 @@ DEFAULT_SHARD_REPLICATION_DESC = ShardReplicationDesc()
 replicates nothing."""
 
 
+class PrefetchPriority(enum.Enum):
+    """Admit a follow-up request before new work."""
+
+    NORMAL = enum.auto()
+    HIGH = enum.auto()
+
+
 class PrefetchLockMode(enum.Enum):
     """Whether a prefetch read-locks the objects it makes resident.
 
@@ -745,6 +753,7 @@ class PrefetchTaskSpec:
     allowed_l1_memory_tags: frozenset[MemoryTags] | None = None
     allowed_l2_memory_tags: frozenset[MemoryTags] | None = None
     held_bytes: int = 0
+    priority: PrefetchPriority = PrefetchPriority.NORMAL
     """Bytes already held by earlier legs of this lookup."""
 
     def __post_init__(self) -> None:
@@ -916,6 +925,32 @@ def ipc_key_to_object_keys(
         ]
         for object_group_id in object_group_ids
     ]
+
+
+def ipc_key_to_native_batch(
+    ipc_key: "IPCCacheServerKey",
+    packed: bytes,
+    start_chunk: int,
+    end_chunk: int,
+    object_group_id: int,
+    kv_ranks: list[int],
+) -> "ObjectKeyBatch":
+    """Decode one wire key grid using the same identity fields as Python keys."""
+    # First Party
+    from lmcache.v1.common.custom_types import CHUNK_HASH_BYTES
+    from lmcache.v1.distributed._rust_core import ObjectKeyBatch
+
+    return ObjectKeyBatch.from_packed(
+        packed,
+        CHUNK_HASH_BYTES,
+        start_chunk,
+        end_chunk,
+        kv_ranks,
+        ipc_key.model_name,
+        object_group_id,
+        ipc_key.cache_salt,
+        get_request_tags(ipc_key.request_configs),
+    )
 
 
 def ipc_key_to_grouped_object_keys(
