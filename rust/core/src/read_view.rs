@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::dram_l1::MemoryHandle;
+use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The pool and Python view constructor are shared, never the mutable view.
 /// Each result owns just its own native block, even after its batch is dropped.
@@ -18,23 +18,34 @@ struct Factory {
 pub(super) struct ReadView {
     handle: MemoryHandle,
     factory: Arc<Factory>,
-    materialized: PyOnceLock<Py<PyAny>>,
+    materialized: OnceLock<Py<PyAny>>,
 }
 
 impl ReadView {
     fn view<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let object = self.materialized.get_or_try_init(py, || {
-            self.factory.make_view.call1(
-                py,
-                (&self.factory.pool, self.handle.clone(), self.factory.owner),
-            )
-        })?;
+        if let Some(object) = self.materialized.get() {
+            return Ok(object.bind(py).clone());
+        }
+        // The constructor can run arbitrary Python. Never hold a lock across
+        // it. If a concurrent initializer won, expose only its object.
+        let value = self.factory.make_view.call1(
+            py,
+            (&self.factory.pool, self.handle.clone(), self.factory.owner),
+        )?;
+        let object = self.materialized.get_or_init(|| value);
         Ok(object.bind(py).clone())
     }
 }
 
 #[pymethods]
 impl ReadView {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(value) = self.materialized.get() {
+            visit.call(value)?;
+        }
+        Ok(())
+    }
+
     fn __getattr__<'py>(
         &self,
         py: Python<'py>,
@@ -102,7 +113,7 @@ impl ReadFrame {
                 return Ok(None);
             }
             let view = item.get();
-            if view.materialized.get(py).is_some() {
+            if view.materialized.get().is_some() {
                 return Ok(None);
             }
         }
@@ -133,7 +144,7 @@ pub(super) fn assemble<'py>(
             let view = ReadView {
                 handle,
                 factory: factory.clone(),
-                materialized: PyOnceLock::new(),
+                materialized: OnceLock::new(),
             };
             result.set_item(key, (&success, view))?;
         } else {
