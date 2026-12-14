@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: Apache-2.0
+# Third Party
+import pytest
+import torch
+
+# First Party
+from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.error import L1Error as E
+from lmcache.v1.distributed.l1_manager.prototype_rust import (
+    PrototypeRustL1Manager,
+    _NativeManager,
+)
+
+
+@pytest.fixture
+def mgr():
+    m = PrototypeRustL1Manager(
+        L1MemoryManagerConfig(
+            size_in_bytes=512, align_bytes=64, use_lazy=False, shm_name=""
+        ),
+        hash_len=1,
+    )
+    try:
+        yield m
+    finally:
+        m.close()
+
+
+A, B = [ObjectKey(bytes([x]), "test", 0) for x in (1, 2)]
+L = MemoryLayoutDesc([torch.Size([64])], [torch.uint8])
+
+
+def commit(m, keys):
+    m.reserve_write(keys, [False] * len(keys), L)
+    assert m.finish_write(keys) == dict.fromkeys(keys, E.SUCCESS)
+
+
+def test_explicit_touch(mgr):
+    commit(mgr, [A])
+    commit(mgr, [B])
+    mgr.reserve_read([A])
+    mgr.finish_read([A])
+    assert mgr.evict(1) == [A]
+    commit(mgr, [A])
+    mgr.touch_keys([B])
+    assert mgr.evict(1) == [A]
+
+
+def test_read_ttl(mgr):
+    # Standard
+    import time
+
+    mgr.close()
+    mgr = _NativeManager(L1ManagerConfig(mgr.config.memory_config, read_ttl_seconds=0))
+    commit(mgr, [A])
+    mgr.reserve_read([A])
+    time.sleep(0.03)
+    assert mgr.finish_read([A])[A] is E.KEY_IN_WRONG_STATE
+    assert mgr.unsafe_read([A])[A][0] is E.KEY_NOT_READABLE
+    assert not mgr.read_locked_views([A])
+    mgr.close()
+
+
+def test_targeted(mgr):
+    commit(mgr, [A, B])
+    mgr.reserve_read([A])
+    assert mgr.delete([A, B]) == {A: E.KEY_IS_LOCKED, B: E.SUCCESS}
+    assert mgr.delete([A], force=True) == {A: E.SUCCESS}
+    assert mgr.memcheck()
+
+
+def test_abort(mgr):
+    commit(mgr, [B])
+    mgr.reserve_write([A], [False], L)
+    assert mgr.finish_write_and_delete([A, B]) == {A: E.SUCCESS, B: E.KEY_NOT_EXIST}
+    assert mgr.get_staging_memory_usage() == 0
+    assert mgr.memcheck()
+
+
+def test_expired_writer(mgr):
+    # Standard
+    from time import sleep
+
+    mgr.close()
+    mgr = _NativeManager(L1ManagerConfig(mgr.config.memory_config, write_ttl_seconds=1))
+    mgr.reserve_write([A], [False], L)
+    sleep(1.05)
+    assert mgr.finish_write([A]) == {A: E.KEY_IN_WRONG_STATE}
+    assert mgr.finish_write_and_delete([A]) == {A: E.KEY_IN_WRONG_STATE}
+    commit(mgr, [A])
+    assert mgr.memcheck()
+    mgr.close()
+
+
+def test_tags(mgr):
+    first = mgr.reserve_write([A], [False], L)[A][1]
+    second = mgr.reserve_write([A], [False], L, tag="other")[A][1]
+    first.raw_data.fill_(1)
+    second.raw_data.fill_(2)
+    assert mgr.reserve_write([A], [False], L, tag="other")[A][0] is E.KEY_NOT_WRITABLE
+    assert mgr.finish_write([A], tag="other")[A] is E.SUCCESS
+    assert mgr.finish_write([A])[A] is E.SUCCESS
+    assert mgr.reserve_read([A])[A][1].raw_data[0].item() == 2
+    assert mgr.memcheck()
+
+
+def test_resident(mgr):
+    commit(mgr, [A])
+    old = mgr.reserve_read([A])[A][1]
+    new = mgr.reserve_write([A], [False], L, allow_resident=True)[A][1]
+    assert old.data_ptr != new.data_ptr
+    assert mgr.finish_write([A])[A] is E.SUCCESS
+    assert mgr.unsafe_read([A])[A][1].data_ptr == old.data_ptr
+
+
+def test_temporary(mgr):
+    mgr.reserve_write([A], [True], L)
+    mgr.finish_write([A])
+    mgr.reserve_read([A], 2)
+    mgr.finish_read([A])
+    assert mgr.unsafe_read([A])[A][0] is E.SUCCESS
+    mgr.finish_read([A])
+    assert mgr.unsafe_read([A])[A][0] is E.KEY_NOT_EXIST
+    assert mgr.memcheck()
+
+
+def test_fused(mgr):
+    mgr.reserve_write([A], [True], L, tag="load")
+    result = mgr.finish_write_and_reserve_read([A, B], 2, "load")
+    assert result[B][0] is E.KEY_NOT_EXIST
+    assert result[A][0] is E.SUCCESS
+    mgr.finish_read([A])
+    assert mgr.evict(1) == []
+    mgr.finish_read([A])
+    assert mgr.report_status()["total_object_count"] == 0
+
+
+def test_prefetch(mgr):
+    commit(mgr, [A])
+    assert mgr.reserve_prefetch_hits([B, A], 2) == [1]
+    assert mgr.get_prefetch_locked_bytes() == 64
+    mgr.finish_read([A])
+    assert mgr.get_prefetch_locked_bytes() == 64
+    mgr.finish_read([A])
+    assert mgr.get_prefetch_locked_bytes() == 0
+
+
+def test_separate_results(mgr):
+    commit(mgr, [A])
+    first = mgr.reserve_read([A])
+    second = mgr.unsafe_read([A])
+    assert first[A][1] is not second[A][1]
+    assert first[A] is not second[A]
+    first.clear()
+    assert second[A][0] is E.SUCCESS
+
+
+def test_detached_read(mgr):
+    commit(mgr, [A])
+    locked = mgr.reserve_read([A])[A][1]
+    locked.raw_data.fill_(55)
+    detached = locked.raw_data.view(-1)
+    raw = locked.byte_array
+    del locked
+    mgr.finish_read([A])
+    mgr.delete([A])
+    commit(mgr, [B])
+    assert mgr.reserve_read([B])[B][1].data_ptr != detached.data_ptr()
+    assert detached[0].item() == 55 and bytes(raw) == bytes([55]) * 64
+
+
+def test_writer_lease(mgr):
+    writer = mgr.reserve_write([A], [False], L)[A][1]
+    writer.set_used_size(3)
+    detached = writer.raw_data
+    mgr.finish_write([A])
+    with pytest.raises(RuntimeError):
+        writer.set_used_size(2)
+    assert mgr.reserve_read([A])[A][1].get_size() == 3
+    mgr.delete([A], force=True)
+    del writer
+    other = mgr.reserve_write([B], [False], L)[B][1]
+    assert other.data_ptr != detached.data_ptr()
+    assert other.pin()
+    mgr.finish_write_and_delete([B])
+    other.unpin()
+    assert mgr.report_status()["quarantined_bytes"] == 64
+    assert mgr.memcheck()
+
+
+def test_prefix_survives_and_packed_completion(mgr):
+    commit(mgr, [A, B])
+    assert mgr.evict(1) == [B]
+    batch = mgr.batch_from_keys([A])
+    deadline = mgr.new_native_read_deadline()
+    assert mgr.lookup_native_prefix(batch, 0) == 1
+    leases = mgr.read_native_batch(batch, float("inf"), deadline)
+    assert leases is not None and len(leases) == 1
+    mgr.finish_native_read(batch, float("inf"), deadline)
+    assert mgr.evict(1) == [A]
+    assert mgr.get_memory_usage()[0] == 64
+    del leases
+    assert mgr.get_memory_usage()[0] == 0
+
+
+def test_queued_reject_stale_eviction(mgr):
+    cfg = L1ManagerConfig(mgr.config.memory_config)
+    cfg.eviction_implementation = "queued"
+    queued = _NativeManager(cfg)
+    try:
+        commit(queued, [A])
+        events = queued.poll_policy_events()
+        cmd = events[-1][1]
+        queued.touch_keys([A])
+        queued.apply_eviction(cmd)
+        assert queued.is_key_evictable(A)
+        queued.apply_eviction(queued.poll_policy_events()[-1][1])
+        assert queued.report_status()["total_object_count"] == 0
+    finally:
+        queued.close()
+
+
+def test_packed_tag_lifetime(mgr):
+    batch = mgr.batch_from_keys([A, B])
+    writers = mgr.reserve_write_batch(batch, L, "load")
+    first = writers[0]
+    assert first is not None
+    first.raw_data.fill_(7)
+    assert (
+        mgr.finish_write_batch(batch, writers, "load", True, None)
+        == [E.SUCCESS.value] * 2
+    )
+    stale = mgr.finish_write_batch(batch, writers, "load", True, None)
+    assert stale == [E.KEY_NOT_EXIST.value] * 2
+    assert mgr.reserve_read([A])[A][1].raw_data[0].item() == 7

@@ -59,10 +59,13 @@ def test_write_read_and_native_eviction(manager: PrototypeRustL1Manager) -> None
     raw = read_obj.raw_tensor
     assert raw is not None
     assert raw.tolist() == [1] * 64
+    del results, obj
     assert manager.evict(2) == [other]
     assert manager.get_memory_usage()[0] == 64
     assert manager.finish_read([key]) == {key: L1Error.SUCCESS}
     assert manager.evict(2) == [key]
+    assert manager.get_memory_usage()[0] == 64
+    del read_obj, raw
     assert manager.get_memory_usage()[0] == 0
     assert manager.memcheck()
 
@@ -78,8 +81,7 @@ def test_rejected_writes_and_reset_preserve_pool(
         is L1Error.KEY_NOT_WRITABLE
     )
     assert manager.get_staging_memory_usage() == 64
-    with pytest.raises(NotImplementedError):
-        manager.finish_write_and_delete([key])
+    assert manager.finish_write_and_delete([key]) == {key: L1Error.SUCCESS}
     assert manager.evict(1) == []
     manager.clear(force=True)
     assert manager.get_memory_usage()[0] == 0
@@ -109,9 +111,12 @@ def test_views_pins_and_recycling(manager: PrototypeRustL1Manager) -> None:
     assert second is not None and second.fill_(9).tolist() == [9] * 8
     obj.set_used_size(21)
     assert obj.shm_byte_length == len(obj.byte_array) == 21
-    assert manager.get_staging_memory_usage() == 45
+    # Staging accounts allocated layout bytes, irrespective of used_size.
+    assert manager.get_staging_memory_usage() == 48
     assert manager.finish_write([a, b])[a] is L1Error.SUCCESS
-    assert manager.reserve_read([a], 2)[a][1] is obj
+    reader = manager.reserve_read([a], 2)[a][1]
+    assert reader is not None and reader is not obj and reader.get_size() == 21
+    del reserved, neighbor, reader
     assert manager.finish_read([a])[a] is L1Error.SUCCESS
     assert manager.evict(1) == [b]
     assert manager.evict(1) == []
@@ -119,15 +124,13 @@ def test_views_pins_and_recycling(manager: PrototypeRustL1Manager) -> None:
     assert manager.finish_read([a])[a] is L1Error.SUCCESS
     assert manager.evict(1) == [a]
     assert obj.is_valid() and manager.get_memory_usage()[0] == 64
-    with pytest.raises(RuntimeError):
-        manager.clear(force=True)
+    manager.clear(force=True)
     obj.unpin()
     assert manager.reserve_write([c], [False], layout)[c][0] is L1Error.SUCCESS
-    assert not obj.is_valid() and obj.raw_tensor is None
-    if isinstance(obj, Slice):
-        with pytest.raises(RuntimeError):
-            _ = obj.data_ptr
-        assert obj.pin() is False
+    assert obj.is_valid() and manager.get_memory_usage()[0] == 128
+    del obj
+    assert first.tolist() == [5.0] * 4 and second.tolist() == [9] * 8
+    del first, second
     assert manager.get_memory_usage()[0] == 64
     assert manager.memcheck()
 
@@ -151,13 +154,16 @@ def test_mixed_groups_and_input_mutation(manager: PrototypeRustL1Manager) -> Non
     interleaved = [a, b, ObjectKey(b"b", "m", 0)]
     oom = manager.reserve_write(interleaved, [False] * 3, layout)
     assert list(oom) == interleaved
-    assert all(status is L1Error.OUT_OF_MEMORY for status, _ in oom.values())
+    # #43 rejects residents before checking the space needed for new rows.
+    assert oom[a][0] is L1Error.KEY_NOT_WRITABLE
+    assert all(v[0] is L1Error.OUT_OF_MEMORY for k, v in oom.items() if k != a)
     assert manager.get_staging_memory_usage() == 0
     assert manager.evict(1) == [a]
     assert manager.reserve_write([b, c], [False] * 2, layout)[b][0] is L1Error.SUCCESS
     assert manager.finish_write([c, b]) == dict.fromkeys([b, c], L1Error.SUCCESS)
     assert manager.reserve_read([a])[a][0] is L1Error.KEY_NOT_EXIST
     assert manager.reserve_read([c, c])[c][0] is L1Error.SUCCESS
+    assert manager.finish_read([c])[c] is L1Error.SUCCESS
     assert manager.finish_read([c])[c] is L1Error.SUCCESS
     assert manager.evict(2) == [b, c]
 
@@ -172,15 +178,19 @@ def test_cached_batches_and_reuse(manager: PrototypeRustL1Manager) -> None:
     assert first is not None
     manager.finish_write(keys).clear()
     manager.reserve_read(keys).clear()
-    assert manager.unsafe_read(keys)[key][1] is first
+    view = manager.unsafe_read(keys)[key][1]
+    assert view is not None and view is not first and view.data_ptr == first.data_ptr
     manager.finish_read(keys).clear()
     assert manager.unsafe_read(keys)[key][0] is L1Error.KEY_NOT_READABLE
     assert manager.evict(1) == keys
-    assert not first.is_valid()
+    assert first.is_valid()
+    assert manager.reserve_write(keys, [False], layout)[key][0] is L1Error.OUT_OF_MEMORY
+    del first, view
     second = manager.reserve_write(keys, [False], layout)[key][1]
-    assert second is not None and second is not first
+    assert second is not None
     manager.finish_write(keys)
-    assert manager.reserve_read(keys)[key][1] is second
+    new_view = manager.reserve_read(keys)[key][1]
+    assert new_view is not None and new_view.data_ptr == second.data_ptr
     keys[0] = alt
     assert next(iter(manager.unsafe_read(keys))) is alt
     assert manager.finish_read(keys) == {alt: L1Error.SUCCESS}
