@@ -508,3 +508,25 @@ def test_view_with_user_cycle_releases_allocation(mgr):
     del view
     gc.collect()
     assert mgr.get_memory_usage()[0] == 0
+
+
+def test_read_slots_cannot_follow_replacement_or_cross_managers(mgr):
+    commit(mgr, [A, B])
+    batch = mgr.batch_from_keys([A, B])
+    mgr.reserve_read([A, B])
+    mgr.finish_read([A, B])
+    mgr.delete([A])
+    assert mgr.reserve_read([A, B])[A][0] is E.KEY_NOT_EXIST
+    mgr.finish_read([B])
+    commit(mgr, [A])
+    assert mgr.reserve_read([A, B])[A][0] is E.SUCCESS
+    assert mgr.finish_read([A, B]) == {A: E.SUCCESS, B: E.SUCCESS}
+    other = _NativeManager(L1ManagerConfig(mgr.config.memory_config))
+    try:
+        commit(other, [B])
+        assert other._core.reserve_read(batch)[0][0] == E.KEY_NOT_EXIST.value
+        assert other.finish_read([B])[B] is E.SUCCESS
+        assert other._core.reserve_read(batch[::-1])[0][0] == E.SUCCESS.value
+        other.finish_read([B])
+    finally:
+        other.close()

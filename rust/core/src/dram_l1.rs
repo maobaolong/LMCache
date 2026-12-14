@@ -5,11 +5,16 @@ use crate::object_key_batch::ObjectKeyBatch;
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef};
 use foldhash::fast::RandomState;
 use hashbrown::HashMap as NativeIndex;
+use indexmap::{
+    map::{raw_entry_v1::RawEntryMut, RawEntryApiV1},
+    IndexMap,
+};
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasher;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -288,7 +293,18 @@ impl Writers {
     }
 }
 
+/// Slot hints never hold a block or a grant. An ordinal is unique across
+/// managers and resets, so even a swap-removal cannot redirect a stale read.
+static NEXT_RESIDENT: AtomicU64 = AtomicU64::new(1);
+
+pub(super) struct ReadSlot {
+    shard: usize,
+    row: usize,
+    serial: u64,
+}
+
 struct Resident {
+    serial: u64,
     source: Option<Py<PyAny>>,
     block: Arc<Block>,
     temporary: bool,
@@ -350,7 +366,7 @@ impl Resident {
 }
 
 const RESIDENT_SHARDS: usize = 64;
-type ResidentTable = NativeIndex<ObjectKeyData, Resident, RandomState>;
+type ResidentTable = IndexMap<ObjectKeyData, Resident, RandomState>;
 
 struct ResidentShard {
     entries: ResidentTable,
@@ -399,22 +415,47 @@ impl ResidentIndex {
             .read()
             .unwrap()
             .entries
-            .raw_entry()
+            .raw_entry_v1()
             .from_key_hashed_nocheck(hash, key)
             .is_some()
     }
 
+    fn slot_mut(&mut self, slot: &ReadSlot) -> Option<&mut Resident> {
+        let entries = &mut self.shards[slot.shard].get_mut().unwrap().entries;
+        let (_, entry) = entries.get_index_mut(slot.row)?;
+        (entry.serial == slot.serial).then_some(entry)
+    }
+
     fn get_mut(&mut self, key: &ObjectKeyRef<'_>) -> Option<&mut Resident> {
+        self.lookup(key, None)
+    }
+
+    fn lookup(
+        &mut self,
+        key: &ObjectKeyRef<'_>,
+        capture: Option<&mut Vec<ReadSlot>>,
+    ) -> Option<&mut Resident> {
         let (shard, hash) = self.locate(*key);
         match self.shards[shard]
             .get_mut()
             .unwrap()
             .entries
-            .raw_entry_mut()
+            .raw_entry_mut_v1()
             .from_key_hashed_nocheck(hash, key)
         {
-            hashbrown::hash_map::RawEntryMut::Occupied(row) => Some(row.into_mut()),
-            hashbrown::hash_map::RawEntryMut::Vacant(_) => None,
+            RawEntryMut::Occupied(row) => {
+                if let Some(slots) = capture {
+                    if !row.get().temporary {
+                        slots.push(ReadSlot {
+                            shard,
+                            row: row.index(),
+                            serial: row.get().serial,
+                        });
+                    }
+                }
+                Some(row.into_mut())
+            }
+            RawEntryMut::Vacant(_) => None,
         }
     }
 
@@ -424,12 +465,12 @@ impl ResidentIndex {
             .get_mut()
             .unwrap()
             .entries
-            .raw_entry_mut()
+            .raw_entry_mut_v1()
             .from_key_hashed_nocheck(hash, &key)
         {
             // A competing resident retains both its bytes and reader state.
-            hashbrown::hash_map::RawEntryMut::Occupied(_) => {}
-            hashbrown::hash_map::RawEntryMut::Vacant(row) => {
+            RawEntryMut::Occupied(_) => {}
+            RawEntryMut::Vacant(row) => {
                 row.insert_hashed_nocheck(hash, key, value);
             }
         }
@@ -443,9 +484,9 @@ impl ResidentIndex {
     ) -> Result<Option<Resident>, Code> {
         let (index, hash) = self.locate(key);
         let shard = self.shards[index].get_mut().unwrap();
-        let hashbrown::hash_map::RawEntryMut::Occupied(row) = shard
+        let RawEntryMut::Occupied(row) = shard
             .entries
-            .raw_entry_mut()
+            .raw_entry_mut_v1()
             .from_key_hashed_nocheck(hash, &key)
         else {
             return Ok(None);
@@ -453,7 +494,7 @@ impl ResidentIndex {
         if !force && row.get().is_locked(now) {
             return Err(Code::Locked);
         }
-        let removed = row.remove();
+        let removed = row.swap_remove();
         if !shard.prefetched.is_empty() {
             shard.prefetched.remove(&key);
         }
@@ -462,7 +503,7 @@ impl ResidentIndex {
 
     fn remove(&mut self, key: &ObjectKeyRef<'_>) {
         let shard = self.shard_mut(*key);
-        shard.entries.remove(key);
+        shard.entries.swap_remove(key);
         shard.prefetched.remove(key);
     }
 }
@@ -480,9 +521,9 @@ impl ResidentShard {
         if deadline.is_some_and(|deadline| now >= deadline) {
             return (Code::WrongState as u32, None);
         }
-        let hashbrown::hash_map::RawEntryMut::Occupied(mut row) = shard
+        let RawEntryMut::Occupied(mut row) = shard
             .entries
-            .raw_entry_mut()
+            .raw_entry_mut_v1()
             .from_key_hashed_nocheck(hash, &key)
         else {
             return (Code::Missing as u32, None);
@@ -496,7 +537,7 @@ impl ResidentShard {
         let removed =
             (unlocked && entry.temporary).then(|| entry.block.used_size.load(Ordering::Relaxed));
         if removed.is_some() {
-            row.remove();
+            row.swap_remove();
         }
         if unlocked && !shard.prefetched.is_empty() {
             if let hashbrown::hash_map::RawEntryMut::Occupied(slot) = shard
@@ -556,7 +597,7 @@ impl Index {
         let resident = self.resident.shards[shard].read().unwrap();
         resident
             .entries
-            .raw_entry()
+            .raw_entry_v1()
             .from_key_hashed_nocheck(hash, &key)
             .is_some_and(|(_, entry)| !entry.is_locked(now))
             || (!self.staging.is_empty()
@@ -648,6 +689,9 @@ impl Index {
             self.resident.admit_if_absent(
                 released_key.unwrap_or_else(|| key.into_owned()),
                 Resident {
+                    serial: NEXT_RESIDENT
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                        .expect("resident ID exhausted"),
                     source,
                     block: staged.block,
                     temporary: staged.temporary,
@@ -1022,9 +1066,9 @@ impl RustDramL1 {
             for key in batch.keys().skip(covered) {
                 let (shard, hash) = resident.locate(key);
                 let mut shard = resident.shards[shard].write().unwrap();
-                let hashbrown::hash_map::RawEntryMut::Occupied(mut row) = shard
+                let RawEntryMut::Occupied(mut row) = shard
                     .entries
-                    .raw_entry_mut()
+                    .raw_entry_mut_v1()
                     .from_key_hashed_nocheck(hash, &key)
                 else {
                     break;
@@ -1180,7 +1224,7 @@ impl RustDramL1 {
                     }
                     let (_, entry) = shard
                         .entries
-                        .raw_entry()
+                        .raw_entry_v1()
                         .from_key_hashed_nocheck(hash, &key)?;
                     entry.is_locked(now).then(|| entry.read_handle(0))
                 })
@@ -1218,7 +1262,29 @@ impl RustDramL1 {
             let mut state = self.state.write().unwrap();
             let mut codes = Vec::with_capacity(batch.len());
             let mut removed = Vec::new();
+            let slots = batch.slots.get();
             for (pos, key) in batch.keys().enumerate() {
+                if let Some(slot) = slots.map(|s| &s[pos]) {
+                    // Keep the full release path for prefetched and temporary
+                    // entries, including removal and observer notifications.
+                    if state.resident.shards[slot.shard]
+                        .get_mut()
+                        .unwrap()
+                        .prefetched
+                        .is_empty()
+                    {
+                        if let Some(entry) = state.resident.slot_mut(slot) {
+                            let code = if entry.is_locked(Instant::now()) {
+                                entry.readers = entry.readers.saturating_sub(count);
+                                Code::Success
+                            } else {
+                                Code::WrongState
+                            };
+                            codes.push(code as u8);
+                            continue;
+                        }
+                    }
+                }
                 let (shard, hash) = state.resident.locate(key);
                 let (code, size) = state.resident.shards[shard]
                     .get_mut()
@@ -1652,8 +1718,17 @@ impl RustDramL1 {
             let mut state = self.state.write().unwrap();
             let now = Instant::now();
             let mut output = frame.is_none().then(|| Vec::with_capacity(batch.len()));
+            let slots = batch.slots.get();
+            let mut capture =
+                (self.external && slots.is_none() && count.is_some() && batch.len() <= 2048)
+                    .then(|| Vec::with_capacity(batch.len()));
             for (pos, key) in batch.keys().enumerate() {
-                let result = match state.resident.get_mut(&key) {
+                let candidate = slots.and_then(|s| state.resident.slot_mut(&s[pos]));
+                let entry = match candidate {
+                    Some(current) => Some(current),
+                    None => state.resident.lookup(&key, capture.as_mut()),
+                };
+                let result = match entry {
                     None => outcome(Code::Missing),
                     Some(entry) if count.is_none() && !entry.is_locked(now) => {
                         outcome(Code::NotReadable)
@@ -1688,6 +1763,9 @@ impl RustDramL1 {
                         rows
                     })
                     .push(result);
+            }
+            if let Some(slots) = capture.filter(|v| v.len() == batch.len()) {
+                let _ = batch.slots.set(slots);
             }
             output
         })
