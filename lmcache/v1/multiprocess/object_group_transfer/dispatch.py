@@ -9,6 +9,7 @@ from typing import Sequence
 import torch
 
 # First Party
+from lmcache.v1.common.memory_management import HostMemoryBatch
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.direct_copy import (
     batch_memcpy_available,
@@ -66,6 +67,24 @@ def transfer_kv_per_object_group(
         ValueError: If a None entry is found on retrieve.
         NotImplementedError: If an object is owned by a peer.
     """
+    if (
+        isinstance(memory_objs, HostMemoryBatch)
+        and len(memory_objs)
+        and batch_memcpy_available()
+        and direct_transfer_supported(
+            cache_context, object_group_id, memory_objs, block_ids_host
+        )
+    ):
+        run_direct_transfer(
+            cache_context,
+            block_ids_host,
+            memory_objs,
+            object_group_id,
+            skip_first_n_tokens,
+            direction,
+        )
+        return
+
     for engine, start, end in split_into_runs(memory_objs):
         chunk_range = (start, end)
         is_host_memory = engine is TransferEngine.GPU_DMA

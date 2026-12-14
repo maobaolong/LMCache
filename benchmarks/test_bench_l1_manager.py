@@ -16,6 +16,7 @@ RUNNER = Path(__file__).with_name("bench_l1_manager.py")
 def test_compare_l1_paths(tmp_path: Path) -> None:
     """Keep both packed adapters, direct Rust and both manager paths distinct."""
     pytest.importorskip("lmcache_l1_index_rs")
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
     subprocess.run(
         [
             sys.executable,

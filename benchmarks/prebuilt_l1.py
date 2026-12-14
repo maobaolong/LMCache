@@ -151,8 +151,8 @@ class _ManagerRun:
             published = self.manager.finish_write(write)
             written = perf_counter()
             locked = self.manager.reserve_read(read)
-            # The Rust index refreshes recency during reserve_read.
-            if isinstance(self.manager, DramL1Manager):
+            # Both managers now use an explicit touch.
+            if isinstance(self.manager, (DramL1Manager, PrototypeRustL1Manager)):
                 self.manager.touch_keys(read)
             acquired = perf_counter()
             buffers = self.manager.unsafe_read(read)
@@ -255,7 +255,9 @@ class _ManagerRun:
                     )
                     batch = lookup[start : start + w.batch]
                     self.manager.reserve_read(batch)
-                    if isinstance(self.manager, DramL1Manager):
+                    if isinstance(
+                        self.manager, (DramL1Manager, PrototypeRustL1Manager)
+                    ):
                         self.manager.touch_keys(batch)
                     self.manager.unsafe_read(batch)
                     released = self.manager.finish_read(batch)

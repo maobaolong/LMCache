@@ -8,3 +8,6 @@ include requirements/nixl.txt
 
 recursive-include csrc *
 recursive-include lmcache/lmcache_frontend *
+
+include rust/core/Cargo.toml rust/core/Cargo.lock rust/core/build.rs
+recursive-include rust/core/src *.rs

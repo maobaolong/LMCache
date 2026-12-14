@@ -10,6 +10,7 @@ zero changes to this file.
 from pathlib import Path
 from types import ModuleType
 import importlib.util
+import os
 import re
 import sys
 
@@ -118,11 +119,42 @@ if __name__ == "__main__":
                 ROOT_DIR / "requirements" / extra_req_file
             )
 
+    rust_options = {}
+    if (
+        os.environ.get("LMCACHE_BUILD_RUST_CORE") == "1"
+        and os.environ.get("LMCACHE_CLIENT_BUILD") != "1"
+        and not BuildProfile.is_native_ext_disabled()
+        and not BuildProfile.is_building_sdist()
+    ):
+        # Import only when building the optional native DRAM extension.
+        # Third Party
+        from setuptools_rust import Binding, RustExtension
+
+        # Wheel test dependencies still need the builder's default Cargo.
+        rust_bin = os.environ.get("LMCACHE_RUST_CORE_BIN")
+        rust_env = None
+        if rust_bin:
+            rust_env = os.environ.copy()
+            rust_env["PATH"] = os.pathsep.join(
+                (rust_bin, rust_env.get("PATH", os.defpath))
+            )
+        rust_options["rust_extensions"] = [
+            RustExtension(
+                "lmcache.v1.distributed._rust_core",
+                path="rust/core/Cargo.toml",
+                binding=Binding.PyO3,
+                cargo_manifest_args=["--locked"],
+                env=rust_env,
+            )
+        ]
+
     setup(
         packages=find_packages(exclude=("csrc",)),
         ext_modules=ext_modules,
         cmdclass=cmdclass,
         include_package_data=True,
         install_requires=install_requires,
+        options={"build": {"build_base": "build/rust-core"}} if rust_options else {},
+        **rust_options,
         extras_require=extras_require,
     )

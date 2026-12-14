@@ -7,6 +7,7 @@ from typing import Any, NoReturn, TypeVar, cast
 
 K = TypeVar("K")
 V = TypeVar("V")
+_EMPTY_HASH = hash(frozenset())
 
 
 class FrozenDict(dict[K, V]):
@@ -17,6 +18,8 @@ class FrozenDict(dict[K, V]):
     """
 
     def __hash__(self) -> int:  # type: ignore[override]
+        if type(self) is FrozenDict and not self:
+            return _EMPTY_HASH
         return hash(frozenset(self.items()))
 
     def _immutable(self, *args: object, **kwargs: object) -> NoReturn:

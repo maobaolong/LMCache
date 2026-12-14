@@ -16,17 +16,21 @@ import enum
 from lmcache.v1.common.api import MemoryLayoutDesc as MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.utils.frozen_dict import freeze_dict
+from lmcache.v1.utils.frozen_dict import FrozenDict, freeze_dict
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.lmcache_native import Bitmap
     from lmcache.v1.common.custom_types import IPCCacheServerKey
+    from lmcache.v1.distributed._rust_core import ObjectKeyBatch
 
 logger = init_logger(__name__)
 
 _OBJECT_KEY_HASH_ATTR = "_hash_value"
 """Instance attribute holding an ``ObjectKey``'s hash once computed."""
+
+CHUNK_SIZE_TAG = "chunk_size"
+"""Identity tag containing an object's effective full chunk size."""
 
 FetchingPolicy = Literal["prefix", "full", "whole_chunk"]
 """Which found objects a prefetch loads and reports.
@@ -209,7 +213,8 @@ def get_request_tags(
         An immutable mapping with the prefix removed and names sorted.
 
     Raises:
-        ValueError: A matching tag name is empty or its value is not a string.
+        ValueError: A matching tag name is empty, reserved for internal use,
+            or its value is not a string.
     """
     tags: dict[str, str] = {}
     for name, value in (request_configs or {}).items():
@@ -217,9 +222,25 @@ def get_request_tags(
             continue
         if not isinstance(value, str):
             raise ValueError("tags require non-empty string names and string values")
-        tags[name.removeprefix("lmcache.tag.")] = value
+        tag_name = name.removeprefix("lmcache.tag.")
+        if tag_name == CHUNK_SIZE_TAG:
+            raise ValueError(
+                f"lmcache.tag.{CHUNK_SIZE_TAG} is reserved for internal use"
+            )
+        tags[tag_name] = value
     validate_identity_tags(tags)
     return freeze_dict(tags, sort_keys=True)
+
+
+def _get_object_identity_tags(
+    request_configs: Mapping[str, object] | None,
+    chunk_size: int | None,
+) -> Mapping[str, str]:
+    """Return request tags plus the internal unfull-chunk namespace."""
+    tags = get_request_tags(request_configs)
+    if chunk_size is None:
+        return tags
+    return freeze_dict({**tags, CHUNK_SIZE_TAG: str(chunk_size)}, sort_keys=True)
 
 
 @dataclass(frozen=True)
@@ -238,10 +259,17 @@ class ObjectKeyIdentity:
             raise ValueError("model_name must not contain '@'")
         if self.object_group_id < 0:
             raise ValueError("object_group_id must be >= 0")
-        if any(char in self.cache_salt for char in "@/\\\x00"):
+        if (type(self.cache_salt) is not str or self.cache_salt) and any(
+            char in self.cache_salt for char in "@/\\\x00"
+        ):
             raise ValueError("cache_salt must not contain '@', '/', '\\' or NUL")
         if len(self.cache_salt) > 128:
             raise ValueError("cache_salt exceeds max length 128")
+        # Empty built-in mappings need neither item validation nor sorting.
+        # Preserve a private snapshot even for the empty case.
+        if type(self.tags) is dict and not self.tags:
+            object.__setattr__(self, "tags", FrozenDict())
+            return
         validate_identity_tags(self.tags)
         object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
 
@@ -354,11 +382,12 @@ class ObjectKey:
             encoding. It is set lazily because msgspec decoding bypasses
             ``__init__``.
         """
-        # A miss is the common first call, so avoid raising KeyError for it.
-        value = self.__dict__.get(_OBJECT_KEY_HASH_ATTR)
+        # Reading __dict__ eagerly materializes a mapping for every new key
+        # on CPython. Keep the cached value in the normal instance storage.
+        value = getattr(self, _OBJECT_KEY_HASH_ATTR, None)
         if value is None:
             value = hash(self.identity)
-            self.__dict__[_OBJECT_KEY_HASH_ATTR] = value
+            object.__setattr__(self, _OBJECT_KEY_HASH_ATTR, value)
         return value
 
     def __getstate__(self) -> dict[str, object]:
@@ -658,6 +687,13 @@ DEFAULT_SHARD_REPLICATION_DESC = ShardReplicationDesc()
 replicates nothing."""
 
 
+class PrefetchPriority(enum.Enum):
+    """Admit a follow-up request before new work."""
+
+    NORMAL = enum.auto()
+    HIGH = enum.auto()
+
+
 class PrefetchLockMode(enum.Enum):
     """Whether a prefetch read-locks the objects it makes resident.
 
@@ -744,6 +780,9 @@ class PrefetchTaskSpec:
     lock_mode: PrefetchLockMode = PrefetchLockMode.LOCK
     allowed_l1_memory_tags: frozenset[MemoryTags] | None = None
     allowed_l2_memory_tags: frozenset[MemoryTags] | None = None
+    held_bytes: int = 0
+    priority: PrefetchPriority = PrefetchPriority.NORMAL
+    """Bytes already held by earlier legs of this lookup."""
 
     def __post_init__(self) -> None:
         if not self.key_groups:
@@ -855,6 +894,7 @@ def ipc_key_to_object_keys(
     chunk_hashes: list[bytes],
     object_group_ids: list[int],
     shard_replication_desc: ShardReplicationDesc,
+    chunk_size: int | None = None,
 ) -> list[list[ObjectKey]]:
     """
     Convert a single IPCCacheServerKey and its chunk hashes to per-object-group
@@ -883,6 +923,7 @@ def ipc_key_to_object_keys(
         shard_replication_desc: How each object group is spread over the kv ranks
             (the registration's :class:`ShardReplicationDesc`;
             :data:`DEFAULT_SHARD_REPLICATION_DESC` stores every group per rank).
+        chunk_size: Effective full chunk size for unfull chunks only.
 
     Returns:
         list[list[ObjectKey]]: The i-th element is the list of ObjectKeys
@@ -892,7 +933,7 @@ def ipc_key_to_object_keys(
     extra_attributes = (
         ipc_key.request_configs if ipc_key.request_configs is not None else {}
     )
-    tags = get_request_tags(ipc_key.request_configs)
+    tags = _get_object_identity_tags(ipc_key.request_configs, chunk_size)
 
     return [
         [
@@ -916,6 +957,32 @@ def ipc_key_to_object_keys(
     ]
 
 
+def ipc_key_to_native_batch(
+    ipc_key: "IPCCacheServerKey",
+    packed: bytes,
+    start_chunk: int,
+    end_chunk: int,
+    object_group_id: int,
+    kv_ranks: list[int],
+) -> "ObjectKeyBatch":
+    """Decode one wire key grid using the same identity fields as Python keys."""
+    # First Party
+    from lmcache.v1.common.custom_types import CHUNK_HASH_BYTES
+    from lmcache.v1.distributed._rust_core import ObjectKeyBatch
+
+    return ObjectKeyBatch.from_packed(
+        packed,
+        CHUNK_HASH_BYTES,
+        start_chunk,
+        end_chunk,
+        kv_ranks,
+        ipc_key.model_name,
+        object_group_id,
+        ipc_key.cache_salt,
+        get_request_tags(ipc_key.request_configs),
+    )
+
+
 def ipc_key_to_grouped_object_keys(
     ipc_key: "IPCCacheServerKey",
     chunk_hashes: list[bytes],
@@ -923,6 +990,7 @@ def ipc_key_to_grouped_object_keys(
     group_layout_descs: dict[int, MemoryLayoutDesc],
     attn_desc: AttnWindowDesc,
     shard_replication_desc: ShardReplicationDesc,
+    chunk_size: int | None = None,
 ) -> list[GroupedObjectKeys]:
     """Expand an IPC key and its chunk hashes into prefetch key rows.
 
@@ -944,6 +1012,7 @@ def ipc_key_to_grouped_object_keys(
             replicated group yields one row per token shard per
             ``tp_replicas`` ranks, with ``num_kv_readers`` the ranks sharing
             that shard.
+        chunk_size: Effective full chunk size for unfull chunks only.
 
     Returns:
         ``len(object_group_ids) * num_ranks`` rows, group-major / rank-minor.
@@ -959,7 +1028,7 @@ def ipc_key_to_grouped_object_keys(
         ``ipc_key.request_configs`` through ``extra_attributes`` when request
         configs are present.
     """
-    tags = get_request_tags(ipc_key.request_configs)
+    tags = _get_object_identity_tags(ipc_key.request_configs, chunk_size)
     extra_attributes = (
         ipc_key.request_configs if ipc_key.request_configs is not None else {}
     )
