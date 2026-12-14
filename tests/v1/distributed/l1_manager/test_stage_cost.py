@@ -493,3 +493,18 @@ def test_ratio_evict_unobserved_invalidates_private_frames(mgr):
         assert m.reserve_read([A])[A][0] is E.KEY_NOT_EXIST
     finally:
         m.close()
+
+
+def test_view_with_user_cycle_releases_allocation(mgr):
+    # Standard
+    import gc
+
+    commit(mgr, [A])
+    view = mgr.reserve_read([A])[A][1]
+    view.user_data = view
+    mgr.finish_read([A])
+    mgr.delete([A])
+    assert mgr.get_memory_usage()[0] == 64
+    del view
+    gc.collect()
+    assert mgr.get_memory_usage()[0] == 0
