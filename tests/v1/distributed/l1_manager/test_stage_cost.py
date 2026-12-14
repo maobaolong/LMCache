@@ -559,3 +559,14 @@ def test_first_release_ignores_caller_edits_and_keeps_no_read_views(mgr):
     assert not mgr._reads
     mgr.evict(2)
     assert mgr.get_memory_usage()[0] == 0
+
+
+def test_full_writer_refresh_after_intervening_touch(mgr):
+    c = ObjectKey(b"c", "test", 0)
+    commit(mgr, [c])
+    mgr.reserve_write([A, B], [False, False], L)
+    mgr.touch_keys([c])
+    assert mgr.finish_write([A, B]) == {A: E.SUCCESS, B: E.SUCCESS}
+    assert mgr.evict(3) == [c, B, A]
+    commit(mgr, [A, B])
+    assert mgr.evict(2) == [B, A]
