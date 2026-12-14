@@ -12,6 +12,8 @@ from lmcache.v1.distributed.l1_manager.prototype_rust import (
     _NativeManager,
 )
 
+pytest.importorskip("lmcache.v1.distributed._rust_core")
+
 
 @pytest.fixture
 def mgr():

@@ -25,7 +25,7 @@ from lmcache.v1.distributed.memory_manager import L1MemoryManager
 
 @pytest.fixture
 def manager() -> Iterator[PrototypeRustL1Manager]:
-    pytest.importorskip("lmcache_l1_index_rs")
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
     manager = PrototypeRustL1Manager(
         L1MemoryManagerConfig(
             size_in_bytes=128, align_bytes=64, use_lazy=False, shm_name=""

@@ -744,6 +744,8 @@ class PrefetchTaskSpec:
     lock_mode: PrefetchLockMode = PrefetchLockMode.LOCK
     allowed_l1_memory_tags: frozenset[MemoryTags] | None = None
     allowed_l2_memory_tags: frozenset[MemoryTags] | None = None
+    held_bytes: int = 0
+    """Bytes already held by earlier legs of this lookup."""
 
     def __post_init__(self) -> None:
         if not self.key_groups:

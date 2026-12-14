@@ -11,13 +11,17 @@ publish = false
 name = "lmcache_rust_core"
 crate-type = ["cdylib"]
 
+[features]
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
+
 [dependencies]
 foldhash = "0.1.5"
 hashbrown = { version = "0.15", default-features = false, features = ["equivalent", "raw-entry"] }
 num-bigint = "0.4"
 libc = "0.2"
 # CUDA release wheels include free-threaded CPython 3.14 (cp314t).
-pyo3 = { version = "0.26", features = ["extension-module", "abi3-py310", "num-bigint"] }
+pyo3 = { version = "0.26", features = ["abi3-py310", "num-bigint"] }
 
 [build-dependencies]
 pyo3-build-config = "0.26"

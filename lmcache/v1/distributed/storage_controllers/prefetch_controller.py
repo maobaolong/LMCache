@@ -41,6 +41,7 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.l1_manager.rust_dram import RustDramL1Manager
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.storage_controller import StorageControllerInterface
 from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
@@ -1163,8 +1164,7 @@ class PrefetchController(StorageControllerInterface):
         Returns:
             True if ``spec`` may start.
         """
-        if not self._in_flight_requests:
-            return True
+        idle = not self._in_flight_requests
         request_bytes = _get_max_load_bytes(spec.key_groups)
         lookup_bytes = sum(
             request.get_max_load_bytes()
@@ -1181,9 +1181,21 @@ class PrefetchController(StorageControllerInterface):
             used_bytes, total_bytes = l1_manager.get_memory_usage()
             if total_bytes == 0:
                 continue  # a shadow L1: views cost no local bytes
-            staged_bytes = l1_manager.get_staging_memory_usage() + lookup_bytes
-            if staged_bytes >= self._inflight_watermark * total_bytes:
-                return False
+            if isinstance(l1_manager, RustDramL1Manager):
+                locked = max(
+                    0, l1_manager.get_prefetch_locked_bytes() - spec.held_bytes
+                )
+                if idle and not locked:
+                    continue
+                held = l1_manager.get_staging_memory_usage() + lookup_bytes + locked
+                if held + request_bytes > self._inflight_watermark * total_bytes:
+                    return False
+            else:
+                if idle:
+                    continue
+                staged_bytes = l1_manager.get_staging_memory_usage() + lookup_bytes
+                if staged_bytes >= self._inflight_watermark * total_bytes:
+                    return False
             if total_bytes - used_bytes - lookup_bytes < request_bytes:
                 return False
         return True
@@ -1269,6 +1281,19 @@ class PrefetchController(StorageControllerInterface):
                 if not _tags_allowed(
                     l1_manager.get_memory_tags(), request.allowed_l1_memory_tags
                 ):
+                    continue
+                if isinstance(l1_manager, RustDramL1Manager):
+                    found = Bitmap2D.zeros(num_rows, num_cols)
+                    request.key_states.l1_locked_keys[l1_idx] = found
+                    for row, bitmap in zip(request.key_groups, found, strict=True):
+                        hits = l1_manager.reserve_prefetch_hits(
+                            row.keys, row.num_kv_readers
+                        )
+                        if len(hits) == num_cols:
+                            bitmap.set_range(0, num_cols)
+                        else:
+                            bitmap.batched_set(hits)
+                    request.found_cells += found
                     continue
                 result = {
                     key: reserved
@@ -1637,6 +1662,8 @@ class PrefetchController(StorageControllerInterface):
                     l1_manager.finish_write_and_reserve_read(
                         keys, read_locks=row.num_kv_readers, tag=tag
                     )
+            if loaded_keys and isinstance(l1_manager, RustDramL1Manager):
+                l1_manager.track_prefetch_locked(loaded_keys)
             if failed_keys:
                 l1_manager.finish_write_and_delete(failed_keys, tag=tag)
 

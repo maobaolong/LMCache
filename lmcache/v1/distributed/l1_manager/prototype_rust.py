@@ -339,7 +339,7 @@ class _NativeManager(L1ManagerInterface):
             )
         except ImportError as exc:
             raise RuntimeError(
-                "Build rust/core and install the _rust_core extension first"
+                "Rust DRAM requires an LMCache build with LMCACHE_BUILD_RUST_CORE=1"
             ) from exc
 
         memory = config.memory_config
