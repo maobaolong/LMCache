@@ -244,6 +244,55 @@ struct Staged {
     temporary: bool,
 }
 
+/// Avoid allocating and hashing an inner table for the default tag. Named
+/// reservations can coexist and are removed independently in either order.
+#[derive(Default)]
+struct Writers {
+    default: Option<Staged>,
+    named: HashMap<String, Staged>,
+}
+
+impl Writers {
+    fn get(&self, tag: &str) -> Option<&Staged> {
+        if tag.is_empty() {
+            self.default.as_ref()
+        } else {
+            self.named.get(tag)
+        }
+    }
+
+    fn insert(&mut self, tag: &str, entry: Staged) {
+        if tag.is_empty() {
+            self.default = Some(entry);
+        } else {
+            self.named.insert(tag.to_owned(), entry);
+        }
+    }
+
+    fn remove(&mut self, tag: &str) -> Option<Staged> {
+        if tag.is_empty() {
+            self.default.take()
+        } else {
+            self.named.remove(tag)
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.default.is_none() && self.named.is_empty()
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Staged> {
+        self.default.iter().chain(self.named.values())
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&Staged) -> bool) {
+        if self.default.as_ref().is_some_and(|entry| !keep(entry)) {
+            self.default = None;
+        }
+        self.named.retain(|_, entry| keep(entry));
+    }
+}
+
 struct Resident {
     block: Arc<Block>,
     temporary: bool,
@@ -438,7 +487,7 @@ pub(super) struct NativeReadDeadline(Instant);
 #[derive(Default)]
 struct Index {
     resident: ResidentIndex,
-    staging: NativeIndex<ObjectKeyData, HashMap<String, Staged>, RandomState>,
+    staging: NativeIndex<ObjectKeyData, Writers, RandomState>,
     staging_bytes: usize,
     eviction: Mutex<Option<EvictionState>>,
 }
@@ -491,6 +540,9 @@ impl Index {
     }
 
     fn discard_expired_writer(&mut self, key: ObjectKeyRef<'_>, tag: &str, now: Instant) -> bool {
+        if self.staging.is_empty() {
+            return true;
+        }
         if let Some(writers) = self.staging.get_mut(&key) {
             if let Some(staged) = writers.get(tag) {
                 if staged.grant.is_live(now) {
@@ -516,9 +568,12 @@ impl Index {
         now: Instant,
         admit: bool,
     ) -> Code {
-        let Some(writers) = self.staging.get_mut(&key) else {
+        let hashbrown::hash_map::RawEntryMut::Occupied(mut row) =
+            self.staging.raw_entry_mut().from_key(&key)
+        else {
             return Code::Missing;
         };
+        let writers = row.get_mut();
         let Some(staged) = writers.get(tag) else {
             return Code::Missing;
         };
@@ -541,12 +596,14 @@ impl Index {
         }
         let staged = writers.remove(tag).unwrap();
         self.staging_bytes -= staged.block.size;
-        if writers.is_empty() {
-            self.staging.remove(&key);
-        }
+        let released_key = if writers.is_empty() {
+            Some(row.remove_entry().0)
+        } else {
+            None
+        };
         if admit && !self.resident.contains_key(&key) {
             self.resident.insert(
-                key.into_owned(),
+                released_key.unwrap_or_else(|| key.into_owned()),
                 Resident {
                     block: staged.block,
                     temporary: staged.temporary,
@@ -572,7 +629,7 @@ impl Index {
     ) -> (Code, Option<usize>) {
         let mut removed = false;
         if let Some(writers) = self.staging.get_mut(&key) {
-            writers.retain(|_, staged| {
+            writers.retain(|staged| {
                 if !force && staged.grant.is_live(now) {
                     return true;
                 }
@@ -738,7 +795,7 @@ impl RustDramL1 {
                         }),
                     });
                     writers.insert(
-                        tag.to_owned(),
+                        tag,
                         Staged {
                             block: Arc::clone(&block),
                             grant: Arc::clone(&grant),
