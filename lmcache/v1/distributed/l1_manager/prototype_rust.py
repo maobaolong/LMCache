@@ -274,7 +274,7 @@ class _ReadPlan:
         self.keys = keys.copy()
         self.batch = batch
         self.success = dict.fromkeys(keys, L1Error.SUCCESS)
-        self.rows: dict[ObjectKey, L1OperationResult] | None = None
+        self.rows: object | None = None
 
 
 class _PendingWrite(NamedTuple):
@@ -724,19 +724,19 @@ class _NativeManager(L1ManagerInterface):
                 self._recent[batch] = None
                 if len(self._recent) > 32:
                     self._recent.popitem(last=False)
-        rows = self._core._read_dict(
+        rows, frame = self._core._read_dict(
             keys,
             batch,
             _ERRORS,
             _RustLeasedMemoryObj,
             self._pool,
             self._l1_manager_id,
+            plan is not None,
             count,
             plan.rows if plan is not None else None,
         )
         if plan is not None:
-            plan.rows = rows
-            return rows.copy()
+            plan.rows = frame
         return rows
 
     @l1_mgr_synchronized

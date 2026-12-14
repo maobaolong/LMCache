@@ -1105,7 +1105,7 @@ impl RustDramL1 {
 
     /// Produce a real dictionary without first allocating Python handle and status lists.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(keys,batch,errors,make_view,pool,owner,read_locks=None,cached=None))]
+    #[pyo3(signature=(keys,batch,errors,make_view,pool,owner,hot,read_locks=None,cached=None))]
     fn _read_dict<'py>(
         &self,
         py: Python<'py>,
@@ -1115,9 +1115,10 @@ impl RustDramL1 {
         make_view: Py<PyAny>,
         pool: Py<PyAny>,
         owner: usize,
+        hot: bool,
         read_locks: Option<usize>,
-        cached: Option<&Bound<'py, PyDict>>,
-    ) -> PyResult<Bound<'py, PyDict>> {
+        cached: Option<Py<crate::read_view::ReadFrame>>,
+    ) -> PyResult<(Bound<'py, PyDict>, Option<Py<crate::read_view::ReadFrame>>)> {
         if keys.len() != batch.len() {
             return Err(PyValueError::new_err("one key per lease required"));
         }
@@ -1125,11 +1126,17 @@ impl RustDramL1 {
         let captured = keys.get_slice(0, keys.len());
         let outcomes = self.read_outcomes(py, batch, read_locks.map(|n| n.clamp(1, 128)));
         if let Some(frame) = cached {
-            if crate::read_view::reusable(frame, &captured, &outcomes) {
-                return Ok(frame.clone());
+            if let Some(rows) = frame.get().checkout(&captured, &outcomes)? {
+                return Ok((rows, Some(frame)));
             }
         }
-        crate::read_view::assemble(&captured, outcomes, errors, make_view, pool, owner)
+        let rows = crate::read_view::assemble(&captured, outcomes, errors, make_view, pool, owner)?;
+        if hot {
+            if let Some(frame) = crate::read_view::ReadFrame::capture(&rows, captured.len()) {
+                return Ok((rows.copy()?, Some(Py::new(py, frame)?)));
+            }
+        }
+        Ok((rows, None))
     }
 
     /// Export read results as two arrays to avoid a Python tuple per key.

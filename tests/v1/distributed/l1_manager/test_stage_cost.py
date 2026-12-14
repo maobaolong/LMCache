@@ -409,3 +409,22 @@ def test_policy_never_owns_request_metadata(mgr):
     victim = mgr.evict(1)[0]
     assert victim == ObjectKey(b"c", "m", 0)
     assert not victim.extra_attributes
+
+
+def test_escaped_tuple_or_view_alone_blocks_recycling(mgr):
+    commit(mgr, [A])
+    for _ in range(3):
+        mgr.reserve_read([A])
+        mgr.finish_read([A])
+    escaped = mgr.reserve_read([A])[A][1]
+    view = mgr.unsafe_read([A])[A][1]
+    assert view is not escaped
+    del escaped, view
+    pair = mgr.unsafe_read([A])[A]
+    assert mgr.unsafe_read([A])[A] is not pair
+    del pair
+    mgr.unsafe_read([A])[A][1].invalidate()
+    assert mgr.unsafe_read([A])[A][1].is_valid()
+    mgr.finish_read([A])
+    mgr.delete([A])
+    assert mgr.get_memory_usage()[0] == 0
