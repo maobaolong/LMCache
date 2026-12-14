@@ -29,6 +29,7 @@ logger = init_logger(__name__)
 
 L1EvictionImplementation = Literal["python", "queued", "rust"]
 _L1ConfigT = TypeVar("_L1ConfigT", bound="L1ManagerConfig")
+ControllerImplementation = Literal["python", "rust-state", "rust"]
 
 
 def _l1_number(
@@ -947,12 +948,25 @@ class StorageManagerConfig:
     keys there. 0 creates none, and the server then stores no unfull
     chunks."""
 
+    controller_implementation: ControllerImplementation = "python"
+    """Select the scheduling state implementation for store and prefetch."""
+
+    storage_implementation: Literal["python", "rust"] = "python"
+    """Select the StorageManager's orchestration planner."""
+
+    native_request_keys: bool = False
+    """Use native key batches for supported packed MP requests."""
+
     def __post_init__(self) -> None:
         if self.unfull_chunk_l1_size_in_bytes < 0:
             raise ValueError(
                 "unfull_chunk_l1_size_in_bytes must be >= 0, got "
                 f"{self.unfull_chunk_l1_size_in_bytes}"
             )
+        if self.storage_implementation not in ("python", "rust"):
+            raise ValueError("Unknown storage manager implementation")
+        if self.controller_implementation not in ("python", "rust-state", "rust"):
+            raise ValueError("Unknown storage controller implementation")
         if not self.l1_manager_configs:
             self.l1_manager_configs = [self.l1_manager_config]
         else:
@@ -1335,6 +1349,24 @@ def add_storage_manager_args(
         "deprecated alias of 'default'.",
     )
     policy_group.add_argument(
+        "--native-request-keys",
+        action="store_true",
+        help="Use native key batches for supported packed MP requests.",
+    )
+    policy_group.add_argument(
+        "--storage-manager",
+        choices=("python", "rust"),
+        default="python",
+        help="Select the StorageManager orchestration planner. Default: python.",
+    )
+    policy_group.add_argument(
+        "--storage-controllers",
+        choices=("python", "rust-state", "rust"),
+        default="python",
+        help="Use Python, Rust state with Python polling, or Rust state and polling "
+        "for store and prefetch. Default: python.",
+    )
+    policy_group.add_argument(
         "--l2-prefetch-inflight-watermark",
         type=float,
         default=0.5,
@@ -1490,6 +1522,9 @@ def parse_args_to_config(
             prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
             unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
+            controller_implementation=args.storage_controllers,
+            storage_implementation=args.storage_manager,
+            native_request_keys=args.native_request_keys,
         )
     if args.l1_size_gb is None or defaults is None:
         raise ValueError(
@@ -1582,6 +1617,9 @@ def parse_args_to_config(
         prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
         unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
+        controller_implementation=args.storage_controllers,
+        storage_implementation=args.storage_manager,
+        native_request_keys=args.native_request_keys,
     )
     return config
 
