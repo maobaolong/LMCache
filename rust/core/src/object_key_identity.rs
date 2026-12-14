@@ -4,6 +4,7 @@ use num_bigint::{BigInt, Sign};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyMapping, PyString, PyTuple, PyType};
+use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::{hash_map::DefaultHasher, BTreeMap};
 use std::hash::{Hash, Hasher};
@@ -70,7 +71,9 @@ impl KvRank {
 
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct ObjectKeyData {
-    chunk_hash: Vec<u8>,
+    // Keep common digests inside the index row. Longer byte strings retain
+    // their full contents and the same slice hash as borrowed batch keys.
+    chunk_hash: SmallVec<[u8; 32]>,
     kv_rank: KvRank,
     context: Arc<ObjectKeyContext>,
 }
@@ -86,7 +89,7 @@ pub(super) struct ObjectKeyRef<'a> {
 impl ObjectKeyRef<'_> {
     pub(super) fn into_owned(self) -> ObjectKeyData {
         ObjectKeyData {
-            chunk_hash: self.chunk_hash.to_vec(),
+            chunk_hash: SmallVec::from_slice(self.chunk_hash),
             kv_rank: self.kv_rank.clone(),
             context: Arc::clone(self.context),
         }
@@ -128,7 +131,7 @@ impl ObjectKeyIdentity {
         context: Arc<ObjectKeyContext>,
     ) -> Self {
         Self::from_data(ObjectKeyData {
-            chunk_hash,
+            chunk_hash: SmallVec::from_vec(chunk_hash),
             kv_rank: kv_rank.into(),
             context,
         })
@@ -357,6 +360,15 @@ mod tests {
                 .into(),
             )
         };
+        for width in [0, 8, 31, 32, 33, 128] {
+            let key = ObjectKeyIdentity::from_parts(vec![7; width], 3.into(), context());
+            let borrowed = key.data.as_key();
+            let owned = borrowed.into_owned();
+            let state = foldhash::fast::RandomState::default();
+            assert_eq!(state.hash_one(borrowed), state.hash_one(&owned));
+            assert!(owned == key.data);
+            assert_eq!(owned.chunk_hash.spilled(), width > 32);
+        }
         let first_context = context();
         let batch = ObjectKeyBatch::from_parts(
             [b"first".as_slice(), b"last".as_slice()].into_iter(),
