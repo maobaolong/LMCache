@@ -246,3 +246,30 @@ def test_eviction_identity_does_not_capture_request_data(mgr):
     assert set(evicted) == set(keys)
     assert all(not key.extra_attributes for key in evicted)
     assert evicted[0].extra_attributes is not evicted[1].extra_attributes
+
+
+def test_default_writer_migrates_before_partial_commit_and_competition(mgr):
+    keys = [A, B]
+    returned = mgr.reserve_write(keys, [False, False], L)
+    assert mgr._pending is not None
+    returned.clear()
+    keys.reverse()
+    assert mgr.finish_write([B])[B] is E.SUCCESS
+    assert mgr._pending is None
+    assert mgr.reserve_write([A], [False], L, "load")[A][0] is E.SUCCESS
+    assert mgr.finish_write([A], "load")[A] is E.SUCCESS
+    assert mgr.finish_write([A])[A] is E.SUCCESS
+    assert mgr.get_staging_memory_usage() == 0
+    assert mgr.memcheck()
+
+
+def test_default_expansion_rejects_old_packed_completion(mgr):
+    mgr.reserve_write([A], [False], L)
+    batch = mgr.batch_from_keys([A])
+    second = mgr.reserve_write_batch(batch, L, "load")
+    assert mgr._pending is None
+    assert mgr.finish_write_batch(batch, second, "load", True, None) == [
+        E.SUCCESS.value
+    ]
+    assert mgr.finish_write([A])[A] is E.SUCCESS
+    assert mgr.get_staging_memory_usage() == 0

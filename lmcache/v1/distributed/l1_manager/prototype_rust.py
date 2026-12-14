@@ -7,7 +7,7 @@ from collections.abc import Iterable, Sequence
 from functools import cached_property, lru_cache
 from operator import is_
 from threading import Lock, RLock
-from typing import TYPE_CHECKING, Literal, Protocol, cast, overload
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, cast, overload
 import ctypes
 import time
 
@@ -257,6 +257,14 @@ class RustTransferBatch(Sequence[MemoryObj | None]):
         return self._objects.values()
 
 
+class _PendingWrite(NamedTuple):
+    keys: list[ObjectKey]
+    batch: "ObjectKeyBatch"
+    objects: list[_RustLeasedMemoryObj]
+    handles: list["MemoryHandle"]
+    completed: dict[ObjectKey, L1Error]
+
+
 class _Index(Protocol):
     """Typed boundary for the prototype's extension API."""
 
@@ -337,6 +345,7 @@ class _NativeManager(L1ManagerInterface):
         self._lock = RLock()
         self._listeners: list[L1ManagerListener] = []
         self._event_bus = get_event_bus()
+        self._pending: _PendingWrite | None = None
         self._staging: dict[ObjectKey, dict[str, _RustLeasedMemoryObj]] = {}
         self._quarantine: list[_RustLeasedMemoryObj] = []
         with BaseL1Manager._gauge_lock:
@@ -719,6 +728,16 @@ class _NativeManager(L1ManagerInterface):
         if obj.is_pinned:
             self._quarantine.append(obj)
 
+    def _expand_pending(self) -> None:
+        """Switch to per-tag lookup before any overlapping staging mutation."""
+        pending = self._pending
+        if pending is not None:
+            self._staging.update(
+                (key, {"": obj})
+                for key, obj in zip(pending.keys, pending.objects, strict=True)
+            )
+            self._pending = None
+
     def _prune_staging(self, key: ObjectKey, tag: str | None = None) -> None:
         writers = self._staging.get(key)
         if writers is None:
@@ -745,8 +764,25 @@ class _NativeManager(L1ManagerInterface):
             raise RuntimeError("Rust DRAM pool is closed")
         if len(keys) != len(is_temporary):
             raise ValueError("One temporary flag is required per key")
-        temporary = dict(zip(keys, is_temporary, strict=True))
-        keys = list(temporary)
+        self._expand_pending()
+        ordinary = (
+            not tag
+            and not allow_resident
+            and not self._staging
+            and not any(is_temporary)
+            and not self._core.staging_bytes()
+            and not self._listeners
+            and not self._event_bus.enabled
+        )
+        if ordinary:
+            completed = dict.fromkeys(keys, L1Error.SUCCESS)
+            keys = list(completed)
+            flags = [False] * len(keys)
+            temporary: dict[ObjectKey, bool] = {}
+        else:
+            temporary = dict(zip(keys, is_temporary, strict=True))
+            keys = list(temporary)
+            flags = list(temporary.values())
         size = sum(
             shape.numel() * dtype.itemsize
             for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
@@ -767,7 +803,7 @@ class _NativeManager(L1ManagerInterface):
         outcomes = self._core.reserve_write(
             batch,
             size,
-            list(temporary.values()),
+            flags,
             tag,
             allow_resident=allow_resident,
             layout=layout,
@@ -775,6 +811,16 @@ class _NativeManager(L1ManagerInterface):
         results: dict[ObjectKey, L1OperationResult] = {}
         successful = []
         try:
+            if ordinary and all(handle is not None for _, handle in outcomes):
+                # Capture a private snapshot. Callers own the returned dictionary.
+                handles = [h for _, h in outcomes]
+                owner = self._l1_manager_id
+                objects = [_RustLeasedMemoryObj(self._pool, h, owner) for h in handles]
+                results = dict(
+                    zip(keys, ((L1Error.SUCCESS, o) for o in objects), strict=True)
+                )
+                self._pending = _PendingWrite(keys, batch, objects, handles, completed)
+                return results
             for key, (code, handle) in zip(keys, outcomes, strict=True):
                 if retry:
                     self._prune_staging(key, tag)
@@ -782,7 +828,7 @@ class _NativeManager(L1ManagerInterface):
                     results[key] = (_ERRORS[code], None)
                     continue
                 obj = self._memory_obj(handle)
-                obj.is_temporary = temporary[key]
+                obj.is_temporary = False if ordinary else temporary[key]
                 self._staging.setdefault(key, {})[tag] = obj
                 results[key] = (L1Error.SUCCESS, obj)
                 successful.append(key)
@@ -815,6 +861,7 @@ class _NativeManager(L1ManagerInterface):
         self, batch: "ObjectKeyBatch", layout_desc: MemoryLayoutDesc, tag: str
     ) -> RustTransferBatch:
         """Retain positional writers for transfer and completion."""
+        self._expand_pending()
         pool = self._pool
         if pool is None:
             raise RuntimeError("Rust DRAM pool is closed")
@@ -892,6 +939,7 @@ class _NativeManager(L1ManagerInterface):
                 self._quarantine.append(obj)
 
     def _writers(self, keys: list[ObjectKey], tag: str) -> list["MemoryHandle | None"]:
+        self._expand_pending()
         return [
             obj.handle
             if (obj := self._staging.get(key, {}).get(tag)) is not None
@@ -914,6 +962,30 @@ class _NativeManager(L1ManagerInterface):
     def finish_write(
         self, keys: list[ObjectKey], tag: str = ""
     ) -> dict[ObjectKey, L1Error]:
+        pending = self._pending
+        if (
+            pending is not None
+            and not tag
+            and not self._listeners
+            and not self._event_bus.enabled
+            and len(keys) == len(pending.keys)
+            and all(map(is_, pending.keys, keys))
+        ):
+            # No other writer existed at reservation and any competing reserve
+            # expands this plan first. Still require exact grant/TTL validation.
+            codes = self._core.finish_write(pending.batch, pending.handles, "")
+            if codes.count(_SUCCESS) == len(codes):
+                self._pending = None
+                return pending.completed
+            self._expand_pending()
+            for key, code in zip(keys, codes, strict=True):
+                if code == _SUCCESS:
+                    self._consume_staging(key, "", True)
+            return dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
+        if pending is None and not self._staging and not self._core.staging_bytes():
+            # No generation, including packed reservations, can be completed.
+            self._batch(keys)
+            return dict.fromkeys(keys, L1Error.KEY_NOT_EXIST)
         keys = list(dict.fromkeys(keys))
         batch = self._batch(keys)
         # Check the current generation even if every attempt lost a race.
@@ -990,6 +1062,7 @@ class _NativeManager(L1ManagerInterface):
     def _delete(
         self, keys: list[ObjectKey], *, force: bool, clear: bool
     ) -> dict[ObjectKey, L1Error]:
+        self._expand_pending()
         batch = self._batch(keys)
         before = self._core.residents(batch)
         codes = self._core.delete(batch, force, clear=clear)
@@ -1044,6 +1117,7 @@ class _NativeManager(L1ManagerInterface):
     def _report_policy_evictions(
         self, evicted: list[tuple[ObjectKeyIdentity, bool, int | None]]
     ) -> None:
+        self._expand_pending()
         if (
             not self._staging
             and not self._listeners
@@ -1133,6 +1207,7 @@ class _NativeManager(L1ManagerInterface):
             self._core.reset()
             with self._batch_lock:
                 self._batches.clear()
+            self._pending = None
             self._staging.clear()
             self._quarantine.clear()
             self._pool = None
