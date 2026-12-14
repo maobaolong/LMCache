@@ -7,11 +7,11 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::PyString;
 use std::sync::OnceLock;
 
-/// Each read or write owns an independent allocation lease. Only a consumer of tensor
+/// Each read owns an independent allocation lease. Only a consumer of tensor
 /// or mutable MemoryObj state needs a Python compatibility view.
 #[pyclass(weakref, module = "lmcache.v1.distributed._rust_core")]
 pub(super) struct ReadLease {
-    pub(super) handle: MemoryHandle,
+    handle: MemoryHandle,
     pool: Py<PyAny>,
     base: usize,
     view: OnceLock<Py<PyAny>>,
