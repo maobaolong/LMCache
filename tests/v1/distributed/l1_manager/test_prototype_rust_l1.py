@@ -15,7 +15,7 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerListener
-from lmcache.v1.distributed.l1_manager._rust_arena import Arena
+from lmcache.v1.distributed.l1_manager._rust_arena import Arena, Slice
 from lmcache.v1.distributed.l1_manager.prototype_rust import (
     PrototypeRustL1Manager,
     _Index,
@@ -99,6 +99,11 @@ def test_views_pins_and_recycling(manager: PrototypeRustL1Manager) -> None:
     assert obj.get_physical_size() == 64 and obj.shm_offset == 0
     desc = manager.get_l1_memory_desc()
     assert desc is not None and obj.data_ptr == desc.ptr
+    neighbor = reserved[b][1]
+    assert neighbor is not None and neighbor.shm_offset == 64
+    assert neighbor.data_ptr == desc.ptr + 64
+    if isinstance(neighbor, Slice):
+        assert neighbor._metadata is None and neighbor._raw is None
     first, second = obj.get_tensor(0), obj.get_tensor(1)
     assert first is not None and first.fill_(5).tolist() == [5.0] * 4
     assert second is not None and second.fill_(9).tolist() == [9] * 8
@@ -119,6 +124,10 @@ def test_views_pins_and_recycling(manager: PrototypeRustL1Manager) -> None:
     obj.unpin()
     assert manager.reserve_write([c], [False], layout)[c][0] is L1Error.SUCCESS
     assert not obj.is_valid() and obj.raw_tensor is None
+    if isinstance(obj, Slice):
+        with pytest.raises(RuntimeError):
+            _ = obj.data_ptr
+        assert obj.pin() is False
     assert manager.get_memory_usage()[0] == 64
     assert manager.memcheck()
 
@@ -139,6 +148,10 @@ def test_mixed_groups_and_input_mutation(manager: PrototypeRustL1Manager) -> Non
         code is L1Error.OUT_OF_MEMORY
         for code, _ in manager.reserve_write([b, c], [False] * 2, layout).values()
     )
+    interleaved = [a, b, ObjectKey(b"b", "m", 0)]
+    oom = manager.reserve_write(interleaved, [False] * 3, layout)
+    assert list(oom) == interleaved
+    assert all(status is L1Error.OUT_OF_MEMORY for status, _ in oom.values())
     assert manager.get_staging_memory_usage() == 0
     assert manager.evict(1) == [a]
     assert manager.reserve_write([b, c], [False] * 2, layout)[b][0] is L1Error.SUCCESS

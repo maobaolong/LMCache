@@ -401,7 +401,7 @@ class PrototypeRustL1Manager(L1ManagerInterface):
                 with self._retirement:
                     self._reap_quarantine()
             if self._arena is not None:
-                return self._reserve_slices(batches, layout_desc)
+                return self._reserve_slices(batches, layout_desc, keys)
             error, buffers = self._pool.allocate(
                 layout_desc, sum(len(g) for _, _, _, g in batches)
             )
@@ -441,6 +441,7 @@ class PrototypeRustL1Manager(L1ManagerInterface):
         self,
         batches: list[_Group],
         layout: MemoryLayoutDesc,
+        keys: list[ObjectKey],
     ) -> dict[ObjectKey, L1OperationResult]:
         assert self._arena is not None
         spec = Layout(self._arena, layout, self._l1_manager_id)
@@ -449,11 +450,7 @@ class PrototypeRustL1Manager(L1ManagerInterface):
         if len(batches) > 1 and not native.fits(
             sum(len(b[3]) for b in batches), spec.stride
         ):
-            return {
-                key: (L1Error.OUT_OF_MEMORY, None)
-                for *_, group in batches
-                for key in group
-            }
+            return dict.fromkeys(keys, (L1Error.OUT_OF_MEMORY, None))
         result: dict[ObjectKey, L1OperationResult] = {}
         for prefix, rank, hashes, group in batches:
             outcome = native.reserve(prefix, rank, hashes, spec.stride)

@@ -60,6 +60,7 @@ class Arena:
         self.blocks = blocks
         self.data = blocks[0].raw_tensor
         assert self.data is not None
+        self.base_ptr = self.data.data_ptr()
 
     def reset(self) -> None:
         """Replace native state after callers and pins have drained."""
@@ -91,6 +92,7 @@ class Layout:
         self.shapes = list(layout.shapes)
         self.dtypes = list(layout.dtypes)
         self.owner = owner
+        self.base_ptr = arena.base_ptr
         self.data = arena.data
         assert self.data is not None
         self.ends = [0]
@@ -170,6 +172,18 @@ class Slice(TensorMemoryObj):
                 return False
             self._ensure_view()
             return super().pin()
+
+    @property
+    def shm_offset(self) -> int:
+        """Return the byte offset without creating metadata for an extent."""
+        if not self.valid:
+            raise RuntimeError("Attempted access to a retired L1 slice")
+        return self._offset
+
+    @property
+    def data_ptr(self) -> int:
+        """Pointer-based backends do not need a Torch view for each key."""
+        return self._layout.base_ptr + self.shm_offset
 
     @property
     def raw_data(self) -> torch.Tensor:
