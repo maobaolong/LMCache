@@ -82,18 +82,25 @@ def _leased_exporter_type(size: int) -> type[ctypes.Array]:
     )
 
 
+_NO_TAGS: FrozenDict[str, str] = FrozenDict()
+
+
 def _policy_key(
     identity: ObjectKeyIdentity, extra_attributes: dict[str, object] | None = None
 ) -> ObjectKey:
-    return ObjectKey(
+    # Only native policy records reach here. Their fields have already
+    # passed ObjectKeyContext validation. Avoid validating model, salt
+    # and tags a second time or importing FrozenDict once per empty map.
+    value = object.__new__(ObjectKeyIdentity)
+    value.__dict__.update(
         chunk_hash=identity.chunk_hash,
         model_name=identity.model_name,
         kv_rank=identity.kv_rank,
         object_group_id=identity.object_group_id,
         cache_salt=identity.cache_salt,
-        tags=identity.tags,
-        extra_attributes=extra_attributes,
+        tags=identity.tags if getattr(identity, "has_tags", True) else _NO_TAGS,
     )
+    return ObjectKey(identity=value, extra_attributes=extra_attributes)
 
 
 class _PinnedPool:

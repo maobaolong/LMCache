@@ -234,3 +234,15 @@ def test_packed_tag_lifetime(mgr):
     stale = mgr.finish_write_batch(batch, writers, "load", True, None)
     assert stale == [E.KEY_NOT_EXIST.value] * 2
     assert mgr.reserve_read([A])[A][1].raw_data[0].item() == 7
+
+
+def test_eviction_identity_does_not_capture_request_data(mgr):
+    keys = [
+        ObjectKey(b"a", "model", 0, extra_attributes={"id": 1}),
+        ObjectKey(b"a", "model", 0, 2, "s", tags={"tenant": "blue"}),
+    ]
+    commit(mgr, keys)
+    evicted = mgr.evict(2)
+    assert set(evicted) == set(keys)
+    assert all(not key.extra_attributes for key in evicted)
+    assert evicted[0].extra_attributes is not evicted[1].extra_attributes
