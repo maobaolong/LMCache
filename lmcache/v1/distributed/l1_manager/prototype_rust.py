@@ -97,6 +97,10 @@ def _policy_key(
     # Only native policy records reach here. Their fields have already
     # passed ObjectKeyContext validation. Avoid validating model, salt
     # and tags a second time or importing FrozenDict once per empty map.
+    # The count API returns keys, without retaining request-scoped attributes.
+    source = getattr(identity, "source", None)
+    if type(source) is ObjectKeyIdentity:
+        return ObjectKey(identity=source, extra_attributes=extra_attributes)
     value = object.__new__(ObjectKeyIdentity)
     value.__dict__.update(
         chunk_hash=identity.chunk_hash,
@@ -1066,7 +1070,9 @@ class _NativeManager(L1ManagerInterface):
         ):
             # No other writer existed at reservation and any competing reserve
             # expands this plan first. Still require exact grant/TTL validation.
-            codes = self._core._finish_default(pending.batch, pending.grants)
+            codes = self._core._finish_default(
+                pending.batch, pending.grants, [key.identity for key in pending.keys]
+            )
             if codes.count(_SUCCESS) == len(codes):
                 self._pending = None
                 return pending.completed

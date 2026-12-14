@@ -98,6 +98,8 @@ impl ObjectKeyData {
 
 #[pyclass(frozen, eq, module = "lmcache.v1.distributed._rust_core")]
 pub(super) struct ObjectKeyIdentity {
+    #[pyo3(get)]
+    pub(super) source: Option<Py<PyAny>>,
     data: ObjectKeyData,
     cached_hash: OnceLock<u64>,
 }
@@ -124,6 +126,7 @@ impl ObjectKeyIdentity {
     pub(super) fn from_data(data: ObjectKeyData) -> Self {
         Self {
             data,
+            source: None,
             cached_hash: OnceLock::new(),
         }
     }
