@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PINNED_VLLM_VERSION="0.35.0rc1.dev912+g02b583b27"
-export PINNED_VLLM_FULL_SHA="02b583b271eac9d6be28caf7eeaf79b593fe2b7a"
+export PINNED_VLLM_VERSION="0.35.0rc1.dev914+g349acd674"
+export PINNED_VLLM_FULL_SHA="349acd674cd14ca3e41774ebf9e6b134bb35bd07"
 export VLLM_CUDA_VARIANT="cu132"
 export PINNED_VLLM_ARCHIVE_INDEX_URL="https://wheels.vllm.ai/${PINNED_VLLM_FULL_SHA}/${VLLM_CUDA_VARIANT}"
 source .buildkite/k3_harness/setup-env.sh
 
-candidate_head="0ac0d400edd8273584aae35dd8821bfb163b45a8"
+candidate_head="1d4e09f787b0b979f8839cfd59f095219e66a209"
 candidate_patch="$(mktemp)"
 candidate_site="$(python -c 'from importlib.metadata import distribution; print(distribution("vllm").locate_file(""))')"
 python -c 'import os; from importlib.metadata import version; assert version("vllm") == os.environ["PINNED_VLLM_VERSION"]'
