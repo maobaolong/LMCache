@@ -36,7 +36,7 @@ def test_batch_matches_ipc_expansion(worker_id: int | None) -> None:
         for worker in (range(2) if worker_id is None else [worker_id])
     ]
     expected_groups = ipc_key_to_object_keys(
-        ipc_key, hashes, groups, DEFAULT_SHARD_REPLICATION_DESC
+        ipc_key, hashes, groups, DEFAULT_SHARD_REPLICATION_DESC, chunk_size=16
     )
 
     for group, expected in zip(groups, expected_groups, strict=True):
@@ -46,7 +46,7 @@ def test_batch_matches_ipc_expansion(worker_id: int | None) -> None:
             ipc_key.model_name,
             group,
             ipc_key.cache_salt,
-            {"tenant": "a"},
+            {"tenant": "a", "chunk_size": "16"},
         )
         assert len(batch) == len(expected)
         for actual, key in zip(batch, expected, strict=True):
