@@ -460,3 +460,15 @@ def test_competing_writer_preserves_published_read_state(mgr):
     assert mgr.evict(1) == []
     assert mgr.finish_read([A])[A] is E.SUCCESS
     assert mgr.evict(1) == [A]
+
+
+def test_lru_skips_locked_head_and_recycles_unlinked_positions(mgr):
+    commit(mgr, [A])
+    commit(mgr, [B])
+    mgr.reserve_read([A])
+    assert mgr.evict(0) == []
+    assert mgr.evict(10) == [B]
+    commit(mgr, [B])
+    mgr.finish_read([A])
+    assert mgr.evict(10) == [A, B]
+    assert mgr.evict(1) == []
