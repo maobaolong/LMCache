@@ -172,3 +172,14 @@ def test_cached_hash_stays_out_of_tagged_key_state() -> None:
     assert hash(key) == expected
     assert "_hash_value" not in key.__getstate__()
     assert hash(ObjectKey(identity=key.identity)) == expected
+
+
+def test_empty_tag_snapshot_is_private_and_hash_compatible() -> None:
+    tags: dict[str, str] = {}
+    first = ObjectKey(b"x", "m", 1, tags=tags)
+    other = ObjectKey(b"x", "m", 1)
+    tags["new"] = "later"
+    assert not first.identity.tags
+    assert first.identity.tags is not other.identity.tags
+    assert hash(first.identity.tags) == hash(frozenset())
+    assert hash(first) == hash(other)
