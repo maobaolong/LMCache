@@ -7,6 +7,7 @@ from threading import Event
 import json
 import sys
 import time
+import weakref
 
 # Third Party
 import pytest
@@ -567,3 +568,37 @@ def test_storage_controllers_round_trip_through_l2(
         storage.finish_read_prefetched([key], l1_owners=result.l1_owners)
     finally:
         storage.close()
+
+
+def test_batch_cache_releases_displaced_identities(l1: RustDramL1Manager) -> None:
+    keys = [ObjectKey(chunk, "model", 0) for chunk in (b"a", b"b", b"c")]
+    old = weakref.ref(keys[1].identity)
+    batch = l1.batch_from_keys(keys)
+    assert l1.batch_from_keys(keys.copy()) is batch
+    keys.reverse()
+    assert l1.batch_from_keys(keys)[0].chunk_hash == b"c"
+    keys.clear()
+    next_key = ObjectKey(b"d", "model", 0)
+    last = weakref.ref(next_key.identity)
+    l1.batch_from_keys([next_key])
+    del next_key
+    assert old() is None
+    assert batch[1].chunk_hash == b"b"
+    l1.close()
+    assert last() is None
+
+
+def test_batch_cache_reuses_live_requests_without_retaining_keys(
+    l1: RustDramL1Manager,
+) -> None:
+    left = [ObjectKey(chunk, "model", 0) for chunk in (b"a", b"b")]
+    right = [ObjectKey(b"c", "model", 0)]
+    key = weakref.ref(left[0])
+    tail = weakref.ref(left[1].identity)
+    batch = l1.batch_from_keys(left)
+    other = l1.batch_from_keys(right)
+    assert l1.batch_from_keys(left.copy()) is batch
+    del left
+    assert key() is None and tail() is None
+    assert l1.batch_from_keys(right) is other
+    assert batch[1].chunk_hash == b"b"
