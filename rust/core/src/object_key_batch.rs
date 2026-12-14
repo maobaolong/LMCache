@@ -171,12 +171,13 @@ impl ObjectKeyBatch {
                 let model_name = identity.getattr("model_name")?;
                 let salt = identity.getattr("cache_salt")?;
                 let tags = identity.getattr("tags")?;
-                let context = Arc::new(ObjectKeyContext::new(
+                let context = ObjectKeyContext::new(
                     model_name.cast()?,
                     identity.getattr("object_group_id")?.extract()?,
                     Some(salt.cast()?),
                     Some(tags.cast()?),
-                )?);
+                )?
+                .shared();
                 let hash = identity.getattr("chunk_hash")?;
                 let rank = identity.getattr("kv_rank")?.extract()?;
                 Ok(ObjectKeyRef {
@@ -211,7 +212,7 @@ impl ObjectKeyBatch {
         Self::from_parts(
             chunk_hashes.iter().map(|hash| hash.as_bytes()),
             kv_ranks,
-            Arc::new(context),
+            context.shared(),
         )
         .ok_or_else(|| PyOverflowError::new_err("too many keys in batch"))
     }
@@ -256,7 +257,7 @@ impl ObjectKeyBatch {
                 },
                 hash_ranges: HashRanges::Fixed(width),
                 kv_ranks,
-                context: Arc::new(context),
+                context: context.shared(),
             }),
             selection: None,
             start: 0,

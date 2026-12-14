@@ -4,16 +4,42 @@ use num_bigint::{BigInt, Sign};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyMapping, PyString, PyTuple, PyType};
+use std::cell::RefCell;
 use std::collections::{hash_map::DefaultHasher, BTreeMap};
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 #[derive(PartialEq, Eq, Hash)]
-pub(super) struct ObjectKeyContext {
+struct ContextFields {
     model_name: Vec<u8>,
     object_group_id: BigInt,
     cache_salt: Vec<u8>,
     tags: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+/// A fingerprint speeds up probes but never determines identity. Two workers
+/// can construct distinct contexts for the same key, or see a hash collision.
+#[derive(PartialEq, Eq)]
+pub(super) struct ObjectKeyContext {
+    fingerprint: u64,
+    fields: ContextFields,
+}
+
+impl Hash for ObjectKeyContext {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.fingerprint);
+    }
+}
+
+impl From<ContextFields> for ObjectKeyContext {
+    fn from(fields: ContextFields) -> Self {
+        let mut hasher = DefaultHasher::new();
+        fields.hash(&mut hasher);
+        Self {
+            fingerprint: hasher.finish(),
+            fields,
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -112,6 +138,25 @@ fn decode_string<'py>(py: Python<'py>, value: &[u8]) -> PyResult<Bound<'py, PySt
 }
 
 impl ObjectKeyContext {
+    // Reuse a live context for consecutive batches without retaining tenant
+    // data or taking a process-wide lock. Arc equality still checks the fields
+    // when a request moves to another worker or switches context.
+    pub(super) fn shared(self) -> Arc<Self> {
+        thread_local! {
+            static LAST: RefCell<Weak<ObjectKeyContext>> = const { RefCell::new(Weak::new()) };
+        }
+        LAST.with_borrow_mut(|last| {
+            if let Some(previous) = last.upgrade() {
+                if *previous == self {
+                    return previous;
+                }
+            }
+            let context = Arc::new(self);
+            *last = Arc::downgrade(&context);
+            context
+        })
+    }
+
     pub(super) fn new(
         model_name: &Bound<'_, PyString>,
         object_group_id: BigInt,
@@ -169,12 +214,13 @@ impl ObjectKeyContext {
                 }
             }
         }
-        Ok(Self {
+        Ok(ContextFields {
             model_name,
             object_group_id,
             cache_salt,
             tags: encoded_tags,
-        })
+        }
+        .into())
     }
 }
 
@@ -198,7 +244,10 @@ impl ObjectKeyIdentity {
     fn __hash__(&self) -> u64 {
         *self.cached_hash.get_or_init(|| {
             let mut hasher = DefaultHasher::new();
-            self.data.as_key().hash(&mut hasher);
+            // Preserve the original Python hash, including all context fields.
+            self.data.chunk_hash.hash(&mut hasher);
+            self.data.kv_rank.hash(&mut hasher);
+            self.data.context.fields.hash(&mut hasher);
             hasher.finish()
         })
     }
@@ -212,7 +261,7 @@ impl ObjectKeyIdentity {
             self.chunk_hash(py),
             &self.data.kv_rank,
             self.model_name(py)?,
-            &self.data.context.object_group_id,
+            &self.data.context.fields.object_group_id,
             self.cache_salt(py)?,
             self.tags_dict(py)?,
         );
@@ -231,17 +280,17 @@ impl ObjectKeyIdentity {
 
     #[getter]
     fn object_group_id(&self) -> &BigInt {
-        &self.data.context.object_group_id
+        &self.data.context.fields.object_group_id
     }
 
     #[getter]
     fn model_name<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
-        decode_string(py, &self.data.context.model_name)
+        decode_string(py, &self.data.context.fields.model_name)
     }
 
     #[getter]
     fn cache_salt<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
-        decode_string(py, &self.data.context.cache_salt)
+        decode_string(py, &self.data.context.fields.cache_salt)
     }
 
     #[getter]
@@ -255,7 +304,7 @@ impl ObjectKeyIdentity {
 impl ObjectKeyIdentity {
     fn tags_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let tags = PyDict::new(py);
-        for (name, value) in &self.data.context.tags {
+        for (name, value) in &self.data.context.fields.tags {
             tags.set_item(decode_string(py, name)?, decode_string(py, value)?)?;
         }
         Ok(tags)
@@ -272,12 +321,15 @@ mod tests {
         use std::hash::{BuildHasher, RandomState};
 
         let context = || {
-            Arc::new(ObjectKeyContext {
-                model_name: b"model".to_vec(),
-                object_group_id: 2.into(),
-                cache_salt: b"tenant".to_vec(),
-                tags: BTreeMap::new(),
-            })
+            Arc::new(
+                ContextFields {
+                    model_name: b"model".to_vec(),
+                    object_group_id: 2.into(),
+                    cache_salt: b"tenant".to_vec(),
+                    tags: BTreeMap::new(),
+                }
+                .into(),
+            )
         };
         let first_context = context();
         let batch = ObjectKeyBatch::from_parts(
@@ -323,17 +375,38 @@ mod tests {
     }
 
     #[test]
+    fn prefix_collisions_do_not_merge_tenants() {
+        let context = |salt: u8| ObjectKeyContext {
+            fingerprint: 7,
+            fields: ContextFields {
+                model_name: b"model".to_vec(),
+                object_group_id: 0.into(),
+                cache_salt: vec![salt],
+                tags: BTreeMap::new(),
+            },
+        };
+        let a = context(b'a').shared();
+        assert!(Arc::ptr_eq(&a, &context(b'a').shared()));
+        let b = context(b'b').shared();
+        assert!(a != b);
+        assert!(a == context(b'a').shared());
+    }
+
+    #[test]
     fn group_salt_and_tags_distinguish_identities() {
         let key = |object_group_id: i32, salt: &[u8], tags| {
             ObjectKeyIdentity::from_parts(
                 vec![1],
                 0.into(),
-                Arc::new(ObjectKeyContext {
-                    model_name: b"model".to_vec(),
-                    object_group_id: object_group_id.into(),
-                    cache_salt: salt.to_vec(),
-                    tags,
-                }),
+                Arc::new(
+                    ContextFields {
+                        model_name: b"model".to_vec(),
+                        object_group_id: object_group_id.into(),
+                        cache_salt: salt.to_vec(),
+                        tags,
+                    }
+                    .into(),
+                ),
             )
         };
         let original = key(0, b"", BTreeMap::new());
