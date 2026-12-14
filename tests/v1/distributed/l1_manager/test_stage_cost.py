@@ -610,3 +610,29 @@ def test_first_recency_hint_cannot_touch_a_replacement(mgr):
     mgr.touch_keys([B])
     mgr.touch_keys([A])
     assert mgr.evict(2) == [other, B]
+
+
+def test_duplicate_write_keeps_only_live_complete_grants(mgr):
+    keys = [A, B]
+    flags = [False, False]
+    mgr.reserve_write(keys, flags, L)
+    pending = mgr._pending
+    assert pending is not None
+    result = mgr.reserve_write(keys.copy(), flags, L)
+    assert result == dict.fromkeys(keys, (E.KEY_NOT_WRITABLE, None))
+    assert mgr._pending is pending
+    assert mgr.finish_write(keys) == dict.fromkeys(keys, E.SUCCESS)
+    assert mgr.memcheck()
+
+
+def test_duplicate_write_replaces_expired_generation(mgr):
+    mgr.close()
+    m = _NativeManager(L1ManagerConfig(mgr.config.memory_config, write_ttl_seconds=0))
+    try:
+        first = m.reserve_write([A], [False], L)[A][1]
+        second = m.reserve_write([A], [False], L)[A][1]
+        assert first is not None and second is not None and first is not second
+        assert not first.handle.writer_is_active()
+        assert m.finish_write([A])[A] is E.KEY_IN_WRONG_STATE
+    finally:
+        m.close()

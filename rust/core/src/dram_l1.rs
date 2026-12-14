@@ -1035,6 +1035,21 @@ impl RustDramL1 {
         }
     }
 
+    /// A duplicate request can be rejected without dismantling the outstanding
+    /// completion batch. Partial matches and expired grants need the normal path.
+    fn _all_default_busy(&self, batch: &ObjectKeyBatch, size: usize) -> bool {
+        let state = self.state.read().unwrap();
+        let now = Instant::now();
+        size != 0
+            && batch.keys().all(|key| {
+                state
+                    .staging
+                    .get(&key)
+                    .and_then(|writers| writers.default.as_ref())
+                    .is_some_and(|staged| staged.grant.is_live(now))
+            })
+    }
+
     fn _finish_default(
         &self,
         py: Python<'_>,
