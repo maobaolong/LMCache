@@ -934,6 +934,8 @@ class _NativeManager(L1ManagerInterface):
                 self._pool,
                 self._l1_manager_id,
             )
+            if rows is None:
+                return dict.fromkeys(completed, (L1Error.KEY_NOT_WRITABLE, None))
             if grants is not None:
                 try:
                     self._pending = _PendingWrite(
