@@ -1805,6 +1805,11 @@ impl RustDramL1 {
                 })
                 .collect();
             if let Some(policy) = state.eviction.get_mut().unwrap().as_mut().filter(|_| admit) {
+                if results.iter().all(|&code| code == Code::Success as u32)
+                    && policy.refresh_tail(batch)
+                {
+                    return results;
+                }
                 policy.record(
                     "created",
                     batch.keys().zip(&results).filter_map(|(key, result)| {
