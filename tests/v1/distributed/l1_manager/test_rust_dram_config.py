@@ -4,6 +4,7 @@
 # Standard
 from collections.abc import Iterator
 from threading import Event
+import gc
 import json
 import sys
 import time
@@ -664,3 +665,32 @@ def test_interleaved_tags_and_conflicting_publication(l1: RustDramL1Manager) -> 
     assert loser.unpin()
     assert l1.finish_read([a]) == {a: L1Error.SUCCESS}
     assert not l1._staging
+
+
+def test_writer_leases_defer_views_and_keep_cycles_collectible(
+    l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # First Party
+    from lmcache.v1.distributed.l1_manager import rust_dram
+
+    key = ObjectKey(b"writer", "model", 0)
+    original = rust_dram._RustLeasedMemoryObj
+    views = []
+
+    def new_view(*args):
+        views.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(rust_dram, "_RustLeasedMemoryObj", new_view)
+    writer = l1.reserve_write([key], [False], _LAYOUT)[key][1]
+    assert writer is not None and writer.get_size() == 8
+    assert l1.finish_write([key])[key] == L1Error.SUCCESS
+    assert not views
+    vars(writer)["extra"] = writer
+    assert len(views) == 1
+    l1.delete([key])
+    assert l1.get_memory_usage()[0] == 4096
+    ref = weakref.ref(writer)
+    del writer
+    gc.collect()
+    assert ref() is None and l1.get_memory_usage()[0] == 0
