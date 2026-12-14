@@ -449,6 +449,10 @@ def test_transfer_regions_preserve_holes_and_current_lengths(
     key = ObjectKey(b"region", "model", 0)
     batch = l1.batch_from_keys([key, key])
     writers = l1.reserve_write_batch(batch, _LAYOUT, "store")
+    # First Party
+    from lmcache.v1.common.memory_management import HostMemoryBatch
+
+    assert issubclass(type(writers), HostMemoryBatch)
     first = writers.host_regions()[0]
     assert first is not None and first[1:] == (0, 8)
     assert not list(writers.materialized_objects())
