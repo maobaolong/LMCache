@@ -42,28 +42,75 @@ struct Arena {
 }
 
 impl Arena {
+    // Plan first-fit runs under one lock, without combining registered
+    // segments. No free-list edits are visible on a fragmented OOM.
+    fn allocate_batch(
+        arena: &Arc<Mutex<Self>>,
+        count: usize,
+        size: usize,
+        alignment: usize,
+        layout: Option<Arc<Py<PyAny>>>,
+    ) -> Option<Vec<Arc<Block>>> {
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let extent = size.checked_add(alignment - 1)? & !(alignment - 1);
+        let total = extent.checked_mul(count)?;
+        let mut allocator = arena.lock().unwrap();
+        if total > allocator.capacity - allocator.used {
+            return None;
+        }
+        let mut remaining = count;
+        let mut runs = Vec::new();
+        for (&start, &available) in &allocator.free {
+            let n = remaining.min(available / extent);
+            if n != 0 {
+                runs.push((start, available, n));
+                remaining -= n;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        if remaining != 0 {
+            return None;
+        }
+        for &(start, available, n) in &runs {
+            allocator.free.remove(&start);
+            let taken = n * extent;
+            if available > taken {
+                allocator.free.insert(start + taken, available - taken);
+            }
+        }
+        allocator.used += total;
+        drop(allocator);
+
+        // Block::drop acquires the arena lock. Keep independent leases even
+        // for adjacent slots so one retained view cannot pin the whole run.
+        let mut blocks = Vec::with_capacity(count);
+        for (start, _, n) in runs {
+            for index in 0..n {
+                blocks.push(Arc::new(Block {
+                    arena: Arc::clone(arena),
+                    offset: start + index * extent,
+                    size,
+                    extent,
+                    layout: layout.clone(),
+                    used_size: AtomicUsize::new(size),
+                }));
+            }
+        }
+        Some(blocks)
+    }
+
+    #[cfg(test)]
     fn allocate(
         arena: &Arc<Mutex<Self>>,
         size: usize,
         alignment: usize,
         layout: Option<Arc<Py<PyAny>>>,
     ) -> Option<Arc<Block>> {
-        let extent = size.checked_add(alignment - 1)? & !(alignment - 1);
-        let mut allocator = arena.lock().unwrap();
-        let (&offset, &available) = allocator.free.iter().find(|(_, len)| **len >= extent)?;
-        allocator.free.remove(&offset);
-        if available > extent {
-            allocator.free.insert(offset + extent, available - extent);
-        }
-        allocator.used += extent;
-        Some(Arc::new(Block {
-            arena: Arc::clone(arena),
-            offset,
-            size,
-            extent,
-            layout,
-            used_size: AtomicUsize::new(size),
-        }))
+        Self::allocate_batch(arena, 1, size, alignment, layout)?.pop()
     }
 
     fn release(&mut self, mut offset: usize, mut extent: usize) {
@@ -139,6 +186,28 @@ enum Access {
 pub(super) struct MemoryHandle {
     block: Arc<Block>,
     access: Access,
+}
+
+type HostRegion = (usize, usize, usize);
+
+#[pyfunction]
+pub(super) fn _host_regions(
+    handles: Vec<Option<PyRef<'_, MemoryHandle>>>,
+    base: usize,
+) -> PyResult<Vec<Option<HostRegion>>> {
+    handles
+        .into_iter()
+        .map(|handle| {
+            let Some(handle) = handle else {
+                return Ok(None);
+            };
+            let offset = handle.offset();
+            let ptr = base
+                .checked_add(offset)
+                .ok_or_else(|| PyValueError::new_err("invalid pool address"))?;
+            Ok(Some((ptr, offset, handle.used_size())))
+        })
+        .collect()
 }
 
 #[pymethods]
@@ -353,11 +422,28 @@ impl ResidentIndex {
     }
 
     fn get_mut(&mut self, key: &ObjectKeyRef<'_>) -> Option<&mut Resident> {
-        self.shard_mut(*key).entries.get_mut(key)
+        let (index, hash) = self.locate(*key);
+        let shard = self.shards[index].get_mut().unwrap();
+        match shard
+            .entries
+            .raw_entry_mut()
+            .from_key_hashed_nocheck(hash, key)
+        {
+            hashbrown::hash_map::RawEntryMut::Occupied(row) => Some(row.into_mut()),
+            hashbrown::hash_map::RawEntryMut::Vacant(_) => None,
+        }
     }
 
-    fn insert(&mut self, key: ObjectKeyData, value: Resident) {
-        self.shard_mut(key.as_key()).entries.insert(key, value);
+    fn admit(&mut self, key: ObjectKeyRef<'_>, owned: Option<ObjectKeyData>, value: Resident) {
+        let (index, hash) = self.locate(key);
+        let shard = self.shards[index].get_mut().unwrap();
+        if let hashbrown::hash_map::RawEntryMut::Vacant(entry) = shard
+            .entries
+            .raw_entry_mut()
+            .from_key_hashed_nocheck(hash, &key)
+        {
+            entry.insert_hashed_nocheck(hash, owned.unwrap_or_else(|| key.into_owned()), value);
+        }
     }
 
     fn remove_unlocked(
@@ -510,12 +596,16 @@ impl Index {
         }
         let staged = writers.remove(tag).unwrap();
         self.staging_bytes -= staged.block.size;
-        if writers.is_empty() {
-            self.staging.remove(&key);
-        }
-        if admit && !self.resident.contains_key(&key) {
-            self.resident.insert(
-                key.into_owned(),
+        // Move the key only when no other tag still needs the staging row.
+        let owned = if writers.is_empty() {
+            self.staging.remove_entry(&key).map(|(key, _)| key)
+        } else {
+            None
+        };
+        if admit {
+            self.resident.admit(
+                key,
+                owned,
                 Resident {
                     block: staged.block,
                     temporary: staged.temporary,
@@ -689,10 +779,8 @@ impl RustDramL1 {
                 }
                 eligible.push((position, key));
             }
-            let blocks: Option<Vec<_>> = eligible
-                .iter()
-                .map(|_| Arena::allocate(&self.arena, size, self.alignment, layout.clone()))
-                .collect();
+            let blocks =
+                Arena::allocate_batch(&self.arena, eligible.len(), size, self.alignment, layout);
             if let Some(blocks) = blocks {
                 state.staging_bytes += blocks.len() * size;
                 let deadline = Instant::now() + self.write_ttl;
@@ -1432,6 +1520,32 @@ mod tests {
         drop(first);
         drop(second);
         assert!(Arena::allocate(&arena, 24, 8, None).is_none());
+    }
+
+    #[test]
+    fn batch_allocation_skips_holes_without_partial_reservation() {
+        let arena = Arc::new(Mutex::new(Arena {
+            bytes: None,
+            capacity: 48,
+            segment: 24,
+            free: BTreeMap::from([(0, 24), (24, 24)]),
+            used: 0,
+        }));
+        let mut slots = Arena::allocate_batch(&arena, 6, 7, 8, None).unwrap();
+        slots.retain(|slot| slot.offset == 8);
+        // 40 free bytes, but only the last segment has a 16-byte run.
+        assert!(Arena::allocate_batch(&arena, 2, 16, 8, None).is_none());
+        assert_eq!(arena.lock().unwrap().used, 8);
+        let more = Arena::allocate_batch(&arena, 5, 8, 8, None).unwrap();
+        assert_eq!(
+            more.iter().map(|b| b.offset).collect::<Vec<_>>(),
+            [0, 16, 24, 32, 40]
+        );
+        drop((slots, more));
+        assert_eq!(
+            arena.lock().unwrap().free,
+            BTreeMap::from([(0, 24), (24, 24)])
+        );
     }
 
     #[test]
