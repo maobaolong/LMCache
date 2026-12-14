@@ -42,6 +42,7 @@ impl HashRanges {
 #[derive(Clone)]
 pub(super) struct ObjectKeyBatch {
     // A new selection or slice has different positions, even for shared bytes.
+    pub(super) recency: Arc<OnceLock<crate::eviction::TouchSlots>>,
     pub(super) slots: Arc<OnceLock<Vec<ReadSlot>>>,
     data: Arc<ObjectKeyBatchData>,
     selection: Option<Arc<Vec<usize>>>,
@@ -67,6 +68,7 @@ impl ObjectKeyBatch {
         }
         Some(Self {
             slots: Default::default(),
+            recency: Default::default(),
             data: Arc::new(ObjectKeyBatchData::Grid {
                 hashes,
                 hash_ranges: HashRanges::Offsets(hash_offsets),
@@ -139,6 +141,7 @@ impl ObjectKeyBatch {
         let step = if len < 2 { 1 } else { self.step * indices.step };
         Ok(Self {
             slots: Default::default(),
+            recency: Default::default(),
             data: Arc::clone(&self.data),
             selection: self.selection.clone(),
             start,
@@ -179,6 +182,7 @@ impl ObjectKeyBatch {
             .collect::<PyResult<Vec<_>>>()?;
         Ok(Self {
             slots: Default::default(),
+            recency: Default::default(),
             data: Arc::new(ObjectKeyBatchData::Keys(keys)),
             selection: None,
             start: 0,
@@ -234,6 +238,7 @@ impl ObjectKeyBatch {
             ObjectKeyContext::new(model_name, object_group_id, Some(cache_salt), Some(tags))?;
         Ok(Self {
             slots: Default::default(),
+            recency: Default::default(),
             data: Arc::new(ObjectKeyBatchData::Grid {
                 hashes: hashes[start * width..end * width].to_vec(),
                 hash_ranges: HashRanges::Fixed(width),
@@ -260,6 +265,7 @@ impl ObjectKeyBatch {
             .collect();
         Ok(Self {
             slots: Default::default(),
+            recency: Default::default(),
             data: Arc::clone(&self.data),
             selection: Some(Arc::new(indices)),
             start: 0,
