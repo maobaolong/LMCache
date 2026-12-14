@@ -12,6 +12,7 @@ import ctypes
 import sys
 import sysconfig
 import time
+import weakref
 
 # Third Party
 import torch
@@ -367,7 +368,12 @@ class _NativeManager(L1ManagerInterface):
         self._recent: OrderedDict[ObjectKeyBatch, None] = OrderedDict()
         self._reads: OrderedDict[int, _ReadPlan] = OrderedDict()
         self._batches: OrderedDict[
-            int, tuple[list[ObjectKeyIdentity], ObjectKeyBatch]
+            int,
+            tuple[
+                weakref.ReferenceType[ObjectKey],
+                list[ObjectKeyIdentity],
+                ObjectKeyBatch,
+            ],
         ] = OrderedDict()
         # The original allocator registers one region. Newer backends can
         # report a shorter span, across which no transfer may extend.
@@ -465,9 +471,14 @@ class _NativeManager(L1ManagerInterface):
         with self._batch_lock:
             cached = self._batches.get(token)
             if cached is not None:
-                previous, batch = cached
-                if len(previous) == len(identities) and all(
-                    map(is_, previous, identities)
+                anchor, previous, batch = cached
+                # Keep the anchor alive during comparison so the weakref
+                # callback cannot clear a matching prefix mid-iteration.
+                live = anchor()
+                if (
+                    live is not None
+                    and len(previous) == len(identities)
+                    and all(map(is_, previous, identities))
                 ):
                     self._batches.move_to_end(token)
                     return batch
@@ -483,9 +494,21 @@ class _NativeManager(L1ManagerInterface):
                 first.cache_salt,
                 first.tags,
             )
-            if len(identities) <= 2048:
+            if (
+                type(keys) is list
+                and keys
+                and type(keys[0]) is ObjectKey
+                and len(identities) <= 2048
+                and all(type(item.chunk_hash) is bytes for item in identities)
+            ):
+                # Anchor reuse to the first request key, never to an identity
+                # held by this cache. Drop the entire identity list when that
+                # key dies. The callback touches no lock or other cache entry.
+                anchor = weakref.ref(keys[0], lambda _: identities.clear())
                 with self._batch_lock:
-                    self._batches[token] = (identities, batch)
+                    if self._pool is None:
+                        return batch
+                    self._batches[token] = (anchor, identities, batch)
                     self._batches.move_to_end(token)
                     if len(self._batches) > 32:
                         self._batches.popitem(last=False)
