@@ -576,3 +576,36 @@ def test_read_leases_materialize_once_and_keep_independent_state(
     assert l1.get_memory_usage()[0] == 4096
     del second
     assert l1.get_memory_usage()[0] == 0
+
+
+def test_native_reads_keep_regions_and_independent_fallbacks(
+    l1: RustDramL1Manager,
+) -> None:
+    key = ObjectKey(b"packed-read", "model", 0)
+    desc = MemoryLayoutDesc(list(_LAYOUT.shapes), list(_LAYOUT.dtypes))
+    _, writer = l1.reserve_write([key], [False], desc)[key]
+    assert writer is not None
+    desc.shapes.clear()
+    desc.dtypes.clear()
+    assert writer.get_shape() == _LAYOUT.shapes[0]
+    writer.set_used_size(4)
+    l1.finish_write([key])
+    del writer
+    batch = l1.batch_from_keys([key])
+    assert l1.lookup_native_prefix(batch, 0) == 1
+    deadline = time.monotonic() + 10
+    reads = l1.read_native_batch(batch, deadline)
+    assert reads is not None
+    region = reads.host_regions()[0]
+    assert region is not None and region[1:] == (0, 4)
+    assert not list(reads.materialized_objects())
+    assert not reads._handles
+    reordered = reads.with_positions(2, [1])
+    assert reordered[0] is None and reordered[1] is reads[0]
+    assert reads.handles[0] is reordered.handles[1]
+    assert reads.host_regions()[0] == region
+    l1.finish_native_read(batch, deadline)
+    l1.delete([key])
+    assert l1.get_memory_usage()[0] == 4096
+    del reads, reordered
+    assert l1.get_memory_usage()[0] == 0

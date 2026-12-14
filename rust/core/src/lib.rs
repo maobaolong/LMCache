@@ -23,6 +23,8 @@ fn _rust_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ObjectKeyBatch>()?;
     module.add_class::<MemoryHandle>()?;
     module.add_class::<read_lease::ReadLease>()?;
+    module.add_class::<read_lease::LeaseLayout>()?;
+    module.add_class::<dram_l1::PackedReads>()?;
     module.add_function(wrap_pyfunction!(dram_l1::_host_regions, module)?)?;
     module.add_class::<NativeReadDeadline>()?;
     module.add_class::<RustDramL1>()?;

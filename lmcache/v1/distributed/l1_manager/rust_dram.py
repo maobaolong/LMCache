@@ -64,6 +64,7 @@ if TYPE_CHECKING:
         MemoryHandle,
         NativeReadDeadline,
         ObjectKeyBatch,
+        PackedReads,
     )
 
 _ERRORS = {error.value: error for error in L1Error}
@@ -197,16 +198,32 @@ class RustTransferBatch(HostMemoryBatch):
     ) -> None:
         self._pool = pool
         self._handles = handles
+        self._packed: PackedReads | None = None
         self._owner = owner
         self._objects: dict[MemoryHandle, _RustLeasedMemoryObj] = {}
+
+    @classmethod
+    def from_reads(
+        cls, pool: _PinnedPool, leases: "PackedReads", owner: int
+    ) -> "RustTransferBatch":
+        """Keep ordered reads native until a caller requests a handle."""
+        batch = cls(pool, [], owner)
+        batch._packed = leases
+        return batch
 
     @property
     def handles(self) -> list["MemoryHandle | None"]:
         """Return the original handles for stream-ordered completion."""
+        if self._packed is not None:
+            with self._pool.view_lock:
+                if self._packed is not None:
+                    self._handles = self._packed.handles()
+                    self._packed = None
         return self._handles
 
     def __len__(self) -> int:
-        return len(self._handles)
+        packed = self._packed
+        return len(packed) if packed is not None else len(self._handles)
 
     @overload
     def __getitem__(self, index: int) -> _RustLeasedMemoryObj | None: ...
@@ -219,7 +236,7 @@ class RustTransferBatch(HostMemoryBatch):
     ) -> _RustLeasedMemoryObj | None | list[_RustLeasedMemoryObj | None]:
         if isinstance(index, slice):
             return [self[pos] for pos in range(*index.indices(len(self)))]
-        handle = self._handles[index]
+        handle = self.handles[index]
         if handle is None:
             return None
         obj = self._objects.get(handle)
@@ -233,6 +250,9 @@ class RustTransferBatch(HostMemoryBatch):
         # First Party
         from lmcache.v1.distributed._rust_core import _host_regions
 
+        packed = self._packed
+        if packed is not None:
+            return packed.host_regions(self._pool.ptr)
         return _host_regions(self._handles, self._pool.ptr)
 
     def with_positions(
@@ -240,7 +260,7 @@ class RustTransferBatch(HostMemoryBatch):
     ) -> "RustTransferBatch":
         """Map reserved handles to their positions in an object group's chunks."""
         handles: list[MemoryHandle | None] = [None] * count
-        for position, handle in zip(positions, self._handles, strict=True):
+        for position, handle in zip(positions, self.handles, strict=True):
             handles[position] = handle
         # Both views must yield the same compatibility object for a given handle.
         batch = RustTransferBatch(self._pool, handles, self._owner)
@@ -267,6 +287,7 @@ class RustDramL1Manager(
         try:
             # First Party
             from lmcache.v1.distributed._rust_core import (
+                LeaseLayout,
                 ObjectKeyBatch,
                 ReadLease,
                 RustDramL1,
@@ -284,6 +305,7 @@ class RustDramL1Manager(
         # tensor operations to a per-lease view on first access.
         TensorMemoryObj.register(ReadLease)
         self._read_lease = ReadLease
+        self._lease_layout = LeaseLayout
         self._batch_type = ObjectKeyBatch
         self._batch_lock = Lock()
         self._batches: OrderedDict[
@@ -540,10 +562,10 @@ class RustDramL1Manager(
         pool = self._pool
         if pool is None:
             return None
-        leases = self._core.read_locked_leases(batch, native_deadline)
+        leases = self._core.packed_reads(batch, native_deadline)
         if leases is None:
             return None
-        return RustTransferBatch(pool, list(leases), self.l1_manager_id)
+        return RustTransferBatch.from_reads(pool, leases, self.l1_manager_id)
 
     def finish_native_read(
         self,
@@ -576,14 +598,22 @@ class RustDramL1Manager(
                     {_policy_key(batch[pos]): size for pos, size in removed}
                 )
 
+    def _read_leases(
+        self, keys: list[ObjectKey], count: int | None
+    ) -> dict[ObjectKey, L1OperationResult]:
+        batch = self._batch(keys)
+        pool = self._pool
+        if pool is None:
+            return dict.fromkeys(keys, (L1Error.KEY_NOT_EXIST, None))
+        codes, leases = self._core.read_lease_arrays(batch, pool, pool.ptr, count)
+        results = zip(map(_ERRORS.__getitem__, codes), leases, strict=True)
+        return dict(zip(keys, results, strict=True))
+
     @l1_mgr_synchronized
     def reserve_read(
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1OperationResult]:
-        codes, handles = self._core.read_arrays(
-            self._batch(keys), validate_read_locks(read_locks)
-        )
-        results = self._read_results(keys, codes, handles)
+        results = self._read_leases(keys, validate_read_locks(read_locks))
         if self._listeners or self._event_bus.enabled:
             self._report_read_reserved(
                 [key for key, (_, obj) in results.items() if obj is not None]
@@ -592,8 +622,7 @@ class RustDramL1Manager(
 
     @l1_mgr_synchronized
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
-        codes, handles = self._core.read_arrays(self._batch(keys))
-        return self._read_results(keys, codes, handles)
+        return self._read_leases(keys, None)
 
     @l1_mgr_synchronized
     def read_locked_views(self, keys: list[ObjectKey]) -> list[MemoryObj] | None:
@@ -666,7 +695,9 @@ class RustDramL1Manager(
         )
         if not keys:
             return {}
-        layout = MemoryLayoutDesc(list(layout_desc.shapes), list(layout_desc.dtypes))
+        layout = self._lease_layout(
+            MemoryLayoutDesc, layout_desc.shapes, layout_desc.dtypes
+        )
         batch = self._batch(keys)
         retry = bool(self._staging) and any(
             tag in self._staging.get(key, {}) for key in keys

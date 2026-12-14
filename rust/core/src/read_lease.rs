@@ -3,6 +3,7 @@
 use crate::dram_l1::MemoryHandle;
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::PyString;
 use std::sync::OnceLock;
 
@@ -17,6 +18,15 @@ pub(super) struct ReadLease {
 }
 
 impl ReadLease {
+    pub(super) fn from_handle(handle: MemoryHandle, pool: Py<PyAny>, base: usize) -> Self {
+        Self {
+            handle,
+            pool,
+            base,
+            view: OnceLock::new(),
+        }
+    }
+
     fn view<'py>(&self, py: Python<'py>) -> PyResult<&Bound<'py, PyAny>> {
         if let Some(view) = self.view.get() {
             return Ok(view.bind(py));
@@ -34,12 +44,7 @@ impl ReadLease {
 impl ReadLease {
     #[new]
     fn new(handle: &MemoryHandle, pool: Py<PyAny>, base: usize) -> Self {
-        Self {
-            handle: handle.clone(),
-            pool,
-            base,
-            view: OnceLock::new(),
-        }
+        Self::from_handle(handle.clone(), pool, base)
     }
 
     fn get_size(&self) -> usize {
@@ -94,5 +99,48 @@ impl ReadLease {
 
     fn __clear__(&mut self) {
         self.view.take();
+    }
+}
+
+/// Snapshot the public caller's two mutable lists at reservation time. Keep
+/// the same immutable shape/dtype elements, but defer allocating a Python
+/// descriptor and its lists until a lease actually needs tensor metadata.
+#[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
+pub(super) struct LeaseLayout {
+    constructor: Py<PyAny>,
+    shapes: Vec<Py<PyAny>>,
+    dtypes: Vec<Py<PyAny>>,
+    descriptor: PyOnceLock<Py<PyAny>>,
+}
+
+#[pymethods]
+impl LeaseLayout {
+    #[new]
+    fn new(
+        constructor: Py<PyAny>,
+        shapes: Vec<Py<PyAny>>,
+        dtypes: Vec<Py<PyAny>>,
+    ) -> PyResult<Self> {
+        if shapes.len() != dtypes.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "MemoryLayoutDesc: shapes and dtypes must have the same length",
+            ));
+        }
+        Ok(Self {
+            constructor,
+            shapes,
+            dtypes,
+            descriptor: PyOnceLock::new(),
+        })
+    }
+}
+
+impl LeaseLayout {
+    pub(super) fn materialize(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.descriptor
+            .get_or_try_init(py, || {
+                self.constructor.call1(py, (&self.shapes, &self.dtypes))
+            })
+            .map(|layout| layout.clone_ref(py))
     }
 }

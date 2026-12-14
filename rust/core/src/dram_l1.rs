@@ -3,6 +3,7 @@
 use crate::eviction::{EvictionState, PolicyEvent, PolicyRelease};
 use crate::object_key_batch::ObjectKeyBatch;
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef};
+use crate::read_lease::{LeaseLayout, ReadLease};
 use hashbrown::HashMap as NativeIndex;
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -197,17 +198,41 @@ pub(super) fn _host_regions(
 ) -> PyResult<Vec<Option<HostRegion>>> {
     handles
         .into_iter()
-        .map(|handle| {
-            let Some(handle) = handle else {
-                return Ok(None);
-            };
-            let offset = handle.offset();
-            let ptr = base
-                .checked_add(offset)
-                .ok_or_else(|| PyValueError::new_err("invalid pool address"))?;
-            Ok(Some((ptr, offset, handle.used_size())))
-        })
+        .map(|handle| handle.map(|h| h.host_region(base)).transpose())
         .collect()
+}
+
+impl MemoryHandle {
+    fn host_region(&self, base: usize) -> PyResult<HostRegion> {
+        let offset = self.offset();
+        let ptr = base
+            .checked_add(offset)
+            .ok_or_else(|| PyValueError::new_err("invalid pool address"))?;
+        Ok((ptr, offset, self.used_size()))
+    }
+}
+
+/// This vector retains every block across a packed transfer. Compatibility
+/// callers can request individual handles without re-running the lookup.
+#[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
+pub(super) struct PackedReads(Vec<MemoryHandle>);
+
+#[pymethods]
+impl PackedReads {
+    fn __len__(&self) -> usize {
+        self.0.len()
+    }
+
+    fn handles(&self) -> Vec<MemoryHandle> {
+        self.0.clone()
+    }
+
+    fn host_regions(&self, base: usize) -> PyResult<Vec<HostRegion>> {
+        self.0
+            .iter()
+            .map(|handle| handle.host_region(base))
+            .collect()
+    }
 }
 
 #[pymethods]
@@ -223,11 +248,14 @@ impl MemoryHandle {
     }
 
     #[getter]
-    fn layout(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.block
-            .layout
-            .as_ref()
-            .map(|layout| layout.clone_ref(py))
+    fn layout(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        let Some(layout) = &self.block.layout else {
+            return Ok(None);
+        };
+        if let Ok(snapshot) = layout.bind(py).cast::<LeaseLayout>() {
+            return snapshot.get().materialize(py).map(Some);
+        }
+        Ok(Some(layout.clone_ref(py)))
     }
 
     #[getter]
@@ -1007,6 +1035,40 @@ impl RustDramL1 {
     ) -> (Vec<u32>, Vec<Option<MemoryHandle>>) {
         let count = read_locks.map(|count| count.clamp(1, 128));
         self.read_outcomes(py, batch, count).into_iter().unzip()
+    }
+
+    /// Move the grants directly into the public read objects. No Python
+    /// MemoryHandle is created and cloned for every successful position.
+    #[pyo3(signature = (batch, pool, base, read_locks=None))]
+    fn read_lease_arrays(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        pool: &Bound<'_, PyAny>,
+        base: usize,
+        read_locks: Option<usize>,
+    ) -> (Vec<u32>, Vec<Option<ReadLease>>) {
+        let count = read_locks.map(|count| count.clamp(1, 128));
+        self.read_outcomes(py, batch, count)
+            .into_iter()
+            .map(|(code, handle)| {
+                (
+                    code,
+                    handle.map(|h| ReadLease::from_handle(h, pool.clone().unbind(), base)),
+                )
+            })
+            .unzip()
+    }
+
+    #[pyo3(signature = (batch, deadline=None))]
+    fn packed_reads(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        deadline: Option<&NativeReadDeadline>,
+    ) -> Option<PackedReads> {
+        self.read_locked_leases(py, batch, deadline)
+            .map(PackedReads)
     }
 
     /// Export ordered leases only when the entire batch is read locked.
