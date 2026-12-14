@@ -25,10 +25,40 @@ impl Hash for ObjectKeyContext {
     }
 }
 
-#[derive(PartialEq, Eq, Hash)]
+// Keep the common digest inline. Unusual widths remain lossless, and all
+// ranks (including arbitrary precision values) are shared across a grid.
+#[derive(PartialEq, Eq)]
+enum Digest {
+    Inline([u8; 32]),
+    Other(Box<[u8]>),
+}
+
+impl Digest {
+    fn new(bytes: &[u8]) -> Self {
+        match bytes.try_into() {
+            Ok(data) => Self::Inline(data),
+            Err(_) => Self::Other(bytes.into()),
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline(bytes) => bytes,
+            Self::Other(bytes) => bytes,
+        }
+    }
+}
+
+impl Hash for ObjectKeyData {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_key().hash(state);
+    }
+}
+
+#[derive(PartialEq, Eq)]
 pub(super) struct ObjectKeyData {
-    chunk_hash: Vec<u8>,
-    kv_rank: BigInt,
+    chunk_hash: Digest,
+    kv_rank: Arc<BigInt>,
     context: Arc<ObjectKeyContext>,
 }
 
@@ -36,14 +66,14 @@ pub(super) struct ObjectKeyData {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ObjectKeyRef<'a> {
     pub(super) chunk_hash: &'a [u8],
-    pub(super) kv_rank: &'a BigInt,
+    pub(super) kv_rank: &'a Arc<BigInt>,
     pub(super) context: &'a Arc<ObjectKeyContext>,
 }
 
 impl ObjectKeyRef<'_> {
     pub(super) fn into_owned(self) -> ObjectKeyData {
         ObjectKeyData {
-            chunk_hash: self.chunk_hash.to_vec(),
+            chunk_hash: Digest::new(self.chunk_hash),
             kv_rank: self.kv_rank.clone(),
             context: Arc::clone(self.context),
         }
@@ -59,7 +89,7 @@ impl hashbrown::Equivalent<ObjectKeyData> for ObjectKeyRef<'_> {
 impl ObjectKeyData {
     pub(super) fn as_key(&self) -> ObjectKeyRef<'_> {
         ObjectKeyRef {
-            chunk_hash: &self.chunk_hash,
+            chunk_hash: self.chunk_hash.bytes(),
             kv_rank: &self.kv_rank,
             context: &self.context,
         }
@@ -85,8 +115,8 @@ impl ObjectKeyIdentity {
         context: Arc<ObjectKeyContext>,
     ) -> Self {
         Self::from_data(ObjectKeyData {
-            chunk_hash,
-            kv_rank,
+            chunk_hash: Digest::new(&chunk_hash),
+            kv_rank: Arc::new(kv_rank),
             context,
         })
     }
@@ -222,7 +252,7 @@ impl ObjectKeyIdentity {
     ) -> PyResult<(Bound<'py, PyType>, Bound<'py, PyTuple>)> {
         let args = (
             self.chunk_hash(py),
-            &self.data.kv_rank,
+            self.data.kv_rank.as_ref(),
             self.model_name(py)?,
             &self.data.context.object_group_id,
             self.cache_salt(py)?,
@@ -233,7 +263,7 @@ impl ObjectKeyIdentity {
 
     #[getter]
     fn chunk_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.data.chunk_hash)
+        PyBytes::new(py, self.data.chunk_hash.bytes())
     }
 
     #[getter]
@@ -317,7 +347,7 @@ mod tests {
         assert!(Arc::ptr_eq(first.context, &first_context));
         assert_eq!(first.chunk_hash, b"first");
         assert_eq!(last.chunk_hash, b"last");
-        assert_eq!(last.kv_rank, &BigInt::from(5));
+        assert_eq!(last.kv_rank.as_ref(), &BigInt::from(5));
         assert!(batch.get_key(4).is_none());
 
         let owned = first.into_owned();
