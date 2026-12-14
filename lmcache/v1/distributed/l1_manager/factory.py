@@ -5,11 +5,16 @@
 from collections.abc import Sequence
 
 # First Party
-from lmcache.v1.distributed.config import L1ManagerConfig, ShadowL1ManagerConfig
+from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
+    L1ManagerConfig,
+    ShadowL1ManagerConfig,
+)
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l1_manager.devdax import DevDaxL1Manager
 from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 from lmcache.v1.distributed.l1_manager.gds import GdsL1Manager
+from lmcache.v1.distributed.l1_manager.rust_dram import RustDramL1Manager
 from lmcache.v1.distributed.l1_manager.shadow import ShadowL1Manager
 
 
@@ -31,6 +36,10 @@ def create_l1_manager(config: L1ManagerConfig) -> L1ManagerInterface:
     """
     if isinstance(config, ShadowL1ManagerConfig):
         return ShadowL1Manager(config)
+    if isinstance(config, DRAML1ManagerConfig):
+        if config.implementation != "python":
+            return RustDramL1Manager(config)
+        config.validate_implementation()
     if config.gds_l1_config is not None:
         if config.memory_config.devdax_path:
             raise ValueError("GDS and Device-DAX require separate L1 managers")

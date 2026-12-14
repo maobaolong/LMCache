@@ -28,6 +28,7 @@ enum Code {
 }
 
 type Outcome = (u32, Option<MemoryHandle>);
+type PublicReleases<'py> = (Bound<'py, PyBytes>, Vec<(usize, usize)>);
 type ReleasedReads = (Vec<u32>, Vec<(usize, usize)>);
 
 fn outcome(code: Code) -> Outcome {
@@ -373,8 +374,8 @@ impl Default for ResidentIndex {
         Self {
             shards: std::array::from_fn(|_| {
                 RwLock::new(ResidentShard {
-                    entries: ResidentTable::with_hasher(hash.clone()),
-                    prefetched: NativeIndex::with_hasher(hash.clone()),
+                    entries: ResidentTable::with_hasher(hash),
+                    prefetched: NativeIndex::with_hasher(hash),
                 })
             }),
             hash,
@@ -1201,7 +1202,7 @@ impl RustDramL1 {
         py: Python<'py>,
         batch: &ObjectKeyBatch,
         read_locks: usize,
-    ) -> PyResult<(Bound<'py, PyBytes>, Vec<(usize, usize)>)> {
+    ) -> PyResult<PublicReleases<'py>> {
         if !self.external {
             return Err(PyRuntimeError::new_err(
                 "aggregate locks require an external arena",
