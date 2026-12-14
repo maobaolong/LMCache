@@ -448,3 +448,15 @@ def test_reused_frame_still_checks_each_read_deadline(mgr):
     assert mgr.reserve_read([A, B])[B][0] is E.KEY_NOT_EXIST
     assert mgr.finish_read([A])[A] is E.SUCCESS
     assert mgr.is_key_evictable(A)
+
+
+def test_competing_writer_preserves_published_read_state(mgr):
+    mgr.reserve_write([A], [False], L, tag="second")
+    mgr.reserve_write([A], [False], L, tag="first")
+    mgr.finish_write([A], tag="first")
+    buf = mgr.reserve_read([A])[A][1]
+    assert mgr.finish_write([A], tag="second")[A] is E.SUCCESS
+    assert mgr.unsafe_read([A])[A][1].data_ptr == buf.data_ptr
+    assert mgr.evict(1) == []
+    assert mgr.finish_read([A])[A] is E.SUCCESS
+    assert mgr.evict(1) == [A]
