@@ -547,3 +547,15 @@ def test_recency_hint_rechecks_recycled_positions(mgr):
     commit(mgr, [other])
     mgr.touch_keys([A])
     assert mgr.evict(1) == [B]
+
+
+def test_first_release_ignores_caller_edits_and_keeps_no_read_views(mgr):
+    commit(mgr, [A, B])
+    keys = [A, B]
+    result = mgr.reserve_read(keys)
+    result.clear()
+    assert mgr.finish_read(keys) == {A: E.SUCCESS, B: E.SUCCESS}
+    assert mgr.finish_read(keys) == {A: E.KEY_IN_WRONG_STATE, B: E.KEY_IN_WRONG_STATE}
+    assert not mgr._reads
+    mgr.evict(2)
+    assert mgr.get_memory_usage()[0] == 0

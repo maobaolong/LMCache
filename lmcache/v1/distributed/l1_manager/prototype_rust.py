@@ -271,10 +271,19 @@ class RustTransferBatch(HostMemoryBatch):
 class _ReadPlan:
     """Bounded output storage for hot, identical request batches."""
 
-    def __init__(self, keys: list[ObjectKey], batch: "ObjectKeyBatch") -> None:
+    def __init__(
+        self,
+        keys: list[ObjectKey],
+        batch: "ObjectKeyBatch",
+        results: dict[ObjectKey, L1OperationResult],
+        hot: bool,
+    ) -> None:
         self.keys = keys.copy()
         self.batch = batch
-        self.success = dict.fromkeys(keys, L1Error.SUCCESS)
+        # CPython can reuse the dictionary hashes even on the first release.
+        # Keep no caller-owned rows, leases or mutable result dictionaries.
+        self.success = dict.fromkeys(results, L1Error.SUCCESS)
+        self.hot = hot
         self.rows: object | None = None
 
 
@@ -725,17 +734,14 @@ class _NativeManager(L1ManagerInterface):
         batch = plan.batch if plan is not None else self._batch(keys)
         if self._pool is None:
             return dict.fromkeys(keys, (L1Error.KEY_NOT_EXIST, None))
-        if plan is None and _RECYCLE and count is not None and 0 < len(keys) <= 2048:
-            if batch in self._recent:
-                if all(type(k) is ObjectKey and not k.extra_attributes for k in keys):
-                    plan = _ReadPlan(keys, batch)
-                    self._reads[id(keys[0])] = plan
-                    if len(self._reads) > 32:
-                        self._reads.popitem(last=False)
-            else:
-                self._recent[batch] = None
-                if len(self._recent) > 32:
-                    self._recent.popitem(last=False)
+        cache = (
+            plan is None
+            and _RECYCLE
+            and count is not None
+            and 0 < len(keys) <= 2048
+            and all(type(k) is ObjectKey and not k.extra_attributes for k in keys)
+        )
+        hot = plan.hot if plan is not None else cache and batch in self._recent
         rows, frame = self._core._read_dict(
             keys,
             batch,
@@ -743,10 +749,19 @@ class _NativeManager(L1ManagerInterface):
             _RustLeasedMemoryObj,
             self._pool,
             self._l1_manager_id,
-            plan is not None,
+            hot,
             count,
             plan.rows if plan is not None else None,
         )
+        if cache:
+            if not hot:
+                self._recent[batch] = None
+                if len(self._recent) > 32:
+                    self._recent.popitem(last=False)
+            plan = _ReadPlan(keys, batch, rows, hot)
+            self._reads[id(keys[0])] = plan
+            if len(self._reads) > 32:
+                self._reads.popitem(last=False)
         if plan is not None:
             plan.rows = frame
         return rows
@@ -789,6 +804,8 @@ class _NativeManager(L1ManagerInterface):
         )
         if removed:
             self._reads.clear()
+        elif plan is not None and not plan.hot:
+            self._reads.pop(id(keys[0]), None)
         # The status can be uniform even if a temporary was deleted. Always
         # use the current input keys and process the removal notifications.
         complete = codes.count(_SUCCESS) == len(codes)
