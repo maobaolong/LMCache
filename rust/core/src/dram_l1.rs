@@ -975,7 +975,7 @@ impl RustDramL1 {
         make_view: Py<PyAny>,
         pool: Py<PyAny>,
         owner: usize,
-    ) -> PyResult<(Bound<'py, PyDict>, Option<WriteBatch>)> {
+    ) -> PyResult<(Option<Bound<'py, PyDict>>, Option<WriteBatch>)> {
         if keys.len() != batch.len() {
             return Err(PyValueError::new_err("one key per reservation required"));
         }
@@ -988,12 +988,20 @@ impl RustDramL1 {
             false,
             Some(layout),
         )?;
+        // A fully resident batch needs no grants or per-key views. The
+        // caller can fill a fresh dictionary from its deduplicated keys.
+        if outcomes
+            .iter()
+            .all(|(code, _)| *code == Code::NotWritable as u32)
+        {
+            return Ok((None, None));
+        }
         let grants = outcomes
             .iter()
             .any(|(_, handle)| handle.is_some())
             .then(|| WriteBatch(outcomes.iter().map(|(_, h)| h.clone()).collect()));
         match crate::read_view::assemble(keys, outcomes, errors, make_view, pool, owner) {
-            Ok(rows) => Ok((rows, grants)),
+            Ok(rows) => Ok((Some(rows), grants)),
             Err(error) => {
                 if let Some(grants) = grants {
                     self.complete_grants(py, batch, &grants.0, "", false, vec![]);

@@ -570,3 +570,14 @@ def test_full_writer_refresh_after_intervening_touch(mgr):
     assert mgr.evict(3) == [c, B, A]
     commit(mgr, [A, B])
     assert mgr.evict(2) == [B, A]
+
+
+def test_all_resident_rejection_preserves_error_codes_and_duplicates(mgr):
+    commit(mgr, [A, B])
+    keys = [B, A, B]
+    rows = mgr.reserve_write(keys, [False] * 3, L)
+    assert list(rows) == [B, A]
+    assert rows == dict.fromkeys(keys, (E.KEY_NOT_WRITABLE, None))
+    rows.clear()
+    assert mgr.finish_write(keys) == dict.fromkeys(keys, E.KEY_NOT_EXIST)
+    assert mgr.evict(2) == [B, A]
