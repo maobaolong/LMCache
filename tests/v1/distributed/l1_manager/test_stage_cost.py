@@ -430,3 +430,21 @@ def test_escaped_tuple_or_view_alone_blocks_recycling(mgr):
     mgr.finish_read([A])
     mgr.delete([A])
     assert mgr.get_memory_usage()[0] == 0
+
+
+def test_reused_frame_still_checks_each_read_deadline(mgr):
+    commit(mgr, [A, B])
+    for _ in range(3):
+        mgr.reserve_read([A, B])
+        mgr.finish_read([A, B])
+    mgr.reserve_read([A])
+    out = mgr.unsafe_read([A, B])
+    assert out[A][0] is E.SUCCESS and out[B][0] is E.KEY_NOT_READABLE
+    assert mgr.finish_read([A])[A] is E.SUCCESS
+    assert mgr.finish_read([A])[A] is E.KEY_IN_WRONG_STATE
+    mgr.reserve_read([A, B])
+    mgr.finish_read([A, B])
+    mgr.delete([B])
+    assert mgr.reserve_read([A, B])[B][0] is E.KEY_NOT_EXIST
+    assert mgr.finish_read([A])[A] is E.SUCCESS
+    assert mgr.is_key_evictable(A)
