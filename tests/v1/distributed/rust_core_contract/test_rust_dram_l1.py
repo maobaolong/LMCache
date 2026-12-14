@@ -252,3 +252,21 @@ def test_ordered_read_leases_across_shards_and_duplicate_positions() -> None:
     assert l1.read_locked_leases(selected[::-1]) is None
     l1.finish_read_arrays(selected[1:], 1)
     assert l1.prefetch_locked_bytes() == 0
+
+
+def test_recency_slots_reused_after_growth_do_not_revive_removed_keys() -> None:
+    n = 512
+    l1 = native.RustDramL1(n * 8, alignment=8, external=True, eviction="rust")
+    hashes = [i.to_bytes(32, "little") for i in range(n)]
+    original = native.ObjectKeyBatch(hashes, [0], "m", cache_salt="original")
+    replacement = native.ObjectKeyBatch(hashes, [0], "m", cache_salt="replacement")
+    for keys in (original, replacement):
+        reservations = l1.reserve_write(keys, 1, [False] * n, layout=object())
+        assert all(handle is not None for _, handle in reservations)
+        l1.finish_write(keys, [handle for _, handle in reservations])
+        del reservations
+        if keys is replacement:
+            l1.touch_policy_keys(original)
+        l1.touch_policy_keys(keys[::2])
+        removed = [key for key, _, _ in l1.evict_lru(1.0)]
+        assert removed == list(keys[1::2][::-1]) + list(keys[::2][::-1])

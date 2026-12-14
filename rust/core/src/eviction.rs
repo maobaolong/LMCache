@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef};
-use hashbrown::HashMap;
+use hashbrown::HashTable;
 use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 
 const MAX_PENDING_KEYS: usize = 16_384;
 pub(super) type PolicyEvent = (&'static str, Vec<(ObjectKeyIdentity, u64)>);
@@ -16,7 +17,10 @@ struct RecencyEntry {
 }
 
 pub(super) struct EvictionState {
-    positions: HashMap<ObjectKeyData, usize, RandomState>,
+    // The linked slot owns the key. The table holds only its hash and
+    // position, and always checks the full key before using a position.
+    positions: HashTable<(u64, usize)>,
+    hash: RandomState,
     entries: Vec<Option<RecencyEntry>>,
     available: Vec<usize>,
     first: Option<usize>,
@@ -30,7 +34,8 @@ pub(super) struct EvictionState {
 impl EvictionState {
     pub(super) fn new(queued: bool) -> Self {
         Self {
-            positions: HashMap::default(),
+            positions: HashTable::new(),
+            hash: RandomState::new(),
             entries: Vec::new(),
             available: Vec::new(),
             first: None,
@@ -42,8 +47,16 @@ impl EvictionState {
         }
     }
 
+    fn position(&self, key: ObjectKeyRef<'_>, hash: u64) -> Option<usize> {
+        self.positions
+            .find(hash, |&(stored, index)| {
+                stored == hash && self.entries[index].as_ref().unwrap().key.as_key() == key
+            })
+            .map(|&(_, index)| index)
+    }
+
     pub(super) fn version(&self, key: ObjectKeyRef<'_>) -> Option<u64> {
-        let position = *self.positions.get(&key)?;
+        let position = self.position(key, self.hash.hash_one(key))?;
         Some(self.entries[position].as_ref().unwrap().version)
     }
 
@@ -64,10 +77,11 @@ impl EvictionState {
         // Within a request retain prefixes longer than later chunks.
         for key in keys.rev() {
             let version = self.next_version + 1;
-            if let Some(&position) = self.positions.get(&key) {
+            let hash = self.hash.hash_one(key);
+            if let Some(position) = self.position(key, hash) {
                 self.move_to_end(position, version);
             } else if kind != "touched" {
-                self.insert(key, version);
+                self.insert(key, hash, version);
             } else {
                 continue;
             }
@@ -98,7 +112,12 @@ impl EvictionState {
     }
 
     pub(super) fn remove(&mut self, key: ObjectKeyRef<'_>) {
-        if let Some(position) = self.positions.remove(&key) {
+        let hash = self.hash.hash_one(key);
+        if let Ok(row) = self.positions.find_entry(hash, |&(stored, index)| {
+            stored == hash && self.entries[index].as_ref().unwrap().key.as_key() == key
+        }) {
+            // Remove the index entry before making the slot reusable.
+            let ((_, position), _) = row.remove();
             let entry = self.unlink(position);
             self.available.push(position);
             if self.queued && self.pending.is_some() {
@@ -157,12 +176,13 @@ impl EvictionState {
         })
     }
 
-    fn insert(&mut self, key: ObjectKeyRef<'_>, version: u64) {
+    fn insert(&mut self, key: ObjectKeyRef<'_>, hash: u64, version: u64) {
         let position = self.available.pop().unwrap_or_else(|| {
             self.entries.push(None);
             self.entries.len() - 1
         });
-        self.positions.insert(key.into_owned(), position);
+        self.positions
+            .insert_unique(hash, (hash, position), |&(stored, _)| stored);
         self.append(position, key.into_owned(), version);
     }
 
