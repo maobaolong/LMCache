@@ -270,3 +270,20 @@ def test_recency_slots_reused_after_growth_do_not_revive_removed_keys() -> None:
         l1.touch_policy_keys(keys[::2])
         removed = [key for key, _, _ in l1.evict_lru(1.0)]
         assert removed == list(keys[1::2][::-1]) + list(keys[::2][::-1])
+
+
+def test_resident_eviction_skips_active_prefix_and_reuses_slots() -> None:
+    l1 = native.RustDramL1(256, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
+    for _ in range(3):
+        result = l1.reserve_write(batch, 8, [False] * 3, layout=object())
+        assert (
+            l1.finish_write(batch, [h for _, h in result])
+            == [L1Error.SUCCESS.value] * 3
+        )
+        assert l1.reserve_read(batch[2:])[0][0] == L1Error.SUCCESS.value
+        victims = l1.evict_lru(1.0)
+        assert [key.chunk_hash for key, _, _ in victims] == [b"b", b"a"]
+        assert l1.residents(batch) == [None, None, 8]
+        l1.finish_read_by_key(batch[2:], 1)
+        assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)] == [b"c"]

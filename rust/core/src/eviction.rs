@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef};
+use foldhash::fast::RandomState;
 use hashbrown::HashTable;
-use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 
 const MAX_PENDING_KEYS: usize = 16_384;
@@ -35,7 +35,7 @@ impl EvictionState {
     pub(super) fn new(queued: bool) -> Self {
         Self {
             positions: HashTable::new(),
-            hash: RandomState::new(),
+            hash: RandomState::default(),
             entries: Vec::new(),
             available: Vec::new(),
             first: None,
@@ -66,6 +66,36 @@ impl EvictionState {
 
     pub(super) fn oldest(&self) -> impl Iterator<Item = ObjectKeyRef<'_>> {
         self.in_recency_order().map(|entry| entry.key.as_key())
+    }
+
+    /// With no staged writers the oldest eligible slot can be retired
+    /// directly. The caller holds the exclusive registry guard throughout.
+    pub(super) fn evict_residents(
+        &mut self,
+        target: usize,
+        mut remove: impl FnMut(ObjectKeyRef<'_>) -> Option<usize>,
+    ) -> Vec<PolicyRelease> {
+        debug_assert!(!self.queued);
+        let mut victims = Vec::new();
+        let mut cursor = self.first;
+        while let Some(position) = cursor {
+            let entry = self.entries[position].as_ref().unwrap();
+            cursor = entry.next;
+            let key = entry.key.as_key();
+            let Some(size) = remove(key) else { continue };
+            let hash = self.hash.hash_one(key);
+            self.positions
+                .find_entry(hash, |&(_, index)| index == position)
+                .expect("linked LRU slot has a mapping")
+                .remove();
+            let entry = self.unlink(position);
+            self.available.push(position);
+            victims.push((ObjectKeyIdentity::from_data(entry.key), true, Some(size)));
+            if victims.len() == target {
+                break;
+            }
+        }
+        victims
     }
 
     pub(super) fn record<'a>(

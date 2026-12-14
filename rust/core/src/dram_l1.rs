@@ -4,11 +4,12 @@ use crate::eviction::{EvictionState, PolicyEvent, PolicyRelease};
 use crate::object_key_batch::ObjectKeyBatch;
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef};
 use crate::read_lease::{LeaseLayout, ReadLease};
-use hashbrown::HashMap as NativeIndex;
+use foldhash::fast::RandomState;
+use hashbrown::{HashMap as NativeIndex, HashTable};
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use std::collections::{hash_map::RandomState, BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -334,6 +335,62 @@ struct Staged {
     temporary: bool,
 }
 
+/// Most keys have one writer. Keep that grant inline and allocate a
+/// second table only for writers racing under different tags.
+#[derive(Default)]
+struct Writers {
+    first: Option<(Arc<str>, Staged)>,
+    others: HashMap<Arc<str>, Staged>,
+}
+
+impl Writers {
+    fn get(&self, tag: &str) -> Option<&Staged> {
+        match &self.first {
+            Some((name, staged)) if name.as_ref() == tag => Some(staged),
+            _ => self.others.get(tag),
+        }
+    }
+
+    fn insert(&mut self, tag: Arc<str>, staged: Staged) {
+        debug_assert!(self.get(&tag).is_none());
+        if self.first.is_none() {
+            self.first = Some((tag, staged));
+        } else {
+            self.others.insert(tag, staged);
+        }
+    }
+
+    fn remove(&mut self, tag: &str) -> Option<Staged> {
+        if self
+            .first
+            .as_ref()
+            .is_some_and(|(name, _)| name.as_ref() == tag)
+        {
+            self.first.take().map(|(_, staged)| staged)
+        } else {
+            self.others.remove(tag)
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Staged> {
+        self.first
+            .iter()
+            .map(|(_, staged)| staged)
+            .chain(self.others.values())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.first.is_none() && self.others.is_empty()
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&Staged) -> bool) {
+        if self.first.as_ref().is_some_and(|(_, staged)| !keep(staged)) {
+            self.first = None;
+        }
+        self.others.retain(|_, staged| keep(staged));
+    }
+}
+
 struct Resident {
     block: Arc<Block>,
     temporary: bool,
@@ -409,12 +466,12 @@ struct ResidentIndex {
 
 impl Default for ResidentIndex {
     fn default() -> Self {
-        let hash = RandomState::new();
+        let hash = RandomState::default();
         Self {
             shards: std::array::from_fn(|_| {
                 RwLock::new(ResidentShard {
-                    entries: ResidentTable::with_hasher(hash.clone()),
-                    prefetched: NativeIndex::with_hasher(hash.clone()),
+                    entries: ResidentTable::with_hasher(hash),
+                    prefetched: NativeIndex::with_hasher(hash),
                 })
             }),
             hash,
@@ -439,7 +496,10 @@ impl ResidentIndex {
     }
 
     fn contains_key(&self, key: &ObjectKeyRef<'_>) -> bool {
-        let (shard, hash) = self.locate(*key);
+        self.contains_at(key, self.locate(*key))
+    }
+
+    fn contains_at(&self, key: &ObjectKeyRef<'_>, (shard, hash): (usize, u64)) -> bool {
         self.shards[shard]
             .read()
             .unwrap()
@@ -529,7 +589,7 @@ pub(super) struct NativeReadDeadline(Instant);
 #[derive(Default)]
 struct Index {
     resident: ResidentIndex,
-    staging: NativeIndex<ObjectKeyData, HashMap<String, Staged>, RandomState>,
+    staging: NativeIndex<ObjectKeyData, Writers, RandomState>,
     staging_bytes: usize,
     eviction: Mutex<Option<EvictionState>>,
 }
@@ -667,7 +727,7 @@ impl Index {
     ) -> (Code, Option<usize>) {
         let mut removed = false;
         if let Some(writers) = self.staging.get_mut(&key) {
-            writers.retain(|_, staged| {
+            writers.retain(|staged| {
                 if !force && staged.grant.is_live(now) {
                     return true;
                 }
@@ -804,15 +864,19 @@ impl RustDramL1 {
             let mut state = self.state.write().unwrap();
             let now = Instant::now();
             let mut eligible = Vec::new();
-            let mut seen = HashSet::with_capacity(temporary.len());
+            let mut seen = HashTable::with_capacity(temporary.len());
             let mut results = vec![outcome(Code::NotWritable); temporary.len()];
             for (position, key) in batch.keys().enumerate() {
-                if !seen.insert(key)
-                    || (!allow_resident && state.resident.contains_key(&key))
+                let location = state.resident.locate(key);
+                let hash = location.1;
+                if (!allow_resident && state.resident.contains_at(&key, location))
+                    || seen.find(hash, |other| *other == key).is_some()
                     || !state.discard_expired_writer(key, tag, now)
                 {
                     continue;
                 }
+                // Pre-sized for the full batch, even when every key is unique.
+                seen.insert_unique(hash, key, |other| state.resident.locate(*other).1);
                 eligible.push((position, key));
             }
             let blocks =
@@ -820,6 +884,7 @@ impl RustDramL1 {
             if let Some(blocks) = blocks {
                 state.staging_bytes += blocks.len() * size;
                 let deadline = Instant::now() + self.write_ttl;
+                let tag: Arc<str> = tag.into();
                 for ((position, key), block) in eligible.into_iter().zip(blocks) {
                     let writers = state.staging.entry(key.into_owned()).or_default();
                     let grant = Arc::new(WriteGrant {
@@ -830,7 +895,7 @@ impl RustDramL1 {
                         }),
                     });
                     writers.insert(
-                        tag.to_owned(),
+                        Arc::clone(&tag),
                         Staged {
                             block: Arc::clone(&block),
                             grant: Arc::clone(&grant),
@@ -1291,9 +1356,16 @@ impl RustDramL1 {
     fn evict_lru(&self, py: Python<'_>, ratio: f64) -> Vec<PolicyRelease> {
         py.detach(|| {
             let mut state = self.state.write().unwrap();
-            let policy_guard = state.eviction.lock().unwrap();
-            let Some(policy) = policy_guard
-                .as_ref()
+            let Index {
+                eviction,
+                resident,
+                staging,
+                ..
+            } = &mut *state;
+            let Some(policy) = eviction
+                .get_mut()
+                .unwrap()
+                .as_mut()
                 .filter(|policy| !policy.queues_events())
             else {
                 return Vec::new();
@@ -1303,13 +1375,23 @@ impl RustDramL1 {
             }
             let now = Instant::now();
             let target = ((policy.len() as f64 * ratio) as usize).max(1);
+            if staging.is_empty() {
+                return policy.evict_residents(target, |key| {
+                    resident.remove_unlocked(key, now, false).ok().flatten()
+                });
+            }
+            // An expired or concurrent writer needs full reconciliation.
+            let state = &mut *state;
+            let policy = state.eviction.lock().unwrap();
             let candidates: Vec<_> = policy
+                .as_ref()
+                .unwrap()
                 .oldest()
                 .filter(|&key| state.is_evictable(key, now))
                 .take(target)
                 .map(ObjectKeyRef::into_owned)
                 .collect();
-            drop(policy_guard);
+            drop(policy);
             candidates
                 .iter()
                 .filter_map(|key| state.evict(key.as_key(), now))
