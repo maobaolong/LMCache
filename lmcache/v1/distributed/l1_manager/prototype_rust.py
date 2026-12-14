@@ -767,7 +767,7 @@ class _NativeManager(L1ManagerInterface):
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1Error]:
         plan = self._read_plan(keys)
-        codes, removed = self._core.finish_read_arrays(
+        codes, removed = self._core._release_public(
             plan.batch if plan is not None else self._batch(keys),
             validate_read_locks(read_locks),
         )
