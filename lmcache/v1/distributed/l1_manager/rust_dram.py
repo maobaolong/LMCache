@@ -5,6 +5,7 @@
 from collections import OrderedDict
 from collections.abc import Iterable
 from functools import cached_property, lru_cache
+from itertools import repeat
 from operator import is_
 from threading import Lock, RLock
 from typing import TYPE_CHECKING, overload
@@ -332,7 +333,7 @@ class RustDramL1Manager(
         self._lock = RLock()
         self._listeners: list[L1ManagerListener] = []
         self._event_bus = get_event_bus()
-        self._staging: dict[ObjectKey, dict[str, _RustLeasedMemoryObj]] = {}
+        self._staging: dict[str, dict[ObjectKey, _RustLeasedMemoryObj]] = {}
         self._quarantine: list[_RustLeasedMemoryObj] = []
         BaseL1Manager.register_gauges(self)
 
@@ -683,16 +684,19 @@ class RustDramL1Manager(
             self._quarantine.append(obj)
 
     def _prune_staging(self, key: ObjectKey, tag: str | None = None) -> None:
-        writers = self._staging.get(key)
-        if writers is None:
-            return
-        tags = tuple(writers) if tag is None else (tag,)
+        tags = tuple(self._staging) if tag is None else (tag,)
         for name in tags:
-            obj = writers.get(name)
+            writers = self._staging.get(name)
+            if writers is None:
+                continue
+            obj = writers.get(key)
             if obj is not None and not obj.handle.writer_is_active():
-                self._discard(writers.pop(name))
-        if not writers:
-            del self._staging[key]
+                self._discard(writers.pop(key))
+            if not writers:
+                del self._staging[name]
+
+    def _has_writer(self, key: ObjectKey) -> bool:
+        return any(key in writers for writers in self._staging.values())
 
     @l1_mgr_synchronized
     def reserve_write(
@@ -720,41 +724,50 @@ class RustDramL1Manager(
             MemoryLayoutDesc, layout_desc.shapes, layout_desc.dtypes
         )
         batch = self._batch(keys)
-        retry = bool(self._staging) and any(
-            tag in self._staging.get(key, {}) for key in keys
-        )
+        prior = self._staging.get(tag)
+        retry = prior is not None and any(key in prior for key in keys)
         if retry:
             # Release the adapter's own reference before retrying allocation.
             # Exposed views and quarantined writers still retain their leases.
             self._core.reap_expired_writers(batch, tag)
             for key in keys:
                 self._prune_staging(key, tag)
-        outcomes = self._core.reserve_write(
-            batch,
-            size,
-            list(temporary.values()),
-            tag,
-            allow_resident=allow_resident,
-            layout=layout,
+        flags = list(temporary.values())
+        codes, handles = self._core.reserve_writer_arrays(
+            batch, size, flags, tag, allow_resident, layout
         )
         results: dict[ObjectKey, L1OperationResult] = {}
         successful = []
         try:
-            for key, (code, handle) in zip(keys, outcomes, strict=True):
-                if retry:
+            if retry:
+                for key in keys:
                     self._prune_staging(key, tag)
-                if handle is None:
-                    results[key] = (_ERRORS[code], None)
-                    continue
-                obj = self._memory_obj(handle)
-                obj.is_temporary = temporary[key]
-                self._staging.setdefault(key, {})[tag] = obj
-                results[key] = (L1Error.SUCCESS, obj)
-                successful.append(key)
+            if codes.count(_SUCCESS) == len(keys) and not any(flags):
+                pool, owner = self._pool, self._l1_manager_id
+                objects = [_RustLeasedMemoryObj(pool, h, owner) for h in handles]
+                results = dict(
+                    zip(keys, zip(repeat(L1Error.SUCCESS), objects), strict=True)
+                )
+                successful = keys
+                self._staging.setdefault(tag, {}).update(
+                    zip(keys, objects, strict=True)
+                )
+            elif codes.count(codes[0]) == len(keys) and codes[0] != _SUCCESS:
+                results = dict.fromkeys(temporary, (_ERRORS[codes[0]], None))
+            else:
+                for key, code, handle, flag in zip(
+                    keys, codes, handles, flags, strict=True
+                ):
+                    if handle is None:
+                        results[key] = (_ERRORS[code], None)
+                        continue
+                    obj = self._memory_obj(handle)
+                    obj.is_temporary = flag
+                    successful.append(key)
+                    self._staging.setdefault(tag, {})[key] = obj
+                    results[key] = (L1Error.SUCCESS, obj)
         except Exception:
-            self._core.finish_write_and_delete(
-                batch, [handle for _, handle in outcomes], tag
-            )
+            self._core.finish_write_and_delete(batch, handles, tag)
             for key in successful:
                 self._prune_staging(key, tag)
             raise
@@ -785,21 +798,13 @@ class RustDramL1Manager(
             shape.numel() * dtype.itemsize
             for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
         )
-        outcomes = self._core.reserve_write(
-            batch,
-            size,
-            [False] * len(batch),
-            tag,
-            layout=layout_desc,
+        _, handles = self._core.reserve_writer_arrays(
+            batch, size, [False] * len(batch), tag, False, layout_desc
         )
         try:
-            return RustTransferBatch(
-                pool, [handle for _, handle in outcomes], self.l1_manager_id
-            )
+            return RustTransferBatch(pool, handles, self.l1_manager_id)
         except MemoryError:
-            self._core.finish_write_and_delete(
-                batch, [handle for _, handle in outcomes], tag
-            )
+            self._core.finish_write_and_delete(batch, handles, tag)
             raise
 
     @l1_mgr_synchronized
@@ -854,20 +859,21 @@ class RustDramL1Manager(
                 self._quarantine.append(obj)
 
     def _writers(self, keys: list[ObjectKey], tag: str) -> list["MemoryHandle | None"]:
+        writers = self._staging.get(tag)
+        if not writers:
+            return [None] * len(keys)
         return [
-            obj.handle
-            if (obj := self._staging.get(key, {}).get(tag)) is not None
-            else None
+            obj.handle if (obj := writers.get(key)) is not None else None
             for key in keys
         ]
 
     def _consume_staging(
         self, key: ObjectKey, tag: str, admitted: bool
     ) -> _RustLeasedMemoryObj:
-        writers = self._staging[key]
-        obj = writers.pop(tag)
+        writers = self._staging[tag]
+        obj = writers.pop(key)
         if not writers:
-            del self._staging[key]
+            del self._staging[tag]
         if not admitted:
             self._discard(obj)
         return obj
@@ -876,17 +882,37 @@ class RustDramL1Manager(
     def finish_write(
         self, keys: list[ObjectKey], tag: str = ""
     ) -> dict[ObjectKey, L1Error]:
-        keys = list(dict.fromkeys(keys))
-        batch = self._batch(keys)
-        resident = self._core.residents(batch)
-        codes = self._core.finish_write(batch, self._writers(keys, tag), tag)
+        writers = self._staging.get(tag)
+        whole = (
+            writers is not None
+            and len(keys) == len(writers)
+            and all(map(is_, keys, writers))
+        )
+        if whole and writers is not None:
+            handles = [obj.handle for obj in writers.values()]
+        else:
+            keys = list(dict.fromkeys(keys))
+            handles = self._writers(keys, tag)
+        codes, conflicts = self._core.publish_writers(self._batch(keys), handles, tag)
+        observe = self._listeners or self._event_bus.enabled
+        if (
+            whole
+            and writers is not None
+            and not conflicts
+            and codes.count(_SUCCESS) == len(keys)
+            and not observe
+        ):
+            del self._staging[tag]
+            return dict.fromkeys(writers, L1Error.SUCCESS)
         results = dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
         stored = {}
-        for key, old_size, code in zip(keys, resident, codes, strict=True):
+        lost = set(conflicts)
+        for position, (key, code) in enumerate(zip(keys, codes, strict=True)):
             if code != _SUCCESS:
                 continue
-            obj = self._consume_staging(key, tag, old_size is None)
-            if old_size is None and not obj.is_temporary:
+            admitted = position not in lost
+            obj = self._consume_staging(key, tag, admitted)
+            if observe and admitted and not obj.is_temporary:
                 stored[key] = obj.get_size()
         self._notify_sizes(
             "on_l1_keys_write_finished", EventType.L1_WRITE_FINISHED, stored
@@ -935,7 +961,7 @@ class RustDramL1Manager(
         for key, old_size in zip(keys, resident, strict=True):
             if results[key] == L1Error.SUCCESS:
                 self._consume_staging(key, tag, admitted=False)
-                if old_size is None and key not in self._staging:
+                if old_size is None and not self._has_writer(key):
                     gone.append(key)
         self._notify("on_l1_keys_deleted_by_manager", None, gone)
         return results
@@ -960,7 +986,7 @@ class RustDramL1Manager(
                 continue
             if old_size is not None and new_size is None:
                 removed[key] = old_size
-            if old_size is None and key not in self._staging:
+            if old_size is None and not self._has_writer(key):
                 gone.append(key)
         self._report_deleted(removed)
         self._notify("on_l1_keys_deleted_by_manager", None, gone)

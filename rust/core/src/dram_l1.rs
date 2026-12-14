@@ -462,7 +462,12 @@ impl ResidentIndex {
         }
     }
 
-    fn admit(&mut self, key: ObjectKeyRef<'_>, owned: Option<ObjectKeyData>, value: Resident) {
+    fn admit(
+        &mut self,
+        key: ObjectKeyRef<'_>,
+        owned: Option<ObjectKeyData>,
+        value: Resident,
+    ) -> bool {
         let (index, hash) = self.locate(key);
         let shard = self.shards[index].get_mut().unwrap();
         if let hashbrown::hash_map::RawEntryMut::Vacant(entry) = shard
@@ -471,6 +476,9 @@ impl ResidentIndex {
             .from_key_hashed_nocheck(hash, &key)
         {
             entry.insert_hashed_nocheck(hash, owned.unwrap_or_else(|| key.into_owned()), value);
+            true
+        } else {
+            false
         }
     }
 
@@ -598,27 +606,27 @@ impl Index {
         tag: &str,
         now: Instant,
         admit: bool,
-    ) -> Code {
+    ) -> (Code, bool) {
         let Some(writers) = self.staging.get_mut(&key) else {
-            return Code::Missing;
+            return (Code::Missing, false);
         };
         let Some(staged) = writers.get(tag) else {
-            return Code::Missing;
+            return (Code::Missing, false);
         };
         let Some(MemoryHandle {
             access: Access::Write(grant),
             ..
         }) = handle
         else {
-            return Code::WrongState;
+            return (Code::WrongState, false);
         };
         if !Arc::ptr_eq(grant, &staged.grant) {
-            return Code::WrongState;
+            return (Code::WrongState, false);
         }
         {
             let mut writer = grant.state.lock().unwrap();
             if !writer.active || now >= grant.deadline || (admit && !writer.initialized) {
-                return Code::WrongState;
+                return (Code::WrongState, false);
             }
             writer.active = false;
         }
@@ -630,7 +638,7 @@ impl Index {
         } else {
             None
         };
-        if admit {
+        let inserted = if admit {
             self.resident.admit(
                 key,
                 owned,
@@ -642,12 +650,12 @@ impl Index {
                     epoch: 0,
                     prefetched: false,
                 },
-            );
-        }
-        if !admit {
+            )
+        } else {
             self.forget_absent_key(key);
-        }
-        Code::Success
+            false
+        };
+        (Code::Success, inserted)
     }
 
     fn delete(
@@ -854,6 +862,44 @@ impl RustDramL1 {
         }))
     }
 
+    /// Keep per-key outcome tuples inside Rust for the manager bridge.
+    #[pyo3(signature = (batch, size, temporary, tag, allow_resident, layout))]
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_writer_arrays(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        size: usize,
+        temporary: Vec<bool>,
+        tag: &str,
+        allow_resident: bool,
+        layout: Py<PyAny>,
+    ) -> PyResult<(Vec<u32>, Vec<Option<MemoryHandle>>)> {
+        Ok(self
+            .reserve_write(
+                py,
+                batch,
+                size,
+                temporary,
+                tag,
+                allow_resident,
+                Some(layout),
+            )?
+            .into_iter()
+            .unzip())
+    }
+
+    /// Return the positions where another writer already won admission.
+    fn publish_writers(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        handles: Vec<Option<PyRef<'_, MemoryHandle>>>,
+        tag: &str,
+    ) -> PyResult<(Vec<u32>, Vec<usize>)> {
+        self.complete_write(py, batch, handles, tag, true)
+    }
+
     /// Commit the supplied writer generations. A racing resident keeps its bytes.
     #[pyo3(signature = (batch, handles, tag=""))]
     fn finish_write(
@@ -864,6 +910,7 @@ impl RustDramL1 {
         tag: &str,
     ) -> PyResult<Vec<u32>> {
         self.complete_write(py, batch, handles, tag, true)
+            .map(|(codes, _)| codes)
     }
 
     /// Commit this batch and lock the winning resident in the same transaction.
@@ -885,7 +932,7 @@ impl RustDramL1 {
                 .keys()
                 .zip(&handles)
                 .map(|(key, handle)| {
-                    let code = state.finish_write(key, handle.as_ref(), tag, now, true);
+                    let (code, _) = state.finish_write(key, handle.as_ref(), tag, now, true);
                     if !matches!(code, Code::Success) {
                         return outcome(code);
                     }
@@ -917,6 +964,7 @@ impl RustDramL1 {
         tag: &str,
     ) -> PyResult<Vec<u32>> {
         self.complete_write(py, batch, handles, tag, false)
+            .map(|(codes, _)| codes)
     }
 
     /// Take a read grant on each resident key and return its byte handle.
@@ -1527,16 +1575,23 @@ impl RustDramL1 {
         handles: Vec<Option<PyRef<'_, MemoryHandle>>>,
         tag: &str,
         admit: bool,
-    ) -> PyResult<Vec<u32>> {
+    ) -> PyResult<(Vec<u32>, Vec<usize>)> {
         let handles = owned_handles(batch, handles)?;
         Ok(py.detach(|| {
             let mut state = self.state.write().unwrap();
             let now = Instant::now();
+            let mut conflicts = Vec::new();
             let results: Vec<_> = batch
                 .keys()
                 .zip(&handles)
-                .map(|(key, handle)| {
-                    state.finish_write(key, handle.as_ref(), tag, now, admit) as u32
+                .enumerate()
+                .map(|(position, (key, handle))| {
+                    let (code, inserted) =
+                        state.finish_write(key, handle.as_ref(), tag, now, admit);
+                    if admit && !inserted && matches!(code, Code::Success) {
+                        conflicts.push(position);
+                    }
+                    code as u32
                 })
                 .collect();
             if let Some(policy) = state.eviction.get_mut().unwrap().as_mut().filter(|_| admit) {
@@ -1547,7 +1602,7 @@ impl RustDramL1 {
                     }),
                 );
             }
-            results
+            (results, conflicts)
         }))
     }
 }

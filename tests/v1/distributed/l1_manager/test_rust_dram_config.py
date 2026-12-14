@@ -644,3 +644,23 @@ def test_batch_cache_reuses_live_requests_without_retaining_keys(
     assert key() is None and tail() is None
     assert l1.batch_from_keys(right) is other
     assert batch[1].chunk_hash == b"b"
+
+
+@pytest.mark.parametrize("l1", [5], indirect=True)
+def test_interleaved_tags_and_conflicting_publication(l1: RustDramL1Manager) -> None:
+    a, b, c = (ObjectKey(chunk, "model", 0) for chunk in (b"a", b"b", b"c"))
+    first = l1.reserve_write([a, b], [False, False], _LAYOUT, "first")
+    second = l1.reserve_write([a, c], [False, False], _LAYOUT, "second")
+    winner = first[a][1]
+    loser = second[a][1]
+    assert winner is not None and loser is not None
+    assert loser.pin()
+    assert l1.finish_write([b, b], "first") == {b: L1Error.SUCCESS}
+    assert l1.finish_write([a], "first") == {a: L1Error.SUCCESS}
+    assert l1.finish_write([a, c], "second") == dict.fromkeys([a, c], L1Error.SUCCESS)
+    assert l1.get_quarantined_memory_usage() == 8
+    read = l1.reserve_read([a])[a][1]
+    assert read is not None and read.data_ptr == winner.data_ptr
+    assert loser.unpin()
+    assert l1.finish_read([a]) == {a: L1Error.SUCCESS}
+    assert not l1._staging
