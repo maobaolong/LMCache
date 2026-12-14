@@ -472,3 +472,9 @@ def test_lru_skips_locked_head_and_recycles_unlinked_positions(mgr):
     mgr.finish_read([A])
     assert mgr.evict(10) == [A, B]
     assert mgr.evict(1) == []
+
+
+def test_mixed_context_width_checked_after_early_fallback(mgr):
+    with pytest.raises(ValueError, match="1-byte"):
+        mgr.batch_from_keys([A, ObjectKey(b"b", "other", 1), ObjectKey(b"ab", "m", 1)])
+    assert mgr.report_status()["total_object_count"] == 0
