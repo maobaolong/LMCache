@@ -83,6 +83,9 @@ def test_config_selects_l1_used_by_storage_manager(
         (l1,) = storage.l1_managers()
         expected = RustDramL1Manager if implementation == "rust" else DramL1Manager
         assert isinstance(l1, expected)
+        assert storage.get_l1_memory_tags(l1.l1_manager_id) == l1.get_memory_tags()
+        with pytest.raises(LookupError):
+            storage.get_l1_memory_tags(-1)
         key = ObjectKey(b"chunk", "model", 0, tags={"lmcache.tag.test": "a"})
         other = ObjectKey(b"chunk", "model", 1, object_group_id=1, cache_salt="other")
         reservations = storage.reserve_write([key, other], _LAYOUT)

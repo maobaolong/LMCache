@@ -740,6 +740,7 @@ class MPCacheServerContext:
                 self.layout_desc_registry.find_shard_replication_desc(
                     key.model_name, key.world_size
                 ),
+                chunk_size=token_hasher.chunk_size,
             )
         ]
 
