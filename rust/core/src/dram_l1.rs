@@ -1162,15 +1162,23 @@ impl RustDramL1 {
         read_locks: Option<usize>,
     ) -> (Vec<u32>, Vec<Option<ReadLease>>) {
         let count = read_locks.map(|count| count.clamp(1, 128));
-        self.read_outcomes(py, batch, count)
+        let outcomes = self.read_outcomes(py, batch, count);
+        // A nonempty code array is required only for mixed or failed reads.
+        let codes = if outcomes
+            .iter()
+            .all(|(code, _)| *code == Code::Success as u32)
+        {
+            Vec::new()
+        } else {
+            outcomes.iter().map(|(code, _)| *code).collect()
+        };
+        let leases = outcomes
             .into_iter()
-            .map(|(code, handle)| {
-                (
-                    code,
-                    handle.map(|h| ReadLease::from_handle(h, pool.clone().unbind(), base)),
-                )
+            .map(|(_, handle)| {
+                handle.map(|h| ReadLease::from_handle(h, pool.clone().unbind(), base))
             })
-            .unzip()
+            .collect();
+        (codes, leases)
     }
 
     #[pyo3(signature = (batch, deadline=None))]
@@ -1600,7 +1608,7 @@ impl RustDramL1 {
                     if removed.is_some() {
                         row.remove();
                     }
-                    if unlocked {
+                    if unlocked && !shard.prefetched.is_empty() {
                         if let hashbrown::hash_map::RawEntryMut::Occupied(slot) = shard
                             .prefetched
                             .raw_entry_mut()

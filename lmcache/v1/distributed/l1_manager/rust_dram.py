@@ -628,6 +628,9 @@ class RustDramL1Manager(
         if pool is None:
             return dict.fromkeys(keys, (L1Error.KEY_NOT_EXIST, None))
         codes, leases = self._core.read_lease_arrays(batch, pool, pool.ptr, count)
+        # The native all-hit case omits the redundant vector of success codes.
+        if not codes:
+            return dict(zip(keys, zip(repeat(L1Error.SUCCESS), leases), strict=True))
         results = zip(map(_ERRORS.__getitem__, codes), leases, strict=True)
         return dict(zip(keys, results, strict=True))
 
@@ -664,17 +667,25 @@ class RustDramL1Manager(
         codes, removed = self._core.finish_read_arrays(
             self._batch(keys), validate_read_locks(read_locks)
         )
-        results = dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
-        successful = (
-            list(results)
-            if codes.count(_SUCCESS) == len(codes)
-            else [key for key, result in results.items() if result == L1Error.SUCCESS]
+        all_released = codes.count(_SUCCESS) == len(keys)
+        results = (
+            dict.fromkeys(keys, L1Error.SUCCESS)
+            if all_released
+            else dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
         )
-        self._notify(
-            "on_l1_keys_read_finished",
-            EventType.L1_READ_FINISHED,
-            successful,
-        )
+        if self._listeners or self._event_bus.enabled:
+            successful = (
+                list(results)
+                if all_released
+                else [
+                    key for key, result in results.items() if result == L1Error.SUCCESS
+                ]
+            )
+            self._notify(
+                "on_l1_keys_read_finished",
+                EventType.L1_READ_FINISHED,
+                successful,
+            )
         if removed:
             self._report_deleted({keys[position]: size for position, size in removed})
         return results
