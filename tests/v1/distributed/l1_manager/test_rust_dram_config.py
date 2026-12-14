@@ -7,6 +7,7 @@ from threading import Event
 import json
 import sys
 import time
+import weakref
 
 # Third Party
 import pytest
@@ -609,3 +610,21 @@ def test_native_reads_keep_regions_and_independent_fallbacks(
     assert l1.get_memory_usage()[0] == 4096
     del reads, reordered
     assert l1.get_memory_usage()[0] == 0
+
+
+def test_batch_cache_releases_displaced_identities(l1: RustDramL1Manager) -> None:
+    keys = [ObjectKey(chunk, "model", 0) for chunk in (b"a", b"b", b"c")]
+    old = weakref.ref(keys[1].identity)
+    batch = l1.batch_from_keys(keys)
+    assert l1.batch_from_keys(keys.copy()) is batch
+    keys.reverse()
+    assert l1.batch_from_keys(keys)[0].chunk_hash == b"c"
+    keys.clear()
+    next_key = ObjectKey(b"d", "model", 0)
+    last = weakref.ref(next_key.identity)
+    l1.batch_from_keys([next_key])
+    del next_key
+    assert old() is None
+    assert batch[1].chunk_hash == b"b"
+    l1.close()
+    assert last() is None

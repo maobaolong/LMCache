@@ -2,7 +2,6 @@
 """Bridge the distributed storage manager to an opt-in Rust DRAM index."""
 
 # Standard
-from collections import OrderedDict
 from collections.abc import Iterable
 from functools import cached_property, lru_cache
 from operator import is_
@@ -308,9 +307,7 @@ class RustDramL1Manager(
         self._lease_layout = LeaseLayout
         self._batch_type = ObjectKeyBatch
         self._batch_lock = Lock()
-        self._batches: OrderedDict[
-            int, tuple[list[ObjectKeyIdentity], ObjectKeyBatch]
-        ] = OrderedDict()
+        self._last_batch: tuple[list[ObjectKeyIdentity], ObjectKeyBatch] | None = None
         self._core = RustDramL1(
             size,
             alignment,
@@ -361,17 +358,15 @@ class RustDramL1Manager(
         identities = [key.identity for key in keys]
         # Cache immutable encoding only. Never retain request attributes,
         # live grants or lookup results. A caller can reorder its list.
-        token = id(identities[0]) if identities else 0
-        # batch_from_keys and is_key_evictable can run outside self._lock.
+        # Adjacent reserve/finish calls usually share one batch. Take a
+        # snapshot under the lock, then compare outside it. Strong references
+        # prevent address reuse, and no published identity list is mutated.
         with self._batch_lock:
-            cached = self._batches.get(token)
-            if cached is not None:
-                previous, batch = cached
-                if len(previous) == len(identities) and all(
-                    map(is_, previous, identities)
-                ):
-                    self._batches.move_to_end(token)
-                    return batch
+            cached = self._last_batch
+        if cached is not None:
+            previous, batch = cached
+            if len(previous) == len(identities) and all(map(is_, previous, identities)):
+                return batch
         if identities and self._can_pack(identities):
             first = identities[0]
             batch = self._batch_type(
@@ -386,10 +381,8 @@ class RustDramL1Manager(
                 type(item.chunk_hash) is bytes for item in identities
             ):
                 with self._batch_lock:
-                    self._batches[token] = (identities, batch)
-                    self._batches.move_to_end(token)
-                    if len(self._batches) > 32:
-                        self._batches.popitem(last=False)
+                    if self._pool is not None:
+                        self._last_batch = (identities, batch)
             return batch
         return self._batch_type.from_identities(identities)
 
@@ -1069,8 +1062,8 @@ class RustDramL1Manager(
         if self._pool is not None:
             self._core.reset()
             with self._batch_lock:
-                self._batches.clear()
+                self._last_batch = None
+                self._pool = None
             self._staging.clear()
             self._quarantine.clear()
-            self._pool = None
             BaseL1Manager.unregister_gauges(self._l1_manager_id)
