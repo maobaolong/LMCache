@@ -3,11 +3,12 @@
 use crate::eviction::{EvictionState, PolicyEvent, PolicyRelease};
 use crate::object_key_batch::ObjectKeyBatch;
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef};
+use foldhash::fast::RandomState;
 use hashbrown::HashMap as NativeIndex;
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
-use std::collections::{hash_map::RandomState, BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -318,7 +319,7 @@ struct ResidentIndex {
 
 impl Default for ResidentIndex {
     fn default() -> Self {
-        let hash = RandomState::new();
+        let hash = RandomState::default();
         Self {
             shards: std::array::from_fn(|_| {
                 RwLock::new(ResidentShard {
@@ -708,7 +709,8 @@ impl RustDramL1 {
             let mut state = self.state.write().unwrap();
             let now = Instant::now();
             let mut eligible = Vec::new();
-            let mut seen = HashSet::with_capacity(temporary.len());
+            let mut seen =
+                HashSet::with_capacity_and_hasher(temporary.len(), RandomState::default());
             let mut results = vec![outcome(Code::NotWritable); temporary.len()];
             for (position, key) in batch.keys().enumerate() {
                 if !seen.insert(key)

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef};
+use foldhash::fast::RandomState;
 use hashbrown::HashMap;
-use std::collections::hash_map::RandomState;
 
 const MAX_PENDING_KEYS: usize = 16_384;
 pub(super) type PolicyEvent = (&'static str, Vec<(ObjectKeyIdentity, u64)>);

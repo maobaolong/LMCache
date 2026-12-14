@@ -340,3 +340,22 @@ def test_hot_temporary_release_drops_all_internal_leases(mgr):
     assert mgr.get_memory_usage()[0] == 0
     commit(mgr, [A])
     assert mgr.unsafe_read([A])[A][0] is E.KEY_NOT_READABLE
+
+
+@pytest.mark.parametrize("width", [7, 32, 65])
+def test_width_and_rank_do_not_change_key_equality(width):
+    m = PrototypeRustL1Manager(
+        L1MemoryManagerConfig(
+            size_in_bytes=512, align_bytes=64, use_lazy=False, shm_name=""
+        ),
+        hash_len=width,
+    )
+    try:
+        keys = [ObjectKey(b"a" * width, "model", rank) for rank in (0, 1 << 99)]
+        commit(m, keys)
+        for key in keys:
+            assert m.reserve_read([key])[key][0] is E.SUCCESS
+            assert m.finish_read([key])[key] is E.SUCCESS
+        assert set(m.evict(2)) == set(keys)
+    finally:
+        m.close()
