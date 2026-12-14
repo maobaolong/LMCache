@@ -184,3 +184,13 @@ def test_key_pickled_after_hashing_rehashes_in_another_process() -> None:
     fresh = ObjectKey(b"chunk", "model", 7, cache_salt="tenant")
     assert recovered == fresh
     assert recovered in {fresh: None}
+
+
+def test_cached_hash_stays_out_of_tagged_key_state() -> None:
+    key = ObjectKey(b"x", "m", 1, tags={"a": "b"})
+    expected = hash(key.identity)
+    assert hash(key) == expected
+    key.extra_attributes["trace"] = "other"
+    assert hash(key) == expected
+    assert "_hash_value" not in key.__getstate__()
+    assert hash(ObjectKey(identity=key.identity)) == expected
