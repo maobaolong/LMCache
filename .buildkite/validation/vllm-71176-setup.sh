@@ -7,6 +7,9 @@ export VLLM_CUDA_VARIANT="cu132"
 export PINNED_VLLM_ARCHIVE_INDEX_URL="https://wheels.vllm.ai/${PINNED_VLLM_FULL_SHA}/${VLLM_CUDA_VARIANT}"
 source .buildkite/k3_harness/setup-env.sh
 
+if [[ "${LMCACHE_VLLM_BASE_CONTROL:-0}" == "1" ]]; then
+    echo "vLLM Python and native wheel source: ${PINNED_VLLM_FULL_SHA}"
+else
 candidate_head="1d4e09f787b0b979f8839cfd59f095219e66a209"
 candidate_patch="$(mktemp)"
 candidate_site="$(python -c 'from importlib.metadata import distribution; print(distribution("vllm").locate_file(""))')"
@@ -25,5 +28,6 @@ assert "global_kv_cache_groups" in KVCacheConfig.__dataclass_fields__
 assert not hasattr(KVCacheGroup, "distinct_specs")
 PY
 echo "vLLM Python source: ${candidate_head}; native wheel: ${PINNED_VLLM_FULL_SHA}"
+fi
 git diff --exit-code 31776f4c945632382f21596547893cafdcd1c4c0 -- lmcache tests
 probe_vllm_cli

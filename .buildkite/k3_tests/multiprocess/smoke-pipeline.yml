@@ -1,41 +1,31 @@
 steps:
-  - label: "vLLM #71176 / PR smoke cache stats / PP=1"
-    command: .buildkite/k3_tests/multiprocess/run.sh cache_stats
-    env:
-      BK_SETUP_ENV_SCRIPT: ".buildkite/validation/vllm-71176-setup.sh"
-      DEFAULT_MODEL: "Qwen/Qwen3-0.6B"
-      INFERENCE_ENGINE: "vllm"
-      LMCACHE_REQUEST_TRANSPORT: "grpc"
-    timeout_in_minutes: 35
-    agents: { queue: "k8s" }
-    plugins:
-      - kubernetes:
-          podSpec: &pod
-            containers:
-              - name: container-0
-                image: lmcache/ci-base:latest
-                imagePullPolicy: Never
-                resources: { limits: { "nvidia.com/gpu": "1" } }
-                volumeMounts: &mounts
-                  - { name: hf-cache, mountPath: /root/.cache/huggingface }
-                  - { name: dshm, mountPath: /dev/shm }
-            volumes: &volumes
-              - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
-              - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 8Gi } }
-    artifact_paths: ["*.log"]
-
-  - label: "vLLM #71176 / hybrid Qwen3.5 / PP=2"
+  - label: "vLLM #71176 / hybrid Qwen3.5 / PP=2 / 12+12"
     command: bash .buildkite/validation/vllm-71176-pp2.sh
+    env: { VLLM_PP_LAYER_PARTITION: "12,12" }
     timeout_in_minutes: 40
     agents: { queue: "k8s" }
     plugins:
       - kubernetes:
-          podSpec:
+          podSpec: &gpu2
             containers:
               - name: container-0
                 image: lmcache/ci-base:latest
                 imagePullPolicy: Never
                 resources: { limits: { "nvidia.com/gpu": "2" } }
-                volumeMounts: *mounts
-            volumes: *volumes
+                volumeMounts:
+                  - { name: hf-cache, mountPath: /root/.cache/huggingface }
+                  - { name: dshm, mountPath: /dev/shm }
+            volumes:
+              - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
+              - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 8Gi } }
+    artifact_paths: ["pp2_*.log", "pp2_*.json"]
+
+  - label: "vLLM PR base control / hybrid Qwen3.5 / PP=2 / 3+21"
+    command: bash .buildkite/validation/vllm-71176-pp2.sh
+    env: { LMCACHE_VLLM_BASE_CONTROL: "1" }
+    timeout_in_minutes: 40
+    agents: { queue: "k8s" }
+    plugins:
+      - kubernetes:
+          podSpec: *gpu2
     artifact_paths: ["pp2_*.log", "pp2_*.json"]

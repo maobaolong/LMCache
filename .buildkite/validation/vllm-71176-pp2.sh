@@ -25,7 +25,7 @@ for ((attempt=1; attempt<=90; attempt++)); do
 done
 
 export VLLM_SERVER_DEV_MODE=1
-export VLLM_PP_LAYER_PARTITION=3,21
+export VLLM_PP_LAYER_PARTITION="${VLLM_PP_LAYER_PARTITION:-3,21}"
 vllm serve "$model" --revision "$model_revision" --port 8000 \
     --pipeline-parallel-size 2 --enable-prefix-caching --enforce-eager \
     --max-model-len 8192 --gpu-memory-utilization 0.5 \
