@@ -57,45 +57,59 @@ impl ReadView {
     }
 }
 
-/// A private dict owns one tuple per key, each tuple owns its view. While
-/// holding the CPython GIL, the only other reference allowed is the borrowed
-/// item's temporary Bound. Never hand out a view still reachable by a caller
-/// or one whose mutable Python state has been materialized. A failed guard
-/// always falls back to independent objects from the fresh native grants.
-pub(super) fn reusable(
-    cached: &Bound<'_, PyDict>,
-    keys: &Bound<'_, PyList>,
-    outcomes: &[(u32, Option<MemoryHandle>)],
-) -> bool {
-    if cached.len() != outcomes.len() {
-        return false;
-    }
-    cached
-        .iter()
-        .zip(keys.iter())
-        .zip(outcomes)
-        .all(|(((key, row), requested), (_, handle))| {
-            if !key.is(&requested) || row.get_refcnt() != 2 {
-                return false;
-            }
-            let Some(handle) = handle else {
-                return false;
-            };
-            let Ok(tuple) = row.cast::<PyTuple>() else {
-                return false;
-            };
-            let Ok(value) = tuple.get_item(1) else {
-                return false;
-            };
-            if value.get_refcnt() != 2 {
-                return false;
-            }
-            let Ok(view) = value.cast::<ReadView>() else {
-                return false;
-            };
-            let state = view.get();
-            state.materialized.get(cached.py()).is_none() && state.handle.same_storage(handle)
+/// A hot request owns one private dictionary and typed anchors. Never
+/// recycle a row if its tuple or view has escaped. There are exactly two
+/// private owners of either object (the anchor and its parent). Both counts
+/// are checked after native lookup, with the GIL held. No Python code runs
+/// between the guard and copying the plain dictionary.
+#[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
+pub(super) struct ReadFrame {
+    rows: Py<PyDict>,
+    items: Vec<(Py<PyAny>, Py<PyTuple>, Py<ReadView>)>,
+}
+
+impl ReadFrame {
+    pub(super) fn capture(rows: &Bound<'_, PyDict>, n: usize) -> Option<Self> {
+        if rows.len() != n {
+            return None;
+        }
+        let mut items = Vec::with_capacity(n);
+        for (key, row) in rows.iter() {
+            let row = row.cast_into::<PyTuple>().ok()?;
+            let value = row.get_item(1).ok()?.cast_into::<ReadView>().ok()?;
+            items.push((key.unbind(), row.unbind(), value.unbind()));
+        }
+        Some(Self {
+            rows: rows.clone().unbind(),
+            items,
         })
+    }
+
+    pub(super) fn checkout<'py>(
+        &self,
+        keys: &Bound<'py, PyList>,
+        outcomes: &[(u32, Option<MemoryHandle>)],
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let py = keys.py();
+        if self.items.len() != outcomes.len() {
+            return Ok(None);
+        }
+        for (((key, row, item), requested), (_, handle)) in
+            self.items.iter().zip(keys.iter()).zip(outcomes)
+        {
+            let Some(handle) = handle else {
+                return Ok(None);
+            };
+            if !key.is(&requested) || row.get_refcnt(py) != 2 || item.get_refcnt(py) != 2 {
+                return Ok(None);
+            }
+            let view = item.get();
+            if view.materialized.get(py).is_some() || !view.handle.same_storage(handle) {
+                return Ok(None);
+            }
+        }
+        self.rows.bind(py).copy().map(Some)
+    }
 }
 
 pub(super) fn assemble<'py>(
