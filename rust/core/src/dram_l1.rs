@@ -73,6 +73,51 @@ impl Arena {
         }))
     }
 
+    /// Consume a contiguous run under one allocator lock when the first
+    /// eligible range covers this batch. Preserve first-fit placement for
+    /// fragmented arenas and keep an independent lease per object.
+    fn allocate_batch(
+        arena: &Arc<Mutex<Self>>,
+        count: usize,
+        size: usize,
+        alignment: usize,
+        layout: Option<Arc<Py<PyAny>>>,
+    ) -> Option<Vec<Arc<Block>>> {
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let extent = size.checked_add(alignment - 1)? & !(alignment - 1);
+        let total = extent.checked_mul(count)?;
+        let mut blocks = Vec::with_capacity(count);
+        let offset = {
+            let mut allocator = arena.lock().unwrap();
+            let (&start, &available) = allocator.free.iter().find(|(_, len)| **len >= extent)?;
+            if available < total {
+                drop(allocator);
+                return (0..count)
+                    .map(|_| Self::allocate(arena, size, alignment, layout.clone()))
+                    .collect();
+            }
+            allocator.free.remove(&start);
+            if available > total {
+                allocator.free.insert(start + total, available - total);
+            }
+            allocator.used += total;
+            start
+        };
+        for i in 0..count {
+            blocks.push(Arc::new(Block {
+                arena: arena.clone(),
+                offset: offset + i * extent,
+                size,
+                extent,
+                layout: layout.clone(),
+                used_size: AtomicUsize::new(size),
+            }));
+        }
+        Some(blocks)
+    }
+
     fn release(&mut self, mut offset: usize, mut extent: usize) {
         self.used -= extent;
         let segment = offset / self.segment;
@@ -871,10 +916,8 @@ impl RustDramL1 {
                 }
                 eligible.push((position, key));
             }
-            let blocks: Option<Vec<_>> = eligible
-                .iter()
-                .map(|_| Arena::allocate(&self.arena, size, self.alignment, layout.clone()))
-                .collect();
+            let blocks =
+                Arena::allocate_batch(&self.arena, eligible.len(), size, self.alignment, layout);
             if let Some(blocks) = blocks {
                 state.staging_bytes += blocks.len() * size;
                 let deadline = Instant::now() + self.write_ttl;
@@ -1835,6 +1878,33 @@ fn owned_handles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_blocks_across_fragmented_runs() {
+        let arena = Arc::new(Mutex::new(Arena {
+            bytes: None,
+            capacity: 32,
+            segment: 16,
+            free: BTreeMap::from([(0, 16), (16, 16)]),
+            used: 0,
+        }));
+        let mut batch = Arena::allocate_batch(&arena, 2, 7, 8, None).unwrap();
+        let last = batch.pop().unwrap();
+        drop(batch);
+        assert!(Arena::allocate_batch(&arena, 4, 8, 8, None).is_none());
+        assert_eq!(arena.lock().unwrap().used, 8);
+        let more = Arena::allocate_batch(&arena, 3, 8, 8, None).unwrap();
+        assert_eq!(
+            more.iter().map(|b| b.offset).collect::<Vec<_>>(),
+            [0, 16, 24]
+        );
+        drop(more);
+        drop(last);
+        assert_eq!(
+            arena.lock().unwrap().free,
+            BTreeMap::from([(0, 16), (16, 16)])
+        );
+    }
 
     #[test]
     fn allocation_and_coalescing_respect_registration_boundaries() {
