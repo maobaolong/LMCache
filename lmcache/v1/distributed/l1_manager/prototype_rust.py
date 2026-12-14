@@ -499,7 +499,6 @@ class _NativeManager(L1ManagerInterface):
                 and keys
                 and type(keys[0]) is ObjectKey
                 and len(identities) <= 2048
-                and all(type(item.chunk_hash) is bytes for item in identities)
             ):
                 # Anchor reuse to the first request key, never to an identity
                 # held by this cache. Drop the entire identity list when that
@@ -772,7 +771,10 @@ class _NativeManager(L1ManagerInterface):
             _RustLeasedMemoryObj,
             self._pool,
             self._l1_manager_id,
-            hot,
+            # A caller that only takes locks may discard the reservation
+            # result immediately. Let its first lookup reuse those rows too.
+            # The normal identity, lock and escape checks still apply.
+            hot or cache,
             count,
             plan.rows if plan is not None else None,
         )

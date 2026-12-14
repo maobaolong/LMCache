@@ -581,3 +581,19 @@ def test_all_resident_rejection_preserves_error_codes_and_duplicates(mgr):
     rows.clear()
     assert mgr.finish_write(keys) == dict.fromkeys(keys, E.KEY_NOT_EXIST)
     assert mgr.evict(2) == [B, A]
+
+
+def test_first_read_keeps_retained_leases_private_and_honors_release(mgr):
+    commit(mgr, [A, B])
+    result = mgr.reserve_read([A, B])
+    first = result[A][1]
+    del result
+    again = mgr.unsafe_read([A, B])
+    assert again[A][1] is not first
+    first.invalidate()
+    assert again[A][1].is_valid()
+    del again, first
+    mgr.finish_read([A, B])
+    assert mgr.unsafe_read([A, B])[A][0] is E.KEY_NOT_READABLE
+    mgr.evict(2)
+    assert mgr.get_memory_usage()[0] == 0
