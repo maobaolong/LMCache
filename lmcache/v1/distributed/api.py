@@ -363,11 +363,11 @@ class ObjectKey:
             encoding. It is set lazily because msgspec decoding bypasses
             ``__init__``.
         """
-        # A miss is the common first call, so avoid raising KeyError for it.
-        value = self.__dict__.get(_OBJECT_KEY_HASH_ATTR)
+        # Avoid materializing an instance dictionary just to cache a hash.
+        value = getattr(self, _OBJECT_KEY_HASH_ATTR, None)
         if value is None:
             value = hash(self.identity)
-            self.__dict__[_OBJECT_KEY_HASH_ATTR] = value
+            object.__setattr__(self, _OBJECT_KEY_HASH_ATTR, value)
         return value
 
     def __getstate__(self) -> dict[str, object]:

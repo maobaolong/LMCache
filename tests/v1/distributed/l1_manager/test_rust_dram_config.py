@@ -7,6 +7,7 @@ from threading import Event
 import json
 import sys
 import time
+import weakref
 
 # Third Party
 import pytest
@@ -535,3 +536,131 @@ def test_transfer_regions_preserve_holes_and_current_lengths(
     obj.set_used_size(2)
     assert writers.host_regions() == [(obj.data_ptr, 0, 2), None]
     l1.finish_write_batch(batch, writers, "store", False, None)
+
+
+def test_read_leases_materialize_once_and_keep_independent_state(
+    l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # First Party
+    from lmcache.v1.distributed.l1_manager import rust_dram
+    from lmcache.v1.memory_management import TensorMemoryObj
+
+    key = ObjectKey(b"read", "model", 0)
+    l1.reserve_write([key], [False], _LAYOUT)
+    l1.finish_write([key])
+    created = 0
+    original = rust_dram._RustLeasedMemoryObj
+
+    def materialize(*args: object, **kwargs: object) -> TensorMemoryObj:
+        nonlocal created
+        created += 1
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(rust_dram, "_RustLeasedMemoryObj", materialize)
+    first = l1.reserve_read([key])[key][1]
+    second = l1.unsafe_read([key])[key][1]
+    assert isinstance(first, TensorMemoryObj) and isinstance(second, TensorMemoryObj)
+    assert first is not second and first.data_ptr == second.data_ptr
+    assert first.get_size() == second.shm_byte_length == 8
+    assert created == 0
+    assert first.pin() and first.is_pinned
+    first.ref_count_up()
+    first.invalidate()
+    assert created == 1
+    assert second.is_valid() and not second.is_pinned and second.get_ref_count() == 1
+    assert created == 2
+    assert first.unpin()
+    first.ref_count_down()
+    l1.finish_read([key])
+    l1.delete([key])
+    del first
+    assert l1.get_memory_usage()[0] == 4096
+    del second
+    assert l1.get_memory_usage()[0] == 0
+
+
+def test_native_reads_keep_regions_and_independent_fallbacks(
+    l1: RustDramL1Manager,
+) -> None:
+    key = ObjectKey(b"packed-read", "model", 0)
+    desc = MemoryLayoutDesc(list(_LAYOUT.shapes), list(_LAYOUT.dtypes))
+    _, writer = l1.reserve_write([key], [False], desc)[key]
+    assert writer is not None
+    desc.shapes.clear()
+    desc.dtypes.clear()
+    assert writer.get_shape() == _LAYOUT.shapes[0]
+    writer.set_used_size(4)
+    l1.finish_write([key])
+    del writer
+    batch = l1.batch_from_keys([key])
+    assert l1.lookup_native_prefix(batch, 0) == 1
+    deadline = time.monotonic() + 10
+    reads = l1.read_native_batch(batch, deadline)
+    assert reads is not None
+    region = reads.host_regions()[0]
+    assert region is not None and region[1:] == (0, 4)
+    assert not list(reads.materialized_objects())
+    assert not reads._handles
+    reordered = reads.with_positions(2, [1])
+    assert reordered[0] is None and reordered[1] is reads[0]
+    assert reads.handles[0] is reordered.handles[1]
+    assert reads.host_regions()[0] == region
+    l1.finish_native_read(batch, deadline)
+    l1.delete([key])
+    assert l1.get_memory_usage()[0] == 4096
+    del reads, reordered
+    assert l1.get_memory_usage()[0] == 0
+
+
+def test_batch_cache_releases_displaced_identities(l1: RustDramL1Manager) -> None:
+    keys = [ObjectKey(chunk, "model", 0) for chunk in (b"a", b"b", b"c")]
+    old = weakref.ref(keys[1].identity)
+    batch = l1.batch_from_keys(keys)
+    assert l1.batch_from_keys(keys.copy()) is batch
+    keys.reverse()
+    assert l1.batch_from_keys(keys)[0].chunk_hash == b"c"
+    keys.clear()
+    next_key = ObjectKey(b"d", "model", 0)
+    last = weakref.ref(next_key.identity)
+    l1.batch_from_keys([next_key])
+    del next_key
+    assert old() is None
+    assert batch[1].chunk_hash == b"b"
+    l1.close()
+    assert last() is None
+
+
+def test_batch_cache_reuses_live_requests_without_retaining_keys(
+    l1: RustDramL1Manager,
+) -> None:
+    left = [ObjectKey(chunk, "model", 0) for chunk in (b"a", b"b")]
+    right = [ObjectKey(b"c", "model", 0)]
+    key = weakref.ref(left[0])
+    tail = weakref.ref(left[1].identity)
+    batch = l1.batch_from_keys(left)
+    other = l1.batch_from_keys(right)
+    assert l1.batch_from_keys(left.copy()) is batch
+    del left
+    assert key() is None and tail() is None
+    assert l1.batch_from_keys(right) is other
+    assert batch[1].chunk_hash == b"b"
+
+
+@pytest.mark.parametrize("l1", [5], indirect=True)
+def test_interleaved_tags_and_conflicting_publication(l1: RustDramL1Manager) -> None:
+    a, b, c = (ObjectKey(chunk, "model", 0) for chunk in (b"a", b"b", b"c"))
+    first = l1.reserve_write([a, b], [False, False], _LAYOUT, "first")
+    second = l1.reserve_write([a, c], [False, False], _LAYOUT, "second")
+    winner = first[a][1]
+    loser = second[a][1]
+    assert winner is not None and loser is not None
+    assert loser.pin()
+    assert l1.finish_write([b, b], "first") == {b: L1Error.SUCCESS}
+    assert l1.finish_write([a], "first") == {a: L1Error.SUCCESS}
+    assert l1.finish_write([a, c], "second") == dict.fromkeys([a, c], L1Error.SUCCESS)
+    assert l1.get_quarantined_memory_usage() == 8
+    read = l1.reserve_read([a])[a][1]
+    assert read is not None and read.data_ptr == winner.data_ptr
+    assert loser.unpin()
+    assert l1.finish_read([a]) == {a: L1Error.SUCCESS}
+    assert not l1._staging

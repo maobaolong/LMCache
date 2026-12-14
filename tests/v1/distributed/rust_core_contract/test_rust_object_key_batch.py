@@ -118,3 +118,37 @@ def test_batch_with_no_hashes_or_ranks_is_empty(
     assert list(batch[::-1]) == []
     with pytest.raises(IndexError):
         batch[0]
+
+
+def test_packed_views_retain_only_complete_immutable_buffers() -> None:
+    payload = bytes(range(128))
+    full = native.ObjectKeyBatch.from_packed(
+        payload, 32, 0, 4, [0, 2**90], "model", 0, "", {}
+    )
+    view = full[::-1].select([0, 3, 0])
+    part = native.ObjectKeyBatch.from_packed(payload, 32, 1, 3, [0], "model", 0, "", {})
+    expected = [(payload[96:], 2**90), (payload[64:96], 0), (payload[96:], 2**90)]
+    del payload, full
+    assert [(k.chunk_hash, k.kv_rank) for k in view] == expected
+    assert [k.chunk_hash for k in part] == [bytes(range(32, 64)), bytes(range(64, 96))]
+
+
+def test_rank_boundaries_match_across_key_representations() -> None:
+    ranks = [-(2**128), -(2**63) - 1, -(2**63), 0, 2**63 - 1, 2**63, 2**128]
+    keys = [native.ObjectKeyIdentity(b"x", rank, "m") for rank in ranks]
+    packed = native.ObjectKeyBatch.from_packed(b"x", 1, 0, 1, ranks, "m", 0, "", {})
+    assert packed.matches(native.ObjectKeyBatch.from_identities(keys))
+    assert packed.matches(native.ObjectKeyBatch([b"x"], ranks, "m"))
+    assert [k.kv_rank for k in packed] == ranks
+    assert len(set(keys)) == len(ranks)
+    assert set(keys) == set(packed)
+
+
+def test_mixed_hash_widths_keep_all_bytes() -> None:
+    hashes = [b"x" * n for n in (0, 31, 32, 33, 128)] + [b"x" * 31 + b"y"]
+    batch = native.ObjectKeyBatch(hashes, [0], "m")
+    assert not batch.has_duplicates()
+    assert [key.chunk_hash for key in batch] == hashes
+    assert set(batch) == {native.ObjectKeyIdentity(h, 0, "m") for h in hashes}
+    packed = native.ObjectKeyBatch.from_packed(hashes[2], 32, 0, 1, [0], "m", 0, "", {})
+    assert batch[2:3].matches(packed)

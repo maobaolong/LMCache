@@ -1,23 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::object_key_identity::{
-    ObjectKeyContext, ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef,
+    KvRank, ObjectKeyContext, ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef,
 };
 use num_bigint::BigInt;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyMapping, PySlice, PyString};
 use std::collections::HashSet;
 use std::sync::Arc;
 
 enum ObjectKeyBatchData {
     Grid {
-        hashes: Vec<u8>,
+        hashes: HashBytes,
         hash_ranges: HashRanges,
-        kv_ranks: Vec<BigInt>,
+        kv_ranks: Vec<KvRank>,
         context: Arc<ObjectKeyContext>,
     },
     Keys(Vec<ObjectKeyData>),
+}
+
+enum HashBytes {
+    Owned(Vec<u8>),
+    Packed(PyBackedBytes),
+}
+
+impl AsRef<[u8]> for HashBytes {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Packed(bytes) => bytes,
+        }
+    }
 }
 
 enum HashRanges {
@@ -64,9 +79,9 @@ impl ObjectKeyBatch {
         }
         Some(Self {
             data: Arc::new(ObjectKeyBatchData::Grid {
-                hashes,
+                hashes: HashBytes::Owned(hashes),
                 hash_ranges: HashRanges::Offsets(hash_offsets),
-                kv_ranks,
+                kv_ranks: kv_ranks.into_iter().map(KvRank::from).collect(),
                 context,
             }),
             selection: None,
@@ -106,7 +121,7 @@ impl ObjectKeyBatch {
                 let chunk = position / kv_ranks.len();
                 let rank = position % kv_ranks.len();
                 ObjectKeyRef {
-                    chunk_hash: &hashes[hash_ranges.range(chunk)],
+                    chunk_hash: &hashes.as_ref()[hash_ranges.range(chunk)],
                     kv_rank: &kv_ranks[rank],
                     context,
                 }
@@ -156,14 +171,15 @@ impl ObjectKeyBatch {
                 let model_name = identity.getattr("model_name")?;
                 let salt = identity.getattr("cache_salt")?;
                 let tags = identity.getattr("tags")?;
-                let context = Arc::new(ObjectKeyContext::new(
+                let context = ObjectKeyContext::new(
                     model_name.cast()?,
                     identity.getattr("object_group_id")?.extract()?,
                     Some(salt.cast()?),
                     Some(tags.cast()?),
-                )?);
+                )?
+                .shared();
                 let hash = identity.getattr("chunk_hash")?;
-                let rank = identity.getattr("kv_rank")?.extract()?;
+                let rank = KvRank::from(identity.getattr("kv_rank")?.extract::<BigInt>()?);
                 Ok(ObjectKeyRef {
                     chunk_hash: hash.cast::<PyBytes>()?.as_bytes(),
                     kv_rank: &rank,
@@ -196,7 +212,7 @@ impl ObjectKeyBatch {
         Self::from_parts(
             chunk_hashes.iter().map(|hash| hash.as_bytes()),
             kv_ranks,
-            Arc::new(context),
+            context.shared(),
         )
         .ok_or_else(|| PyOverflowError::new_err("too many keys in batch"))
     }
@@ -216,8 +232,8 @@ impl ObjectKeyBatch {
         cache_salt: &Bound<'_, PyString>,
         tags: &Bound<'_, PyMapping>,
     ) -> PyResult<Self> {
-        let hashes = hashes.as_bytes();
-        if width == 0 || hashes.len() % width != 0 || start > end || end > hashes.len() / width {
+        let bytes = hashes.as_bytes();
+        if width == 0 || bytes.len() % width != 0 || start > end || end > bytes.len() / width {
             return Err(PyValueError::new_err("invalid packed chunk hash range"));
         }
         let len = (end - start)
@@ -228,10 +244,20 @@ impl ObjectKeyBatch {
             ObjectKeyContext::new(model_name, object_group_id, Some(cache_salt), Some(tags))?;
         Ok(Self {
             data: Arc::new(ObjectKeyBatchData::Grid {
-                hashes: hashes[start * width..end * width].to_vec(),
+                // A view must keep immutable storage alive across detached reads.
+                // Copy subranges to avoid pinning an entire request, and subclasses
+                // to avoid reference cycles through Python attributes.
+                hashes: if start == 0
+                    && end * width == bytes.len()
+                    && hashes.is_exact_instance_of::<PyBytes>()
+                {
+                    HashBytes::Packed(hashes.clone().into())
+                } else {
+                    HashBytes::Owned(bytes[start * width..end * width].to_vec())
+                },
                 hash_ranges: HashRanges::Fixed(width),
-                kv_ranks,
-                context: Arc::new(context),
+                kv_ranks: kv_ranks.into_iter().map(KvRank::from).collect(),
+                context: context.shared(),
             }),
             selection: None,
             start: 0,

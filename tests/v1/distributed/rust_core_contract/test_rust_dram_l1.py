@@ -233,3 +233,68 @@ def test_expired_native_release_cannot_consume_renewed_reads() -> None:
     assert l1.read_locked_leases(keys, second) is not None
     l1.finish_read_arrays(keys, 1, second)
     assert l1.read_locked_leases(keys, second) is None
+
+
+def test_ordered_read_leases_across_shards_and_duplicate_positions() -> None:
+    n = 256
+    l1 = native.RustDramL1(n * 8, alignment=8, external=True, eviction="rust")
+    hashes = [i.to_bytes(32, "little") for i in range(n)]
+    batch = native.ObjectKeyBatch(hashes, [0], "model")
+    reservations = l1.reserve_write(batch, 1, [False] * n, layout=object())
+    writers = [handle for _, handle in reservations]
+    l1.finish_write(batch, writers)
+    positions = [*reversed(range(n)), 42, 0, 42]
+    selected = batch.select(positions)
+    assert l1.lookup_prefix(selected, 0) == len(positions)
+    leases = l1.read_locked_leases(selected)
+    assert [lease.offset for lease in leases] == [writers[i].offset for i in positions]
+    l1.finish_read_arrays(selected[:1], 1)
+    assert l1.read_locked_leases(selected[::-1]) is None
+    l1.finish_read_arrays(selected[1:], 1)
+    assert l1.prefetch_locked_bytes() == 0
+
+
+def test_recency_slots_reused_after_growth_do_not_revive_removed_keys() -> None:
+    n = 512
+    l1 = native.RustDramL1(n * 8, alignment=8, external=True, eviction="rust")
+    hashes = [i.to_bytes(32, "little") for i in range(n)]
+    original = native.ObjectKeyBatch(hashes, [0], "m", cache_salt="original")
+    replacement = native.ObjectKeyBatch(hashes, [0], "m", cache_salt="replacement")
+    for keys in (original, replacement):
+        reservations = l1.reserve_write(keys, 1, [False] * n, layout=object())
+        assert all(handle is not None for _, handle in reservations)
+        l1.finish_write(keys, [handle for _, handle in reservations])
+        del reservations
+        if keys is replacement:
+            l1.touch_policy_keys(original)
+        l1.touch_policy_keys(keys[::2])
+        removed = [key for key, _, _ in l1.evict_lru(1.0)]
+        assert removed == list(keys[1::2][::-1]) + list(keys[::2][::-1])
+
+
+def test_resident_eviction_skips_active_prefix_and_reuses_slots() -> None:
+    l1 = native.RustDramL1(256, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
+    for _ in range(3):
+        result = l1.reserve_write(batch, 8, [False] * 3, layout=object())
+        assert (
+            l1.finish_write(batch, [h for _, h in result])
+            == [L1Error.SUCCESS.value] * 3
+        )
+        assert l1.reserve_read(batch[2:])[0][0] == L1Error.SUCCESS.value
+        victims = l1.evict_lru(1.0)
+        assert [key.chunk_hash for key, _, _ in victims] == [b"b", b"a"]
+        assert l1.residents(batch) == [None, None, 8]
+        l1.finish_read_by_key(batch[2:], 1)
+        assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)] == [b"c"]
+
+
+def test_unobserved_eviction_respects_quota_and_locked_rows() -> None:
+    l1 = native.RustDramL1(256, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
+    result = l1.reserve_write(batch, 8, [False] * 3, layout=object())
+    l1.finish_write(batch, [h for _, h in result])
+    l1.reserve_read(batch[2:])
+    assert l1.evict_lru(0.5, report=False) == []
+    assert l1.residents(batch) == [8, None, 8]
+    assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)] == [b"a"]
