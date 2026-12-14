@@ -10,6 +10,7 @@
 //! stays valid and unchanged while the GIL is released; a writable buffer such
 //! as `bytearray` could be resized by another thread during the call.
 
+mod arena;
 pub mod index;
 pub mod probe;
 
@@ -174,6 +175,7 @@ impl L1Index {
 #[pymodule]
 fn lmcache_l1_index_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<L1Index>()?;
+    m.add_class::<arena::_Arena>()?;
     m.add_function(wrap_pyfunction!(probe::ttl_lock_probe, m)?)?;
     Ok(())
 }
