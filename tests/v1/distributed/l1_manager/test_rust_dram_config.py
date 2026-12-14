@@ -535,3 +535,44 @@ def test_transfer_regions_preserve_holes_and_current_lengths(
     obj.set_used_size(2)
     assert writers.host_regions() == [(obj.data_ptr, 0, 2), None]
     l1.finish_write_batch(batch, writers, "store", False, None)
+
+
+def test_read_leases_materialize_once_and_keep_independent_state(
+    l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # First Party
+    from lmcache.v1.distributed.l1_manager import rust_dram
+    from lmcache.v1.memory_management import TensorMemoryObj
+
+    key = ObjectKey(b"read", "model", 0)
+    l1.reserve_write([key], [False], _LAYOUT)
+    l1.finish_write([key])
+    created = 0
+    original = rust_dram._RustLeasedMemoryObj
+
+    def materialize(*args: object, **kwargs: object) -> TensorMemoryObj:
+        nonlocal created
+        created += 1
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(rust_dram, "_RustLeasedMemoryObj", materialize)
+    first = l1.reserve_read([key])[key][1]
+    second = l1.unsafe_read([key])[key][1]
+    assert isinstance(first, TensorMemoryObj) and isinstance(second, TensorMemoryObj)
+    assert first is not second and first.data_ptr == second.data_ptr
+    assert first.get_size() == second.shm_byte_length == 8
+    assert created == 0
+    assert first.pin() and first.is_pinned
+    first.ref_count_up()
+    first.invalidate()
+    assert created == 1
+    assert second.is_valid() and not second.is_pinned and second.get_ref_count() == 1
+    assert created == 2
+    assert first.unpin()
+    first.ref_count_down()
+    l1.finish_read([key])
+    l1.delete([key])
+    del first
+    assert l1.get_memory_usage()[0] == 4096
+    del second
+    assert l1.get_memory_usage()[0] == 0

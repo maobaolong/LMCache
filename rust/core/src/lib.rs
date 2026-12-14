@@ -6,6 +6,7 @@ mod dram_l1;
 mod eviction;
 mod object_key_batch;
 mod object_key_identity;
+mod read_lease;
 mod storage_planner;
 
 use controller_loop::ControllerPoller;
@@ -21,6 +22,7 @@ fn _rust_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ObjectKeyIdentity>()?;
     module.add_class::<ObjectKeyBatch>()?;
     module.add_class::<MemoryHandle>()?;
+    module.add_class::<read_lease::ReadLease>()?;
     module.add_function(wrap_pyfunction!(dram_l1::_host_regions, module)?)?;
     module.add_class::<NativeReadDeadline>()?;
     module.add_class::<RustDramL1>()?;

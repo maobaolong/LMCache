@@ -213,12 +213,12 @@ pub(super) fn _host_regions(
 #[pymethods]
 impl MemoryHandle {
     #[getter]
-    fn offset(&self) -> usize {
+    pub(super) fn offset(&self) -> usize {
         self.block.offset
     }
 
     #[getter]
-    fn extent(&self) -> usize {
+    pub(super) fn extent(&self) -> usize {
         self.block.extent
     }
 
@@ -231,7 +231,7 @@ impl MemoryHandle {
     }
 
     #[getter]
-    fn used_size(&self) -> usize {
+    pub(super) fn used_size(&self) -> usize {
         self.block.used_size.load(Ordering::Relaxed)
     }
 

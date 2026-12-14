@@ -101,10 +101,15 @@ def _policy_key(
 class _PinnedPool:
     """Keep the pinned allocation registered while any buffer view exists."""
 
-    def __init__(self, allocator: MixedMemoryAllocator) -> None:
+    def __init__(self, allocator: MixedMemoryAllocator, owner: int) -> None:
+        self.owner = owner
         self.allocator = allocator
         self.ptr = self.allocator.buffer.data_ptr()
         self.view_lock = RLock()
+
+    def read_view(self, handle: "MemoryHandle") -> "_RustLeasedMemoryObj":
+        """Build the compatibility view on the first rich lease access."""
+        return _RustLeasedMemoryObj(self, handle, self.owner)
 
     def __del__(self) -> None:
         self.allocator.close()
@@ -261,7 +266,11 @@ class RustDramL1Manager(
         # The extension is optional on the default Python path.
         try:
             # First Party
-            from lmcache.v1.distributed._rust_core import ObjectKeyBatch, RustDramL1
+            from lmcache.v1.distributed._rust_core import (
+                ObjectKeyBatch,
+                ReadLease,
+                RustDramL1,
+            )
         except ImportError as exc:
             raise RuntimeError(
                 "Rust DRAM requires an LMCache build with LMCACHE_BUILD_RUST_CORE=1"
@@ -271,6 +280,10 @@ class RustDramL1Manager(
         size, alignment = memory.size_in_bytes, memory.align_bytes
         self._config = config
         self._l1_manager_id = next_l1_manager_id()
+        # The native lease implements the TensorMemoryObj contract, delegating
+        # tensor operations to a per-lease view on first access.
+        TensorMemoryObj.register(ReadLease)
+        self._read_lease = ReadLease
         self._batch_type = ObjectKeyBatch
         self._batch_lock = Lock()
         self._batches: OrderedDict[
@@ -286,7 +299,7 @@ class RustDramL1Manager(
             eviction=config.eviction_implementation,
         )
         self._pool: _PinnedPool | None = _PinnedPool(
-            MixedMemoryAllocator(size, align_bytes=alignment)
+            MixedMemoryAllocator(size, align_bytes=alignment), self._l1_manager_id
         )
         self._lock = RLock()
         self._listeners: list[L1ManagerListener] = []
@@ -414,13 +427,12 @@ class RustDramL1Manager(
         pool = self._pool
         if pool is None:
             return dict.fromkeys(keys, (L1Error.KEY_NOT_EXIST, None))
-        owner = self._l1_manager_id
+        wrap = self._read_lease
+        base = pool.ptr
         return {
             key: (
                 _ERRORS[code],
-                _RustLeasedMemoryObj(pool, handle, owner)
-                if handle is not None
-                else None,
+                wrap(handle, pool, base) if handle is not None else None,
             )
             for key, code, handle in zip(keys, codes, handles, strict=True)
         }
@@ -592,8 +604,7 @@ class RustDramL1Manager(
         leases = self._core.read_locked_leases(self._batch(keys))
         if leases is None:
             return None
-        owner = self._l1_manager_id
-        return [_RustLeasedMemoryObj(pool, handle, owner) for handle in leases]
+        return [self._read_lease(handle, pool, pool.ptr) for handle in leases]
 
     @l1_mgr_synchronized
     def finish_read(
