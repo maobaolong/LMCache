@@ -118,3 +118,16 @@ def test_batch_with_no_hashes_or_ranks_is_empty(
     assert list(batch[::-1]) == []
     with pytest.raises(IndexError):
         batch[0]
+
+
+def test_packed_views_retain_only_complete_immutable_buffers() -> None:
+    payload = bytes(range(128))
+    full = native.ObjectKeyBatch.from_packed(
+        payload, 32, 0, 4, [0, 2**90], "model", 0, "", {}
+    )
+    view = full[::-1].select([0, 3, 0])
+    part = native.ObjectKeyBatch.from_packed(payload, 32, 1, 3, [0], "model", 0, "", {})
+    expected = [(payload[96:], 2**90), (payload[64:96], 0), (payload[96:], 2**90)]
+    del payload, full
+    assert [(k.chunk_hash, k.kv_rank) for k in view] == expected
+    assert [k.chunk_hash for k in part] == [bytes(range(32, 64)), bytes(range(64, 96))]
