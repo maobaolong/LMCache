@@ -900,6 +900,24 @@ class _NativeManager(L1ManagerInterface):
             raise RuntimeError("Rust DRAM pool is closed")
         if len(keys) != len(is_temporary):
             raise ValueError("One temporary flag is required per key")
+        size = sum(
+            shape.numel() * dtype.itemsize
+            for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
+        )
+        pending = self._pending
+        if (
+            pending is not None
+            and not tag
+            and not allow_resident
+            and not self._listeners
+            and not self._event_bus.enabled
+            and len(keys) == len(pending.keys)
+            and all(map(is_, pending.keys, keys))
+            and self._core._all_default_busy(pending.batch, size)
+        ):
+            return dict.fromkeys(keys, (L1Error.KEY_NOT_WRITABLE, None))
+        # An expired retry may need the last block held by this plan.
+        del pending
         self._expand_pending()
         ordinary = (
             not tag
@@ -917,10 +935,6 @@ class _NativeManager(L1ManagerInterface):
             temporary = dict(zip(keys, is_temporary, strict=True))
             keys = list(temporary)
             flags = list(temporary.values())
-        size = sum(
-            shape.numel() * dtype.itemsize
-            for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
-        )
         if not keys:
             return {}
         layout = MemoryLayoutDesc(list(layout_desc.shapes), list(layout_desc.dtypes))
@@ -1124,8 +1138,8 @@ class _NativeManager(L1ManagerInterface):
             and len(keys) == len(pending.keys)
             and all(map(is_, pending.keys, keys))
         ):
-            # No other writer existed at reservation and any competing reserve
-            # expands this plan first. Still require exact grant/TTL validation.
+            # No other writer existed at reservation and competing mutations
+            # expand this plan first. Still require exact grant/TTL validation.
             codes = self._core._finish_default(
                 pending.batch,
                 pending.grants,
