@@ -233,3 +233,22 @@ def test_expired_native_release_cannot_consume_renewed_reads() -> None:
     assert l1.read_locked_leases(keys, second) is not None
     l1.finish_read_arrays(keys, 1, second)
     assert l1.read_locked_leases(keys, second) is None
+
+
+def test_ordered_read_leases_across_shards_and_duplicate_positions() -> None:
+    n = 256
+    l1 = native.RustDramL1(n * 8, alignment=8, external=True, eviction="rust")
+    hashes = [i.to_bytes(32, "little") for i in range(n)]
+    batch = native.ObjectKeyBatch(hashes, [0], "model")
+    reservations = l1.reserve_write(batch, 1, [False] * n, layout=object())
+    writers = [handle for _, handle in reservations]
+    l1.finish_write(batch, writers)
+    positions = [*reversed(range(n)), 42, 0, 42]
+    selected = batch.select(positions)
+    assert l1.lookup_prefix(selected, 0) == len(positions)
+    leases = l1.read_locked_leases(selected)
+    assert [lease.offset for lease in leases] == [writers[i].offset for i in positions]
+    l1.finish_read_arrays(selected[:1], 1)
+    assert l1.read_locked_leases(selected[::-1]) is None
+    l1.finish_read_arrays(selected[1:], 1)
+    assert l1.prefetch_locked_bytes() == 0
