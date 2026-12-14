@@ -143,12 +143,6 @@ pub(super) struct MemoryHandle {
     access: Access,
 }
 
-impl MemoryHandle {
-    pub(super) fn same_storage(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.block, &other.block)
-    }
-}
-
 #[pymethods]
 impl MemoryHandle {
     #[getter]
@@ -1125,12 +1119,19 @@ impl RustDramL1 {
         }
         // Snapshot input before releasing the GIL for the native transaction.
         let captured = keys.get_slice(0, keys.len());
-        let outcomes = self.read_outcomes(py, batch, read_locks.map(|n| n.clamp(1, 128)));
-        if let Some(frame) = cached {
-            if let Some(rows) = frame.get().checkout(&captured, &outcomes)? {
-                return Ok((rows, Some(frame)));
+        let count = read_locks.map(|n| n.clamp(1, 128));
+        let outcomes = if let Some(frame) = cached {
+            if let Some(rows) = frame.get().checkout(&captured)? {
+                match self.read_transaction(py, batch, count, Some(frame.get())) {
+                    Some(outcomes) => outcomes,
+                    None => return Ok((rows, Some(frame))),
+                }
+            } else {
+                self.read_outcomes(py, batch, count)
             }
-        }
+        } else {
+            self.read_outcomes(py, batch, count)
+        };
         let rows = crate::read_view::assemble(&captured, outcomes, errors, make_view, pool, owner)?;
         if hot {
             if let Some(frame) = crate::read_view::ReadFrame::capture(&rows, captured.len()) {
@@ -1598,26 +1599,63 @@ impl RustDramL1 {
         batch: &ObjectKeyBatch,
         count: Option<usize>,
     ) -> Vec<Outcome> {
+        self.read_transaction(py, batch, count, None)
+            .unwrap_or_default()
+    }
+
+    /// Recheck every key against the native registry on every call. Until
+    /// the first miss or replaced block, the private frame already owns each
+    /// exact lease. If one differs, rebuild the preceding successful prefix
+    /// without locking it twice, then collect the rest of this transaction.
+    fn read_transaction(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        count: Option<usize>,
+        frame: Option<&crate::read_view::ReadFrame>,
+    ) -> Option<Vec<Outcome>> {
         py.detach(|| {
             let mut state = self.state.write().unwrap();
             let now = Instant::now();
-            batch
-                .keys()
-                .map(|key| {
-                    let Some(entry) = state.resident.get_mut(&key) else {
-                        return outcome(Code::Missing);
-                    };
-                    if let Some(count) = count {
-                        entry.lock_read(now, self.read_ttl, count);
-                    } else if !entry.is_locked(now) {
-                        return outcome(Code::NotReadable);
+            let mut output = frame.is_none().then(|| Vec::with_capacity(batch.len()));
+            for (pos, key) in batch.keys().enumerate() {
+                let result = match state.resident.get_mut(&key) {
+                    None => outcome(Code::Missing),
+                    Some(entry) if count.is_none() && !entry.is_locked(now) => {
+                        outcome(Code::NotReadable)
                     }
-                    (
-                        Code::Success as u32,
-                        Some(entry.read_handle(count.unwrap_or(0))),
-                    )
-                })
-                .collect()
+                    Some(entry) => {
+                        if let Some(n) = count {
+                            entry.lock_read(now, self.read_ttl, n);
+                        }
+                        if output.is_none()
+                            && frame.is_some_and(|cached| {
+                                Arc::ptr_eq(&entry.block, &cached.handle(pos).block)
+                            })
+                        {
+                            continue;
+                        }
+                        (
+                            Code::Success as u32,
+                            Some(entry.read_handle(count.unwrap_or(0))),
+                        )
+                    }
+                };
+                output
+                    .get_or_insert_with(|| {
+                        let mut rows = Vec::with_capacity(batch.len());
+                        if let Some(cached) = frame {
+                            rows.extend(
+                                (0..pos).map(|p| {
+                                    (Code::Success as u32, Some(cached.handle(p).clone()))
+                                }),
+                            );
+                        }
+                        rows
+                    })
+                    .push(result);
+            }
+            output
         })
     }
 

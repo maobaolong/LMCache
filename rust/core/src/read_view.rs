@@ -85,26 +85,24 @@ impl ReadFrame {
         })
     }
 
+    pub(super) fn handle(&self, pos: usize) -> &MemoryHandle {
+        &self.items[pos].2.get().handle
+    }
+
     pub(super) fn checkout<'py>(
         &self,
         keys: &Bound<'py, PyList>,
-        outcomes: &[(u32, Option<MemoryHandle>)],
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
         let py = keys.py();
-        if self.items.len() != outcomes.len() {
+        if self.items.len() != keys.len() {
             return Ok(None);
         }
-        for (((key, row, item), requested), (_, handle)) in
-            self.items.iter().zip(keys.iter()).zip(outcomes)
-        {
-            let Some(handle) = handle else {
-                return Ok(None);
-            };
+        for ((key, row, item), requested) in self.items.iter().zip(keys.iter()) {
             if !key.is(&requested) || row.get_refcnt(py) != 2 || item.get_refcnt(py) != 2 {
                 return Ok(None);
             }
             let view = item.get();
-            if view.materialized.get(py).is_some() || !view.handle.same_storage(handle) {
+            if view.materialized.get(py).is_some() {
                 return Ok(None);
             }
         }
