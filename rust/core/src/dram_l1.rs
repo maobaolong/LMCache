@@ -1389,6 +1389,30 @@ impl RustDramL1 {
             }
             let now = Instant::now();
             let target = count.unwrap_or_else(|| ((policy.len() as f64 * ratio) as usize).max(1));
+            if state.staging.is_empty() {
+                drop(policy_guard);
+                let index = &mut *state;
+                let policy = index.eviction.get_mut().unwrap().as_mut().unwrap();
+                return policy
+                    .take_oldest(target, |key| {
+                        index
+                            .resident
+                            .remove_unlocked(key, now, false)
+                            .ok()
+                            .flatten()
+                    })
+                    .into_iter()
+                    .map(|(key, entry)| {
+                        let mut identity = ObjectKeyIdentity::from_data(key);
+                        identity.source = entry.source;
+                        (
+                            identity,
+                            true,
+                            Some(entry.block.used_size.load(Ordering::Relaxed)),
+                        )
+                    })
+                    .collect();
+            }
             let candidates: Vec<_> = policy
                 .oldest()
                 .filter(|&key| state.is_evictable(key, now))

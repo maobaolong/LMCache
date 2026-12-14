@@ -97,6 +97,30 @@ impl EvictionState {
         self.queued
     }
 
+    /// Non-queued LRU can walk the list while retiring victims. The caller
+    /// holds the index exclusively and checks the resident lock on removal.
+    pub(super) fn take_oldest<T>(
+        &mut self,
+        count: usize,
+        mut retire: impl FnMut(ObjectKeyRef<'_>) -> Option<T>,
+    ) -> Vec<(ObjectKeyData, T)> {
+        debug_assert!(!self.queued);
+        let mut result = Vec::with_capacity(count.min(self.positions.len()));
+        let mut next = self.first;
+        while result.len() < count {
+            let Some(pos) = next else { break };
+            let row = self.entries[pos].as_ref().unwrap();
+            next = row.next;
+            if let Some(removed) = retire(row.key.as_key()) {
+                let row = self.unlink(pos);
+                self.available.push(pos);
+                self.positions.remove(&row.key);
+                result.push((row.key, removed));
+            }
+        }
+        result
+    }
+
     pub(super) fn remove(&mut self, key: ObjectKeyRef<'_>) {
         if let Some(position) = self.positions.remove(&key) {
             let entry = self.unlink(position);
