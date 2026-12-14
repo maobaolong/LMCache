@@ -459,44 +459,46 @@ class _NativeManager(L1ManagerInterface):
                     self._batches.move_to_end(token)
                     return batch
         width = getattr(self, "_hash_len", None)
-        if width and any(len(item.chunk_hash) != width for item in identities):
-            raise ValueError(f"Expected {width}-byte chunk hashes")
-        if identities and self._can_pack(identities):
+        chunks = self._shared_hashes(identities, width) if identities else None
+        if chunks is not None:
             first = identities[0]
             batch = self._batch_type(
-                [identity.chunk_hash for identity in identities],
+                chunks,
                 [first.kv_rank],
                 first.model_name,
                 first.object_group_id,
                 first.cache_salt,
                 first.tags,
             )
-            if len(identities) <= 2048 and all(
-                type(item.chunk_hash) is bytes for item in identities
-            ):
+            if len(identities) <= 2048:
                 with self._batch_lock:
                     self._batches[token] = (identities, batch)
                     self._batches.move_to_end(token)
                     if len(self._batches) > 32:
                         self._batches.popitem(last=False)
             return batch
+        if width and any(len(item.chunk_hash) != width for item in identities):
+            raise ValueError(f"Expected {width}-byte chunk hashes")
         return self._batch_type.from_identities(identities)
 
     @staticmethod
-    def _can_pack(identities: list[ObjectKeyIdentity]) -> bool:
+    def _shared_hashes(
+        identities: list[ObjectKeyIdentity], width: int | None
+    ) -> list[bytes] | None:
         """Recognize rows whose keys share one validated identity context."""
         first = identities[0]
         tags = first.tags
         if type(first) is not ObjectKeyIdentity or type(tags) is not FrozenDict:
-            return False
+            return None
         if any(type(k) is not str or type(v) is not str for k, v in tags.items()):
-            return False
+            return None
         model, rank, group, salt = (
             first.model_name,
             first.kv_rank,
             first.object_group_id,
             first.cache_salt,
         )
+        chunks = []
         for identity in identities:
             if (
                 type(identity) is not ObjectKeyIdentity
@@ -505,12 +507,18 @@ class _NativeManager(L1ManagerInterface):
                 or identity.object_group_id is not group
                 or identity.cache_salt is not salt
             ):
-                return False
+                return None
+            chunk = identity.chunk_hash
+            if type(chunk) is not bytes:
+                return None
+            if width and len(chunk) != width:
+                raise ValueError(f"Expected {width}-byte chunk hashes")
+            chunks.append(chunk)
             other_tags = identity.tags
             if other_tags is tags:
                 continue
             if type(other_tags) is not FrozenDict:
-                return False
+                return None
             # Compare only plain strings so user-defined equality cannot
             # collapse distinct serialized tag values into one context.
             if tags or other_tags:
@@ -521,8 +529,8 @@ class _NativeManager(L1ManagerInterface):
                     )
                     or tags != other_tags
                 ):
-                    return False
-        return True
+                    return None
+        return chunks
 
     def _memory_obj(self, handle: "MemoryHandle") -> _RustLeasedMemoryObj:
         if self._pool is None:
