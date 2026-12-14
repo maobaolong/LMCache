@@ -3,7 +3,7 @@
 
 # Standard
 from collections import OrderedDict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from functools import cached_property, lru_cache
 from operator import is_
 from threading import Lock, RLock
@@ -18,6 +18,7 @@ import torch
 
 # First Party
 from lmcache import device_ops
+from lmcache.v1.common.memory_management import HostMemoryBatch
 from lmcache.v1.distributed.api import (
     L1BackendType,
     MemoryLayoutDesc,
@@ -199,7 +200,7 @@ class _RustLeasedMemoryObj(TensorMemoryObj):
         return self.handle.extent
 
 
-class RustTransferBatch(Sequence[MemoryObj | None]):
+class RustTransferBatch(HostMemoryBatch):
     """Hold the pool and generation handles across a packed request's transfer."""
 
     def __init__(
