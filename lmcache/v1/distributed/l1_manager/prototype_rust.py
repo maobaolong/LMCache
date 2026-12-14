@@ -315,6 +315,9 @@ class _NativeManager(L1ManagerInterface):
     """
 
     _has_quarantine_gauge = False
+    # Only the prototype count API returns full keys. The production LRU
+    # can use native identities without retaining Python references.
+    _return_victims = False
 
     def __init__(self, config: L1ManagerConfig) -> None:
         memory = config.memory_config
@@ -1079,7 +1082,9 @@ class _NativeManager(L1ManagerInterface):
             # No other writer existed at reservation and any competing reserve
             # expands this plan first. Still require exact grant/TTL validation.
             codes = self._core._finish_default(
-                pending.batch, pending.grants, [key.identity for key in pending.keys]
+                pending.batch,
+                pending.grants,
+                [key.identity for key in pending.keys] if self._return_victims else [],
             )
             if codes.count(_SUCCESS) == len(codes):
                 self._pending = None
@@ -1220,6 +1225,15 @@ class _NativeManager(L1ManagerInterface):
     @l1_mgr_synchronized
     def evict_lru(self, ratio: float) -> None:
         """Run native LRU and notify existing L1 observers of its deletions."""
+        if (
+            self._pending is None
+            and not self._staging
+            and not self._listeners
+            and not self._event_bus.has_subscribers(EventType.L1_KEYS_EVICTED)
+        ):
+            if self._core._evict_unobserved(ratio):
+                self._reads.clear()
+            return
         self._report_policy_evictions(self._core.evict_lru(ratio))
 
     def _report_policy_evictions(
@@ -1332,6 +1346,8 @@ class _NativeManager(L1ManagerInterface):
 
 class PrototypeRustL1Manager(_NativeManager):
     """Keep the #53 constructor and count-based eviction over the production core."""
+
+    _return_victims = True
 
     def __init__(
         self, memory_config: L1MemoryManagerConfig, *, hash_len: int = 32
