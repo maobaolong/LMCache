@@ -9,6 +9,8 @@ from operator import is_
 from threading import Lock, RLock
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, cast, overload
 import ctypes
+import sys
+import sysconfig
 import time
 
 # Third Party
@@ -66,6 +68,10 @@ if TYPE_CHECKING:
 
 _ERRORS = {error.value: error for error in L1Error}
 _SUCCESS = L1Error.SUCCESS.value
+# Free-threaded builds do not use reference counts for exclusivity.
+_RECYCLE = sys.implementation.name == "cpython" and not sysconfig.get_config_var(
+    "Py_GIL_DISABLED"
+)
 
 
 @lru_cache(maxsize=128)
@@ -257,6 +263,16 @@ class RustTransferBatch(Sequence[MemoryObj | None]):
         return self._objects.values()
 
 
+class _ReadPlan:
+    """Bounded output storage for hot, identical request batches."""
+
+    def __init__(self, keys: list[ObjectKey], batch: "ObjectKeyBatch") -> None:
+        self.keys = keys.copy()
+        self.batch = batch
+        self.success = dict.fromkeys(keys, L1Error.SUCCESS)
+        self.rows: dict[ObjectKey, L1OperationResult] | None = None
+
+
 class _PendingWrite(NamedTuple):
     keys: list[ObjectKey]
     batch: "ObjectKeyBatch"
@@ -331,6 +347,8 @@ class _NativeManager(L1ManagerInterface):
         self._l1_manager_id = next_l1_manager_id()
         self._batch_type = ObjectKeyBatch
         self._batch_lock = Lock()
+        self._recent: OrderedDict[ObjectKeyBatch, None] = OrderedDict()
+        self._reads: OrderedDict[int, _ReadPlan] = OrderedDict()
         self._batches: OrderedDict[
             int, tuple[list[ObjectKeyIdentity], ObjectKeyBatch]
         ] = OrderedDict()
@@ -645,6 +663,8 @@ class _NativeManager(L1ManagerInterface):
             return
         codes, removed = self._core.finish_read_arrays(batch, 1, native_deadline)
         with self._lock:
+            if removed:
+                self._reads.clear()
             method, event = "on_l1_keys_read_finished", EventType.L1_READ_FINISHED
             if self._event_bus.has_subscribers(event) or any(
                 getattr(listener, "wants_key_batch", lambda _: True)(method)
@@ -669,13 +689,38 @@ class _NativeManager(L1ManagerInterface):
                     {_policy_key(batch[pos]): size for pos, size in removed}
                 )
 
+    def _read_plan(self, keys: list[ObjectKey]) -> _ReadPlan | None:
+        if self._reads and keys:
+            token = id(keys[0])
+            plan = self._reads.get(token)
+            if (
+                plan is not None
+                and len(plan.keys) == len(keys)
+                and all(map(is_, keys, plan.keys))
+            ):
+                self._reads.move_to_end(token)
+                return plan
+        return None
+
     def _read(
         self, keys: list[ObjectKey], count: int | None
     ) -> dict[ObjectKey, L1OperationResult]:
-        batch = self._batch(keys)
+        plan = self._read_plan(keys)
+        batch = plan.batch if plan is not None else self._batch(keys)
         if self._pool is None:
             return dict.fromkeys(keys, (L1Error.KEY_NOT_EXIST, None))
-        return self._core._read_dict(
+        if plan is None and _RECYCLE and count is not None and 0 < len(keys) <= 2048:
+            if batch in self._recent:
+                if all(type(k) is ObjectKey and not k.extra_attributes for k in keys):
+                    plan = _ReadPlan(keys, batch)
+                    self._reads[id(keys[0])] = plan
+                    if len(self._reads) > 32:
+                        self._reads.popitem(last=False)
+            else:
+                self._recent[batch] = None
+                if len(self._recent) > 32:
+                    self._recent.popitem(last=False)
+        rows = self._core._read_dict(
             keys,
             batch,
             _ERRORS,
@@ -683,7 +728,12 @@ class _NativeManager(L1ManagerInterface):
             self._pool,
             self._l1_manager_id,
             count,
+            plan.rows if plan is not None else None,
         )
+        if plan is not None:
+            plan.rows = rows
+            return rows.copy()
+        return rows
 
     @l1_mgr_synchronized
     def reserve_read(
@@ -716,14 +766,22 @@ class _NativeManager(L1ManagerInterface):
     def finish_read(
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1Error]:
+        plan = self._read_plan(keys)
         codes, removed = self._core.finish_read_arrays(
-            self._batch(keys), validate_read_locks(read_locks)
+            plan.batch if plan is not None else self._batch(keys),
+            validate_read_locks(read_locks),
         )
+        if removed:
+            self._reads.clear()
         # The status can be uniform even if a temporary was deleted. Always
         # use the current input keys and process the removal notifications.
         complete = codes.count(_SUCCESS) == len(codes)
         if complete:
-            results = dict.fromkeys(keys, L1Error.SUCCESS)
+            results = (
+                plan.success.copy()
+                if plan is not None
+                else dict.fromkeys(keys, L1Error.SUCCESS)
+            )
         else:
             results = dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
         if self._listeners or self._event_bus.enabled:
@@ -1081,6 +1139,7 @@ class _NativeManager(L1ManagerInterface):
     def _delete(
         self, keys: list[ObjectKey], *, force: bool, clear: bool
     ) -> dict[ObjectKey, L1Error]:
+        self._reads.clear()
         self._expand_pending()
         batch = self._batch(keys)
         before = self._core.residents(batch)
@@ -1136,6 +1195,8 @@ class _NativeManager(L1ManagerInterface):
     def _report_policy_evictions(
         self, evicted: list[tuple[ObjectKeyIdentity, bool, int | None]]
     ) -> None:
+        if evicted:
+            self._reads.clear()
         self._expand_pending()
         if (
             not self._staging
@@ -1157,7 +1218,10 @@ class _NativeManager(L1ManagerInterface):
     @l1_mgr_synchronized
     def touch_keys(self, keys: list[ObjectKey]) -> None:
         if self.eviction_implementation != "python":
-            self._core.touch_policy_keys(self._batch(keys))
+            plan = self._read_plan(keys)
+            self._core.touch_policy_keys(
+                plan.batch if plan is not None else self._batch(keys)
+            )
         self._notify("on_l1_keys_accessed", EventType.L1_KEYS_ACCESSED, keys)
 
     @l1_mgr_synchronized
@@ -1227,6 +1291,8 @@ class _NativeManager(L1ManagerInterface):
             with self._batch_lock:
                 self._batches.clear()
             self._pending = None
+            self._reads.clear()
+            self._recent.clear()
             self._staging.clear()
             self._quarantine.clear()
             self._pool = None
