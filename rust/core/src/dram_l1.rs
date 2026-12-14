@@ -561,7 +561,9 @@ impl ResidentIndex {
             return Err(Code::Locked);
         }
         let size = row.remove().block.used_size.load(Ordering::Relaxed);
-        shard.prefetched.remove(&key);
+        if !shard.prefetched.is_empty() {
+            shard.prefetched.remove(&key);
+        }
         Ok(Some(size))
     }
 
@@ -1403,7 +1405,8 @@ impl RustDramL1 {
     }
 
     /// Select and discard LRU candidates under the same native index lock.
-    fn evict_lru(&self, py: Python<'_>, ratio: f64) -> Vec<PolicyRelease> {
+    #[pyo3(signature = (ratio, *, report=true))]
+    fn evict_lru(&self, py: Python<'_>, ratio: f64, report: bool) -> Vec<PolicyRelease> {
         py.detach(|| {
             let mut state = self.state.write().unwrap();
             let Index {
@@ -1426,7 +1429,7 @@ impl RustDramL1 {
             let now = Instant::now();
             let target = ((policy.len() as f64 * ratio) as usize).max(1);
             if staging.is_empty() {
-                return policy.evict_residents(target, |key| {
+                return policy.evict_residents(target, report, |key| {
                     resident.remove_unlocked(key, now, false).ok().flatten()
                 });
             }

@@ -287,3 +287,14 @@ def test_resident_eviction_skips_active_prefix_and_reuses_slots() -> None:
         assert l1.residents(batch) == [None, None, 8]
         l1.finish_read_by_key(batch[2:], 1)
         assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)] == [b"c"]
+
+
+def test_unobserved_eviction_respects_quota_and_locked_rows() -> None:
+    l1 = native.RustDramL1(256, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
+    result = l1.reserve_write(batch, 8, [False] * 3, layout=object())
+    l1.finish_write(batch, [h for _, h in result])
+    l1.reserve_read(batch[2:])
+    assert l1.evict_lru(0.5, report=False) == []
+    assert l1.residents(batch) == [8, None, 8]
+    assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)] == [b"a"]

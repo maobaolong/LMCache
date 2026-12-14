@@ -73,10 +73,12 @@ impl EvictionState {
     pub(super) fn evict_residents(
         &mut self,
         target: usize,
+        report: bool,
         mut remove: impl FnMut(ObjectKeyRef<'_>) -> Option<usize>,
     ) -> Vec<PolicyRelease> {
         debug_assert!(!self.queued);
         let mut victims = Vec::new();
+        let mut removed = 0;
         let mut cursor = self.first;
         while let Some(position) = cursor {
             let entry = self.entries[position].as_ref().unwrap();
@@ -90,8 +92,11 @@ impl EvictionState {
                 .remove();
             let entry = self.unlink(position);
             self.available.push(position);
-            victims.push((ObjectKeyIdentity::from_data(entry.key), true, Some(size)));
-            if victims.len() == target {
+            if report {
+                victims.push((ObjectKeyIdentity::from_data(entry.key), true, Some(size)));
+            }
+            removed += 1;
+            if removed == target {
                 break;
             }
         }

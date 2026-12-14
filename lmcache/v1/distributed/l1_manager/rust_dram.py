@@ -1034,6 +1034,9 @@ class RustDramL1Manager(
     @l1_mgr_synchronized
     def evict_lru(self, ratio: float) -> None:
         """Run native LRU and notify existing L1 observers of its deletions."""
+        if not self._staging and not self._listeners and not self._event_bus.enabled:
+            self._core.evict_lru(ratio, report=False)
+            return
         self._report_policy_evictions(self._core.evict_lru(ratio))
 
     def _report_policy_evictions(
