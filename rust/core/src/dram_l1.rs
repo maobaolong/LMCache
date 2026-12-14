@@ -141,6 +141,12 @@ pub(super) struct MemoryHandle {
     access: Access,
 }
 
+impl MemoryHandle {
+    pub(super) fn same_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.block, &other.block)
+    }
+}
+
 #[pymethods]
 impl MemoryHandle {
     #[getter]
@@ -935,7 +941,7 @@ impl RustDramL1 {
 
     /// Produce a real dictionary without first allocating Python handle and status lists.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(keys,batch,errors,make_view,pool,owner,read_locks=None))]
+    #[pyo3(signature=(keys,batch,errors,make_view,pool,owner,read_locks=None,cached=None))]
     fn _read_dict<'py>(
         &self,
         py: Python<'py>,
@@ -946,6 +952,7 @@ impl RustDramL1 {
         pool: Py<PyAny>,
         owner: usize,
         read_locks: Option<usize>,
+        cached: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if keys.len() != batch.len() {
             return Err(PyValueError::new_err("one key per lease required"));
@@ -953,6 +960,11 @@ impl RustDramL1 {
         // Snapshot input before releasing the GIL for the native transaction.
         let captured = keys.get_slice(0, keys.len());
         let outcomes = self.read_outcomes(py, batch, read_locks.map(|n| n.clamp(1, 128)));
+        if let Some(frame) = cached {
+            if crate::read_view::reusable(frame, &captured, &outcomes) {
+                return Ok(frame.clone());
+            }
+        }
         crate::read_view::assemble(&captured, outcomes, errors, make_view, pool, owner)
     }
 

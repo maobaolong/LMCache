@@ -306,3 +306,37 @@ def test_individual_lease_does_not_retain_other_slots(mgr):
     mgr.close()
     assert second.get_size() == 64
     assert second.raw_tensor.numel() == 64
+
+
+def test_hot_reads_keep_escaped_rows_and_objects_independent(mgr):
+    commit(mgr, [A, B])
+    for _ in range(3):
+        mgr.reserve_read([A, B])
+        mgr.finish_read([A, B])
+    result = mgr.reserve_read([A, B])
+    old_row = result.pop(A)
+    old_view = result.pop(B)[1]
+    following = mgr.unsafe_read([A, B])
+    assert following[A] is not old_row
+    assert following[B][1] is not old_view
+    old_view.invalidate()
+    assert following[B][1].is_valid()
+    mgr.finish_read([A, B]).clear()
+    assert mgr.unsafe_read([A, B])[A][0] is E.KEY_NOT_READABLE
+    alias = ObjectKey(identity=A.identity, extra_attributes={"caller": "other"})
+    assert next(iter(mgr.reserve_read([alias, B]))) is alias
+    assert mgr.finish_read([alias, B]) == {A: E.SUCCESS, B: E.SUCCESS}
+    del following, old_row, old_view
+    assert len(mgr.evict(2)) == 2
+    assert mgr.get_memory_usage()[0] == 0
+
+
+def test_hot_temporary_release_drops_all_internal_leases(mgr):
+    mgr.reserve_write([A], [True], L)
+    mgr.finish_write([A])
+    for _ in range(4):
+        mgr.reserve_read([A])
+    mgr.finish_read([A], 4)
+    assert mgr.get_memory_usage()[0] == 0
+    commit(mgr, [A])
+    assert mgr.unsafe_read([A])[A][0] is E.KEY_NOT_READABLE
