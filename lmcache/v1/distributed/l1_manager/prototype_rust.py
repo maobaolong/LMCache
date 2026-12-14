@@ -276,8 +276,8 @@ class _ReadPlan:
 class _PendingWrite(NamedTuple):
     keys: list[ObjectKey]
     batch: "ObjectKeyBatch"
-    objects: list[_RustLeasedMemoryObj]
-    handles: list["MemoryHandle"]
+    rows: dict[ObjectKey, L1OperationResult]
+    grants: object
     completed: dict[ObjectKey, L1Error]
 
 
@@ -810,8 +810,9 @@ class _NativeManager(L1ManagerInterface):
         pending = self._pending
         if pending is not None:
             self._staging.update(
-                (key, {"": obj})
-                for key, obj in zip(pending.keys, pending.objects, strict=True)
+                (key, {"": cast(_RustLeasedMemoryObj, obj)})
+                for key, (_, obj) in pending.rows.items()
+                if obj is not None
             )
             self._pending = None
 
@@ -854,8 +855,6 @@ class _NativeManager(L1ManagerInterface):
         if ordinary:
             completed = dict.fromkeys(keys, L1Error.SUCCESS)
             keys = list(completed)
-            flags = [False] * len(keys)
-            temporary: dict[ObjectKey, bool] = {}
         else:
             temporary = dict(zip(keys, is_temporary, strict=True))
             keys = list(temporary)
@@ -868,6 +867,33 @@ class _NativeManager(L1ManagerInterface):
             return {}
         layout = MemoryLayoutDesc(list(layout_desc.shapes), list(layout_desc.dtypes))
         batch = self._batch(keys)
+        if ordinary:
+            rows, grants = self._core._reserve_default(
+                keys,
+                batch,
+                size,
+                layout,
+                _ERRORS,
+                _RustLeasedMemoryObj,
+                self._pool,
+                self._l1_manager_id,
+            )
+            if grants is not None:
+                try:
+                    self._pending = _PendingWrite(
+                        keys, batch, rows.copy(), grants, completed
+                    )
+                except MemoryError:
+                    self._core.finish_write_and_delete(
+                        batch,
+                        [
+                            obj.handle if obj is not None else None
+                            for _, obj in rows.values()
+                        ],
+                        "",
+                    )
+                    raise
+            return rows
         retry = bool(self._staging) and any(
             tag in self._staging.get(key, {}) for key in keys
         )
@@ -888,16 +914,6 @@ class _NativeManager(L1ManagerInterface):
         results: dict[ObjectKey, L1OperationResult] = {}
         successful = []
         try:
-            if ordinary and all(handle is not None for _, handle in outcomes):
-                # Capture a private snapshot. Callers own the returned dictionary.
-                handles = [h for _, h in outcomes]
-                owner = self._l1_manager_id
-                objects = [_RustLeasedMemoryObj(self._pool, h, owner) for h in handles]
-                results = dict(
-                    zip(keys, ((L1Error.SUCCESS, o) for o in objects), strict=True)
-                )
-                self._pending = _PendingWrite(keys, batch, objects, handles, completed)
-                return results
             for key, (code, handle) in zip(keys, outcomes, strict=True):
                 if retry:
                     self._prune_staging(key, tag)
@@ -905,7 +921,7 @@ class _NativeManager(L1ManagerInterface):
                     results[key] = (_ERRORS[code], None)
                     continue
                 obj = self._memory_obj(handle)
-                obj.is_temporary = False if ordinary else temporary[key]
+                obj.is_temporary = temporary[key]
                 self._staging.setdefault(key, {})[tag] = obj
                 results[key] = (L1Error.SUCCESS, obj)
                 successful.append(key)
@@ -1050,7 +1066,7 @@ class _NativeManager(L1ManagerInterface):
         ):
             # No other writer existed at reservation and any competing reserve
             # expands this plan first. Still require exact grant/TTL validation.
-            codes = self._core.finish_write(pending.batch, pending.handles, "")
+            codes = self._core._finish_default(pending.batch, pending.grants)
             if codes.count(_SUCCESS) == len(codes):
                 self._pending = None
                 return pending.completed

@@ -662,6 +662,11 @@ impl Index {
     }
 }
 
+/// Exact generations owned by the public default-writer reservation.
+/// Lookup and completion still go through the same native state machine.
+#[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
+struct WriteBatch(Vec<Option<MemoryHandle>>);
+
 /// Native DRAM storage with batched lookup, reservations and allocation.
 #[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
 pub(super) struct RustDramL1 {
@@ -825,6 +830,58 @@ impl RustDramL1 {
             }
             results
         }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn _reserve_default<'py>(
+        &self,
+        py: Python<'py>,
+        keys: &Bound<'py, PyList>,
+        batch: &ObjectKeyBatch,
+        size: usize,
+        layout: Py<PyAny>,
+        errors: &Bound<'py, PyDict>,
+        make_view: Py<PyAny>,
+        pool: Py<PyAny>,
+        owner: usize,
+    ) -> PyResult<(Bound<'py, PyDict>, Option<WriteBatch>)> {
+        if keys.len() != batch.len() {
+            return Err(PyValueError::new_err("one key per reservation required"));
+        }
+        let outcomes = self.reserve_write(
+            py,
+            batch,
+            size,
+            vec![false; batch.len()],
+            "",
+            false,
+            Some(layout),
+        )?;
+        let grants = outcomes
+            .iter()
+            .any(|(_, handle)| handle.is_some())
+            .then(|| WriteBatch(outcomes.iter().map(|(_, h)| h.clone()).collect()));
+        match crate::read_view::assemble(keys, outcomes, errors, make_view, pool, owner) {
+            Ok(rows) => Ok((rows, grants)),
+            Err(error) => {
+                if let Some(grants) = grants {
+                    self.complete_grants(py, batch, &grants.0, "", false);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn _finish_default(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        grants: &WriteBatch,
+    ) -> PyResult<Vec<u32>> {
+        if batch.len() != grants.0.len() {
+            return Err(PyValueError::new_err("one handle per key required"));
+        }
+        Ok(self.complete_grants(py, batch, &grants.0, "", true))
     }
 
     /// Commit the supplied writer generations. A racing resident keeps its bytes.
@@ -1511,12 +1568,23 @@ impl RustDramL1 {
         admit: bool,
     ) -> PyResult<Vec<u32>> {
         let handles = owned_handles(batch, handles)?;
-        Ok(py.detach(|| {
+        Ok(self.complete_grants(py, batch, &handles, tag, admit))
+    }
+
+    fn complete_grants(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        handles: &[Option<MemoryHandle>],
+        tag: &str,
+        admit: bool,
+    ) -> Vec<u32> {
+        py.detach(|| {
             let mut state = self.state.write().unwrap();
             let now = Instant::now();
             let results: Vec<_> = batch
                 .keys()
-                .zip(&handles)
+                .zip(handles)
                 .map(|(key, handle)| {
                     state.finish_write(key, handle.as_ref(), tag, now, admit) as u32
                 })
@@ -1530,7 +1598,7 @@ impl RustDramL1 {
                 );
             }
             results
-        }))
+        })
     }
 }
 
