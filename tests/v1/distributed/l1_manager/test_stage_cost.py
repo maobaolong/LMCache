@@ -381,3 +381,13 @@ def test_partial_default_batch_keeps_only_successful_grants(mgr):
     assert mgr.finish_write([A, B]) == {A: E.KEY_NOT_EXIST, B: E.SUCCESS}
     assert mgr.reserve_read([B])[B][1].get_size() == 5
     assert mgr.get_staging_memory_usage() == 0
+
+
+def test_release_public_preserves_position_and_temporary_events(mgr):
+    mgr.reserve_write([A, B], [True, False], L)
+    mgr.finish_write([A, B])
+    mgr.reserve_read([A, A, B])
+    assert mgr.finish_read([A, B, A]) == {A: E.SUCCESS, B: E.SUCCESS}
+    assert mgr.finish_read([A, B]) == {A: E.KEY_NOT_EXIST, B: E.KEY_IN_WRONG_STATE}
+    assert mgr.evict(2) == [B]
+    assert mgr.memcheck()
