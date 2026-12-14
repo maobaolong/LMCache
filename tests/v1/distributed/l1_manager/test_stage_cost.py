@@ -597,3 +597,16 @@ def test_first_read_keeps_retained_leases_private_and_honors_release(mgr):
     assert mgr.unsafe_read([A, B])[A][0] is E.KEY_NOT_READABLE
     mgr.evict(2)
     assert mgr.get_memory_usage()[0] == 0
+
+
+def test_first_recency_hint_cannot_touch_a_replacement(mgr):
+    other = ObjectKey(b"x", "test", 0)
+    commit(mgr, [A])
+    commit(mgr, [B])
+    mgr.reserve_read([A])
+    mgr.finish_read([A])
+    assert mgr.delete([A])[A] is E.SUCCESS
+    commit(mgr, [other])
+    mgr.touch_keys([B])
+    mgr.touch_keys([A])
+    assert mgr.evict(2) == [other, B]

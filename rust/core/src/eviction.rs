@@ -65,6 +65,46 @@ impl EvictionState {
         self.in_recency_order().map(|entry| entry.key.as_key())
     }
 
+    /// Record one reservation under the native LRU without a second
+    /// identity lookup. The position is only a hint until validated.
+    pub(super) fn reserve_position(&mut self, key: ObjectKeyRef<'_>) -> usize {
+        debug_assert!(!self.queued);
+        self.next_version += 1;
+        if let Some(&position) = self.positions.get(&key) {
+            self.move_to_end(position, self.next_version);
+            position
+        } else {
+            self.insert(key, self.next_version)
+        }
+    }
+
+    /// The initial reservation has already found every resident. Recover
+    /// its LRU position without probing the separate, large hash table.
+    /// Check the full identity for every hint, then protect the interval
+    /// between lookup and an explicit touch with the removal generation.
+    pub(super) fn remember(&self, batch: &ObjectKeyBatch, hints: impl Iterator<Item = usize>) {
+        if self.queued || batch.recency.get().is_some() {
+            return;
+        }
+        let mut positions = Vec::with_capacity(batch.len());
+        for (key, position) in batch.keys().zip(hints) {
+            let Some(Some(entry)) = self.entries.get(position) else {
+                return;
+            };
+            if entry.key.as_key() != key {
+                return;
+            }
+            positions.push(position);
+        }
+        if positions.len() == batch.len() {
+            positions.reverse();
+            let _ = batch.recency.set(TouchSlots {
+                generation: self.generation.clone(),
+                positions,
+            });
+        }
+    }
+
     pub(super) fn record<'a>(
         &mut self,
         kind: &'static str,
@@ -255,13 +295,14 @@ impl EvictionState {
         })
     }
 
-    fn insert(&mut self, key: ObjectKeyRef<'_>, version: u64) {
+    fn insert(&mut self, key: ObjectKeyRef<'_>, version: u64) -> usize {
         let position = self.available.pop().unwrap_or_else(|| {
             self.entries.push(None);
             self.entries.len() - 1
         });
         self.positions.insert(key.into_owned(), position);
         self.append(position, key.into_owned(), version);
+        position
     }
 
     fn move_to_end(&mut self, position: usize, version: u64) {

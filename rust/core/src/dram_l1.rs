@@ -284,6 +284,7 @@ impl MemoryHandle {
 }
 
 struct Staged {
+    recency: usize,
     block: Arc<Block>,
     grant: Arc<WriteGrant>,
     temporary: bool,
@@ -343,12 +344,14 @@ impl Writers {
 static NEXT_RESIDENT: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct ReadSlot {
+    recency: usize,
     shard: usize,
     row: usize,
     serial: u64,
 }
 
 struct Resident {
+    recency: usize,
     serial: u64,
     source: Option<Py<PyAny>>,
     block: Arc<Block>,
@@ -495,6 +498,7 @@ impl ResidentIndex {
                             shard,
                             row: row.index(),
                             serial: row.get().serial,
+                            recency: row.get().recency,
                         });
                     }
                 }
@@ -740,6 +744,7 @@ impl Index {
                     source,
                     block: staged.block,
                     temporary: staged.temporary,
+                    recency: staged.recency,
                     readers: 0,
                     deadline: now,
                     epoch: 0,
@@ -914,14 +919,26 @@ impl RustDramL1 {
                 {
                     continue;
                 }
-                eligible.push((position, key));
+                eligible.push((position, key, usize::MAX));
             }
             let blocks =
                 Arena::allocate_batch(&self.arena, eligible.len(), size, self.alignment, layout);
             if let Some(blocks) = blocks {
                 state.staging_bytes += blocks.len() * size;
                 let deadline = Instant::now() + self.write_ttl;
-                for ((position, key), block) in eligible.into_iter().zip(blocks) {
+                if let Some(policy) = state
+                    .eviction
+                    .get_mut()
+                    .unwrap()
+                    .as_mut()
+                    .filter(|p| !p.queues_events())
+                {
+                    // Preserve the same reverse order as the queued policy.
+                    for (_, key, recency) in eligible.iter_mut().rev() {
+                        *recency = policy.reserve_position(*key);
+                    }
+                }
+                for ((position, key, recency), block) in eligible.into_iter().zip(blocks) {
                     let writers = state.staging.entry(key.into_owned()).or_default();
                     let grant = Arc::new(WriteGrant {
                         deadline,
@@ -936,6 +953,7 @@ impl RustDramL1 {
                             block: Arc::clone(&block),
                             grant: Arc::clone(&grant),
                             temporary: temporary[position],
+                            recency,
                         },
                     );
                     results[position] = (
@@ -947,11 +965,17 @@ impl RustDramL1 {
                     );
                 }
             } else {
-                for (position, _) in eligible {
+                for (position, _, _) in eligible {
                     results[position] = outcome(Code::OutOfMemory);
                 }
             }
-            if let Some(policy) = state.eviction.get_mut().unwrap().as_mut() {
+            if let Some(policy) = state
+                .eviction
+                .get_mut()
+                .unwrap()
+                .as_mut()
+                .filter(|p| p.queues_events())
+            {
                 policy.record(
                     "reserved",
                     batch.keys().zip(&results).filter_map(|(key, result)| {
@@ -1816,6 +1840,9 @@ impl RustDramL1 {
                     .push(result);
             }
             if let Some(slots) = capture.filter(|v| v.len() == batch.len()) {
+                if let Some(policy) = state.eviction.get_mut().unwrap().as_ref() {
+                    policy.remember(batch, slots.iter().map(|s| s.recency));
+                }
                 let _ = batch.slots.set(slots);
             }
             output
