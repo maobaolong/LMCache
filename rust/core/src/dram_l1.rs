@@ -1021,23 +1021,11 @@ impl RustDramL1 {
         py.detach(|| {
             let state = self.state.read().unwrap();
             let resident = &state.resident;
-            // Keep the first guard per shard for ordered, read-only probes.
-            // Never block behind a writer while holding another shard. A
-            // conflict simply ends the current group. Deadlines are checked
-            // after acquisition for every key, including duplicate positions.
-            let mut held = [const { None }; RESIDENT_SHARDS];
             batch
                 .keys()
                 .map(|key| {
                     let (shard, hash) = resident.locate(key);
-                    if held[shard].is_none() {
-                        let lock = &resident.shards[shard];
-                        held[shard] = Some(lock.try_read().unwrap_or_else(|_| {
-                            held = [const { None }; RESIDENT_SHARDS];
-                            lock.read().unwrap()
-                        }));
-                    }
-                    let shard = held[shard].as_ref().unwrap();
+                    let shard = resident.shards[shard].read().unwrap();
                     let now = Instant::now();
                     if deadline.is_some_and(|deadline| now >= deadline) {
                         return None;
