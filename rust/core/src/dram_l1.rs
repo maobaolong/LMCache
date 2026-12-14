@@ -6,7 +6,7 @@ use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef}
 use hashbrown::HashMap as NativeIndex;
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyDict, PyList};
 use std::collections::{hash_map::RandomState, BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -931,6 +931,29 @@ impl RustDramL1 {
     /// Borrow a buffer already protected by a read reservation.
     fn unsafe_read(&self, py: Python<'_>, batch: &ObjectKeyBatch) -> Vec<Outcome> {
         self.read_outcomes(py, batch, None)
+    }
+
+    /// Produce a real dictionary without first allocating Python handle and status lists.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(keys,batch,errors,make_view,pool,owner,read_locks=None))]
+    fn _read_dict<'py>(
+        &self,
+        py: Python<'py>,
+        keys: &Bound<'py, PyList>,
+        batch: &ObjectKeyBatch,
+        errors: &Bound<'py, PyDict>,
+        make_view: Py<PyAny>,
+        pool: Py<PyAny>,
+        owner: usize,
+        read_locks: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if keys.len() != batch.len() {
+            return Err(PyValueError::new_err("one key per lease required"));
+        }
+        // Snapshot input before releasing the GIL for the native transaction.
+        let captured = keys.get_slice(0, keys.len());
+        let outcomes = self.read_outcomes(py, batch, read_locks.map(|n| n.clamp(1, 128)));
+        crate::read_view::assemble(&captured, outcomes, errors, make_view, pool, owner)
     }
 
     /// Export read results as two arrays to avoid a Python tuple per key.
