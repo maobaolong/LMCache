@@ -473,3 +473,65 @@ def test_storage_controllers_round_trip_through_l2(
         storage.finish_read_prefetched([key], l1_owners=result.l1_owners)
     finally:
         storage.close()
+
+
+def test_writer_defers_views_and_keeps_lease_after_close(
+    l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = ObjectKey(b"lazy", "model", 0)
+    with monkeypatch.context() as probe:
+
+        def unexpected_tensor(*args: object, **kwargs: object) -> None:
+            pytest.fail("pointer-only writes must not construct a tensor")
+
+        probe.setattr(torch, "frombuffer", unexpected_tensor)
+        _, writer = l1.reserve_write([key], [False], _LAYOUT)[key]
+        assert writer is not None and writer.shm_offset == 0
+        assert writer.data_ptr and "meta" not in vars(writer)
+        writer.set_used_size(3)
+        assert writer.shm_byte_length == 3
+        writer.byte_array.cast("B")[:] = b"abc"
+        assert l1.finish_write([key]) == {key: L1Error.SUCCESS}
+        l1.close()
+    tensor = writer.raw_tensor
+    assert tensor is not None
+    del writer
+    assert tensor[:3].tolist() == [97, 98, 99]
+    assert l1.get_memory_usage()[0] == 4096
+    del tensor
+    assert l1.get_memory_usage()[0] == 0
+
+
+def test_batch_reuse_checks_every_identity_and_never_caches_hits(
+    l1: RustDramL1Manager,
+) -> None:
+    a, b = (ObjectKey(chunk, "model", 0) for chunk in (b"a", b"b"))
+    keys = [a, b]
+    batch = l1.batch_from_keys(keys)
+    assert l1.batch_from_keys(keys.copy()) is batch
+    keys[1] = ObjectKey(b"b", "model", 0, cache_salt="other")
+    assert l1.batch_from_keys(keys)[1].cache_salt == "other"
+    keys[1] = b
+    assert l1.reserve_read(keys)[a][0] == L1Error.KEY_NOT_EXIST
+    assert l1.reserve_write([a], [False], _LAYOUT)[a][0] == L1Error.SUCCESS
+    assert l1.finish_write([a])[a] == L1Error.SUCCESS
+    assert l1.reserve_read(keys)[a][0] == L1Error.SUCCESS
+    assert l1.finish_read([a])[a] == L1Error.SUCCESS
+    assert l1.delete([a])[a] == L1Error.SUCCESS
+    assert l1.reserve_read(keys)[a][0] == L1Error.KEY_NOT_EXIST
+
+
+def test_transfer_regions_preserve_holes_and_current_lengths(
+    l1: RustDramL1Manager,
+) -> None:
+    key = ObjectKey(b"region", "model", 0)
+    batch = l1.batch_from_keys([key, key])
+    writers = l1.reserve_write_batch(batch, _LAYOUT, "store")
+    first = writers.host_regions()[0]
+    assert first is not None and first[1:] == (0, 8)
+    assert not list(writers.materialized_objects())
+    obj = writers[0]
+    assert obj is not None
+    obj.set_used_size(2)
+    assert writers.host_regions() == [(obj.data_ptr, 0, 2), None]
+    l1.finish_write_batch(batch, writers, "store", False, None)
