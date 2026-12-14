@@ -628,3 +628,19 @@ def test_batch_cache_releases_displaced_identities(l1: RustDramL1Manager) -> Non
     assert batch[1].chunk_hash == b"b"
     l1.close()
     assert last() is None
+
+
+def test_batch_cache_reuses_live_requests_without_retaining_keys(
+    l1: RustDramL1Manager,
+) -> None:
+    left = [ObjectKey(chunk, "model", 0) for chunk in (b"a", b"b")]
+    right = [ObjectKey(b"c", "model", 0)]
+    key = weakref.ref(left[0])
+    tail = weakref.ref(left[1].identity)
+    batch = l1.batch_from_keys(left)
+    other = l1.batch_from_keys(right)
+    assert l1.batch_from_keys(left.copy()) is batch
+    del left
+    assert key() is None and tail() is None
+    assert l1.batch_from_keys(right) is other
+    assert batch[1].chunk_hash == b"b"

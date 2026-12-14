@@ -2,6 +2,7 @@
 """Bridge the distributed storage manager to an opt-in Rust DRAM index."""
 
 # Standard
+from collections import OrderedDict
 from collections.abc import Iterable
 from functools import cached_property, lru_cache
 from operator import is_
@@ -9,6 +10,7 @@ from threading import Lock, RLock
 from typing import TYPE_CHECKING, overload
 import ctypes
 import time
+import weakref
 
 # Third Party
 import torch
@@ -307,7 +309,14 @@ class RustDramL1Manager(
         self._lease_layout = LeaseLayout
         self._batch_type = ObjectKeyBatch
         self._batch_lock = Lock()
-        self._last_batch: tuple[list[ObjectKeyIdentity], ObjectKeyBatch] | None = None
+        self._batches: OrderedDict[
+            int,
+            tuple[
+                weakref.ReferenceType[ObjectKey],
+                list[ObjectKeyIdentity],
+                ObjectKeyBatch,
+            ],
+        ] = OrderedDict()
         self._core = RustDramL1(
             size,
             alignment,
@@ -358,15 +367,22 @@ class RustDramL1Manager(
         identities = [key.identity for key in keys]
         # Cache immutable encoding only. Never retain request attributes,
         # live grants or lookup results. A caller can reorder its list.
-        # Adjacent reserve/finish calls usually share one batch. Take a
-        # snapshot under the lock, then compare outside it. Strong references
-        # prevent address reuse, and no published identity list is mutated.
+        token = id(identities[0]) if identities else 0
+        # batch_from_keys and is_key_evictable can run outside self._lock.
         with self._batch_lock:
-            cached = self._last_batch
-        if cached is not None:
-            previous, batch = cached
-            if len(previous) == len(identities) and all(map(is_, previous, identities)):
-                return batch
+            cached = self._batches.get(token)
+            if cached is not None:
+                anchor, previous, batch = cached
+                # Keep the anchor alive during comparison so the weakref
+                # callback cannot clear a matching prefix mid-iteration.
+                live = anchor()
+                if (
+                    live is not None
+                    and len(previous) == len(identities)
+                    and all(map(is_, previous, identities))
+                ):
+                    self._batches.move_to_end(token)
+                    return batch
         if identities and self._can_pack(identities):
             first = identities[0]
             batch = self._batch_type(
@@ -377,12 +393,24 @@ class RustDramL1Manager(
                 first.cache_salt,
                 first.tags,
             )
-            if len(identities) <= 2048 and all(
-                type(item.chunk_hash) is bytes for item in identities
+            if (
+                type(keys) is list
+                and keys
+                and type(keys[0]) is ObjectKey
+                and len(identities) <= 2048
+                and all(type(item.chunk_hash) is bytes for item in identities)
             ):
+                # Anchor reuse to the first request key, never to an identity
+                # held by this cache. Drop the entire identity list when that
+                # key dies. The callback touches no lock or other cache entry.
+                anchor = weakref.ref(keys[0], lambda _: identities.clear())
                 with self._batch_lock:
-                    if self._pool is not None:
-                        self._last_batch = (identities, batch)
+                    if self._pool is None:
+                        return batch
+                    self._batches[token] = (anchor, identities, batch)
+                    self._batches.move_to_end(token)
+                    if len(self._batches) > 32:
+                        self._batches.popitem(last=False)
             return batch
         return self._batch_type.from_identities(identities)
 
@@ -1062,7 +1090,7 @@ class RustDramL1Manager(
         if self._pool is not None:
             self._core.reset()
             with self._batch_lock:
-                self._last_batch = None
+                self._batches.clear()
                 self._pool = None
             self._staging.clear()
             self._quarantine.clear()
