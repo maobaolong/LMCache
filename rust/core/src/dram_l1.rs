@@ -923,7 +923,9 @@ impl RustDramL1 {
         grants: &WriteBatch,
         identities: Vec<Py<PyAny>>,
     ) -> PyResult<Vec<u32>> {
-        if batch.len() != grants.0.len() || identities.len() != batch.len() {
+        if batch.len() != grants.0.len()
+            || (!identities.is_empty() && identities.len() != batch.len())
+        {
             return Err(PyValueError::new_err("one handle per key required"));
         }
         Ok(self.complete_grants(py, batch, &grants.0, "", true, identities))
@@ -1362,6 +1364,12 @@ impl RustDramL1 {
     /// Select and discard LRU candidates under the same native index lock.
     fn evict_lru(&self, py: Python<'_>, ratio: f64) -> Vec<PolicyRelease> {
         self.evict_selected(py, ratio, None)
+    }
+
+    /// The ratio API returns no keys. Keep the exact same eviction
+    /// transaction, but drop its records before translating them to Python.
+    fn _evict_unobserved(&self, py: Python<'_>, ratio: f64) -> usize {
+        self.evict_selected(py, ratio, None).len()
     }
 
     fn _evict_count(&self, py: Python<'_>, count: usize) -> Vec<PolicyRelease> {

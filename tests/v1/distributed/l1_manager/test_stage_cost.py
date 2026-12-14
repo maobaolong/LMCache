@@ -478,3 +478,18 @@ def test_mixed_context_width_checked_after_early_fallback(mgr):
     with pytest.raises(ValueError, match="1-byte"):
         mgr.batch_from_keys([A, ObjectKey(b"b", "other", 1), ObjectKey(b"ab", "m", 1)])
     assert mgr.report_status()["total_object_count"] == 0
+
+
+def test_ratio_evict_unobserved_invalidates_private_frames(mgr):
+    mgr.close()
+    m = _NativeManager(L1ManagerConfig(mgr.config.memory_config))
+    try:
+        commit(m, [A])
+        for _ in range(4):
+            m.reserve_read([A])
+            m.finish_read([A])
+        assert m.evict_lru(1.0) is None
+        assert m.get_memory_usage()[0] == 0
+        assert m.reserve_read([A])[A][0] is E.KEY_NOT_EXIST
+    finally:
+        m.close()
