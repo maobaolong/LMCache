@@ -285,3 +285,24 @@ def test_equal_context_across_encodings(mgr):
     assert found[other][0] is E.KEY_NOT_EXIST
     assert mgr.finish_read([key])[key] is E.SUCCESS
     assert mgr.evict(1) == [key]
+
+
+def test_individual_lease_does_not_retain_other_slots(mgr):
+    # First Party
+    from lmcache.v1.memory_management import MemoryObj, TensorMemoryObj
+
+    commit(mgr, [A, B])
+    first = mgr.reserve_read([A, B])[A][1]
+    second = mgr.unsafe_read([A])[A][1]
+    assert isinstance(first, (MemoryObj, TensorMemoryObj))
+    first.invalidate()
+    assert not first.is_valid() and second.is_valid()
+    assert first.get_l1_manager() == mgr.l1_manager_id
+    mgr.finish_read([A, B])
+    mgr.evict(2)
+    assert mgr.get_memory_usage()[0] == 64
+    del first
+    assert mgr.get_memory_usage()[0] == 64
+    mgr.close()
+    assert second.get_size() == 64
+    assert second.raw_tensor.numel() == 64

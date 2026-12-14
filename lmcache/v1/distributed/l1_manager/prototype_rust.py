@@ -312,7 +312,11 @@ class _NativeManager(L1ManagerInterface):
         # The extension is optional on the default Python path.
         try:
             # First Party
-            from lmcache.v1.distributed._rust_core import ObjectKeyBatch, RustDramL1
+            from lmcache.v1.distributed._rust_core import (
+                ObjectKeyBatch,
+                ReadView,
+                RustDramL1,
+            )
         except ImportError as exc:
             raise RuntimeError(
                 "Build rust/core and install the _rust_core extension first"
@@ -320,6 +324,9 @@ class _NativeManager(L1ManagerInterface):
 
         memory = config.memory_config
         size, alignment = memory.size_in_bytes, memory.align_bytes
+        # A native read view implements the MemoryObj protocol, forwarding
+        # mutable metadata and exports to a private TensorMemoryObj on demand.
+        TensorMemoryObj.register(ReadView)
         self._config = config
         self._l1_manager_id = next_l1_manager_id()
         self._batch_type = ObjectKeyBatch
@@ -662,14 +669,27 @@ class _NativeManager(L1ManagerInterface):
                     {_policy_key(batch[pos]): size for pos, size in removed}
                 )
 
+    def _read(
+        self, keys: list[ObjectKey], count: int | None
+    ) -> dict[ObjectKey, L1OperationResult]:
+        batch = self._batch(keys)
+        if self._pool is None:
+            return dict.fromkeys(keys, (L1Error.KEY_NOT_EXIST, None))
+        return self._core._read_dict(
+            keys,
+            batch,
+            _ERRORS,
+            _RustLeasedMemoryObj,
+            self._pool,
+            self._l1_manager_id,
+            count,
+        )
+
     @l1_mgr_synchronized
     def reserve_read(
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1OperationResult]:
-        codes, handles = self._core.read_arrays(
-            self._batch(keys), validate_read_locks(read_locks)
-        )
-        results = self._read_results(keys, codes, handles)
+        results = self._read(keys, validate_read_locks(read_locks))
         if self._listeners or self._event_bus.enabled:
             self._report_read_reserved(
                 [key for key, (_, obj) in results.items() if obj is not None]
@@ -678,8 +698,7 @@ class _NativeManager(L1ManagerInterface):
 
     @l1_mgr_synchronized
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
-        codes, handles = self._core.read_arrays(self._batch(keys))
-        return self._read_results(keys, codes, handles)
+        return self._read(keys, None)
 
     @l1_mgr_synchronized
     def read_locked_views(self, keys: list[ObjectKey]) -> list[MemoryObj] | None:
