@@ -418,7 +418,7 @@ impl ResidentIndex {
         }
     }
 
-    fn insert(&mut self, key: ObjectKeyData, value: Resident) {
+    fn admit_if_absent(&mut self, key: ObjectKeyData, value: Resident) {
         let (shard, hash) = self.locate(key.as_key());
         match self.shards[shard]
             .get_mut()
@@ -427,9 +427,8 @@ impl ResidentIndex {
             .raw_entry_mut()
             .from_key_hashed_nocheck(hash, &key)
         {
-            hashbrown::hash_map::RawEntryMut::Occupied(mut row) => {
-                row.insert(value);
-            }
+            // A competing resident retains both its bytes and reader state.
+            hashbrown::hash_map::RawEntryMut::Occupied(_) => {}
             hashbrown::hash_map::RawEntryMut::Vacant(row) => {
                 row.insert_hashed_nocheck(hash, key, value);
             }
@@ -455,7 +454,9 @@ impl ResidentIndex {
             return Err(Code::Locked);
         }
         let removed = row.remove();
-        shard.prefetched.remove(&key);
+        if !shard.prefetched.is_empty() {
+            shard.prefetched.remove(&key);
+        }
         Ok(Some(removed))
     }
 
@@ -558,10 +559,11 @@ impl Index {
             .raw_entry()
             .from_key_hashed_nocheck(hash, &key)
             .is_some_and(|(_, entry)| !entry.is_locked(now))
-            || self
-                .staging
-                .get(&key)
-                .is_some_and(|writers| writers.values().any(|entry| !entry.grant.is_live(now)))
+            || (!self.staging.is_empty()
+                && self
+                    .staging
+                    .get(&key)
+                    .is_some_and(|writers| writers.values().any(|entry| !entry.grant.is_live(now))))
     }
 
     fn evict(&mut self, key: ObjectKeyRef<'_>, now: Instant) -> Option<PolicyRelease> {
@@ -642,8 +644,8 @@ impl Index {
         } else {
             None
         };
-        if admit && !self.resident.contains_key(&key) {
-            self.resident.insert(
+        if admit {
+            self.resident.admit_if_absent(
                 released_key.unwrap_or_else(|| key.into_owned()),
                 Resident {
                     source,
@@ -692,7 +694,7 @@ impl Index {
         };
         if removed || size.is_some() {
             // A successful removal leaves no resident to check again.
-            if !self.staging.contains_key(&key) {
+            if self.staging.is_empty() || !self.staging.contains_key(&key) {
                 if let Some(policy) = self.eviction.get_mut().unwrap().as_mut() {
                     policy.remove(key);
                 }
