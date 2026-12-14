@@ -530,3 +530,20 @@ def test_read_slots_cannot_follow_replacement_or_cross_managers(mgr):
         other.finish_read([B])
     finally:
         other.close()
+
+
+def test_recency_hint_rechecks_recycled_positions(mgr):
+    commit(mgr, [A])
+    commit(mgr, [B])
+    for _ in range(3):
+        mgr.touch_keys([A])
+    assert mgr.evict(1) == [B]
+    commit(mgr, [B])
+    mgr.touch_keys([A])
+    assert mgr.evict(1) == [B]
+    mgr.delete([A])
+    commit(mgr, [B])
+    other = ObjectKey(b"x", "m", 1)
+    commit(mgr, [other])
+    mgr.touch_keys([A])
+    assert mgr.evict(1) == [B]

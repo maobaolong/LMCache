@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::object_key_batch::ObjectKeyBatch;
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef};
 use foldhash::fast::RandomState;
 use hashbrown::HashMap;
+use std::sync::Arc;
 
 const MAX_PENDING_KEYS: usize = 16_384;
 pub(super) type PolicyEvent = (&'static str, Vec<(ObjectKeyIdentity, u64)>);
@@ -15,7 +17,14 @@ struct RecencyEntry {
     next: Option<usize>,
 }
 
+/// Insertion and movement preserve positions. Removal invalidates all
+/// plans before a position is recycled. No readers or grants are retained.
+pub(super) struct TouchSlots {
+    generation: Arc<()>,
+    positions: Vec<usize>,
+}
 pub(super) struct EvictionState {
+    generation: Arc<()>,
     positions: HashMap<ObjectKeyData, usize, RandomState>,
     entries: Vec<Option<RecencyEntry>>,
     available: Vec<usize>,
@@ -30,6 +39,7 @@ pub(super) struct EvictionState {
 impl EvictionState {
     pub(super) fn new(queued: bool) -> Self {
         Self {
+            generation: Arc::new(()),
             positions: HashMap::default(),
             entries: Vec::new(),
             available: Vec::new(),
@@ -93,6 +103,38 @@ impl EvictionState {
         self.push(kind, event);
     }
 
+    pub(super) fn touch(&mut self, batch: &ObjectKeyBatch) {
+        if self.queued || batch.len() > 2048 {
+            self.record("touched", batch.keys());
+            return;
+        }
+        if let Some(plan) = batch.recency.get() {
+            if Arc::ptr_eq(&self.generation, &plan.generation) {
+                for &position in &plan.positions {
+                    self.next_version += 1;
+                    self.move_to_end(position, self.next_version);
+                }
+                return;
+            }
+            self.record("touched", batch.keys());
+            return;
+        }
+        let mut positions = Vec::with_capacity(batch.len());
+        for key in batch.keys().rev() {
+            if let Some(&position) = self.positions.get(&key) {
+                self.next_version += 1;
+                self.move_to_end(position, self.next_version);
+                positions.push(position);
+            }
+        }
+        if positions.len() == batch.len() {
+            let _ = batch.recency.set(TouchSlots {
+                generation: self.generation.clone(),
+                positions,
+            });
+        }
+    }
+
     pub(super) fn queues_events(&self) -> bool {
         self.queued
     }
@@ -112,6 +154,7 @@ impl EvictionState {
             let row = self.entries[pos].as_ref().unwrap();
             next = row.next;
             if let Some(removed) = retire(row.key.as_key()) {
+                Arc::make_mut(&mut self.generation);
                 let row = self.unlink(pos);
                 self.available.push(pos);
                 self.positions.remove(&row.key);
@@ -123,6 +166,7 @@ impl EvictionState {
 
     pub(super) fn remove(&mut self, key: ObjectKeyRef<'_>) {
         if let Some(position) = self.positions.remove(&key) {
+            Arc::make_mut(&mut self.generation);
             let entry = self.unlink(position);
             self.available.push(position);
             if self.queued && self.pending.is_some() {
@@ -135,6 +179,7 @@ impl EvictionState {
     }
 
     pub(super) fn reset(&mut self) {
+        Arc::make_mut(&mut self.generation);
         self.positions.clear();
         self.entries.clear();
         self.available.clear();
