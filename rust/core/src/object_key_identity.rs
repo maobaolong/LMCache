@@ -8,12 +8,21 @@ use std::collections::{hash_map::DefaultHasher, BTreeMap};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq)]
 pub(super) struct ObjectKeyContext {
+    fingerprint: u64,
     model_name: Vec<u8>,
     object_group_id: BigInt,
     cache_salt: Vec<u8>,
     tags: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+// Hash the common context once per request. Equality always compares the
+// original fields, even for a collision or two independently decoded batches.
+impl Hash for ObjectKeyContext {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.fingerprint);
+    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -169,7 +178,10 @@ impl ObjectKeyContext {
                 }
             }
         }
+        let mut hasher = DefaultHasher::new();
+        (&model_name, &object_group_id, &cache_salt, &encoded_tags).hash(&mut hasher);
         Ok(Self {
+            fingerprint: hasher.finish(),
             model_name,
             object_group_id,
             cache_salt,
@@ -278,6 +290,7 @@ mod tests {
 
         let context = || {
             Arc::new(ObjectKeyContext {
+                fingerprint: 0,
                 model_name: b"model".to_vec(),
                 object_group_id: 2.into(),
                 cache_salt: b"tenant".to_vec(),
@@ -334,6 +347,7 @@ mod tests {
                 vec![1],
                 0.into(),
                 Arc::new(ObjectKeyContext {
+                    fingerprint: 0,
                     model_name: b"model".to_vec(),
                     object_group_id: object_group_id.into(),
                     cache_salt: salt.to_vec(),

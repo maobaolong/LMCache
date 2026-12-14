@@ -273,3 +273,15 @@ def test_default_expansion_rejects_old_packed_completion(mgr):
     ]
     assert mgr.finish_write([A])[A] is E.SUCCESS
     assert mgr.get_staging_memory_usage() == 0
+
+
+def test_equal_context_across_encodings(mgr):
+    key = ObjectKey(b"x", "m", 2, 9, "salt", tags={"a": "b", "c": "d"})
+    commit(mgr, [key])
+    alias = ObjectKey(b"x", "m", 2, 9, "salt", tags={"c": "d", "a": "b"})
+    other = ObjectKey(b"x", "m", 2, 9, "salt", tags={"a": "b"})
+    found = mgr.reserve_read([alias, other])
+    assert found[alias][0] is E.SUCCESS
+    assert found[other][0] is E.KEY_NOT_EXIST
+    assert mgr.finish_read([key])[key] is E.SUCCESS
+    assert mgr.evict(1) == [key]

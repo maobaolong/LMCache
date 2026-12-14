@@ -353,11 +353,35 @@ impl ResidentIndex {
     }
 
     fn get_mut(&mut self, key: &ObjectKeyRef<'_>) -> Option<&mut Resident> {
-        self.shard_mut(*key).entries.get_mut(key)
+        let (shard, hash) = self.locate(*key);
+        match self.shards[shard]
+            .get_mut()
+            .unwrap()
+            .entries
+            .raw_entry_mut()
+            .from_key_hashed_nocheck(hash, key)
+        {
+            hashbrown::hash_map::RawEntryMut::Occupied(row) => Some(row.into_mut()),
+            hashbrown::hash_map::RawEntryMut::Vacant(_) => None,
+        }
     }
 
     fn insert(&mut self, key: ObjectKeyData, value: Resident) {
-        self.shard_mut(key.as_key()).entries.insert(key, value);
+        let (shard, hash) = self.locate(key.as_key());
+        match self.shards[shard]
+            .get_mut()
+            .unwrap()
+            .entries
+            .raw_entry_mut()
+            .from_key_hashed_nocheck(hash, &key)
+        {
+            hashbrown::hash_map::RawEntryMut::Occupied(mut row) => {
+                row.insert(value);
+            }
+            hashbrown::hash_map::RawEntryMut::Vacant(row) => {
+                row.insert_hashed_nocheck(hash, key, value);
+            }
+        }
     }
 
     fn remove_unlocked(
@@ -1334,7 +1358,7 @@ impl RustDramL1 {
                     if removed.is_some() {
                         row.remove();
                     }
-                    if unlocked {
+                    if unlocked && !shard.prefetched.is_empty() {
                         if let hashbrown::hash_map::RawEntryMut::Occupied(slot) = shard
                             .prefetched
                             .raw_entry_mut()
