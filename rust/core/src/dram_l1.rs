@@ -294,6 +294,7 @@ impl Writers {
 }
 
 struct Resident {
+    source: Option<Py<PyAny>>,
     block: Arc<Block>,
     temporary: bool,
     readers: usize,
@@ -445,7 +446,7 @@ impl ResidentIndex {
         key: ObjectKeyRef<'_>,
         now: Instant,
         force: bool,
-    ) -> Result<Option<usize>, Code> {
+    ) -> Result<Option<Resident>, Code> {
         let (index, hash) = self.locate(key);
         let shard = self.shards[index].get_mut().unwrap();
         let hashbrown::hash_map::RawEntryMut::Occupied(row) = shard
@@ -458,9 +459,9 @@ impl ResidentIndex {
         if !force && row.get().is_locked(now) {
             return Err(Code::Locked);
         }
-        let size = row.remove().block.used_size.load(Ordering::Relaxed);
+        let removed = row.remove();
         shard.prefetched.remove(&key);
-        Ok(Some(size))
+        Ok(Some(removed))
     }
 
     fn remove(&mut self, key: &ObjectKeyRef<'_>) {
@@ -570,15 +571,16 @@ impl Index {
 
     fn evict(&mut self, key: ObjectKeyRef<'_>, now: Instant) -> Option<PolicyRelease> {
         let staged_before = self.staging_bytes;
-        let (code, size) = self.delete(key, now, false, false);
+        let (code, resident) = self.delete(key, now, false, false);
         let removed = matches!(code, Code::Success);
         // A live reader or writer can keep the key while expired writers are reclaimed.
         (removed || staged_before != self.staging_bytes).then(|| {
-            (
-                ObjectKeyIdentity::from_data(key.into_owned()),
-                removed,
-                size.filter(|_| removed),
-            )
+            let mut identity = ObjectKeyIdentity::from_data(key.into_owned());
+            let size = resident.map(|entry| {
+                identity.source = entry.source;
+                entry.block.used_size.load(Ordering::Relaxed)
+            });
+            (identity, removed, size.filter(|_| removed))
         })
     }
 
@@ -610,6 +612,7 @@ impl Index {
         tag: &str,
         now: Instant,
         admit: bool,
+        source: Option<Py<PyAny>>,
     ) -> Code {
         let hashbrown::hash_map::RawEntryMut::Occupied(mut row) =
             self.staging.raw_entry_mut().from_key(&key)
@@ -648,6 +651,7 @@ impl Index {
             self.resident.insert(
                 released_key.unwrap_or_else(|| key.into_owned()),
                 Resident {
+                    source,
                     block: staged.block,
                     temporary: staged.temporary,
                     readers: 0,
@@ -669,7 +673,7 @@ impl Index {
         now: Instant,
         force: bool,
         clear: bool,
-    ) -> (Code, Option<usize>) {
+    ) -> (Code, Option<Resident>) {
         let mut removed = false;
         if let Some(writers) = self.staging.get_mut(&key) {
             writers.retain(|staged| {
@@ -908,7 +912,7 @@ impl RustDramL1 {
             Ok(rows) => Ok((rows, grants)),
             Err(error) => {
                 if let Some(grants) = grants {
-                    self.complete_grants(py, batch, &grants.0, "", false);
+                    self.complete_grants(py, batch, &grants.0, "", false, vec![]);
                 }
                 Err(error)
             }
@@ -920,11 +924,12 @@ impl RustDramL1 {
         py: Python<'_>,
         batch: &ObjectKeyBatch,
         grants: &WriteBatch,
+        identities: Vec<Py<PyAny>>,
     ) -> PyResult<Vec<u32>> {
-        if batch.len() != grants.0.len() {
+        if batch.len() != grants.0.len() || identities.len() != batch.len() {
             return Err(PyValueError::new_err("one handle per key required"));
         }
-        Ok(self.complete_grants(py, batch, &grants.0, "", true))
+        Ok(self.complete_grants(py, batch, &grants.0, "", true, identities))
     }
 
     /// Commit the supplied writer generations. A racing resident keeps its bytes.
@@ -958,7 +963,7 @@ impl RustDramL1 {
                 .keys()
                 .zip(&handles)
                 .map(|(key, handle)| {
-                    let code = state.finish_write(key, handle.as_ref(), tag, now, true);
+                    let code = state.finish_write(key, handle.as_ref(), tag, now, true, None);
                     if !matches!(code, Code::Success) {
                         return outcome(code);
                     }
@@ -1617,7 +1622,7 @@ impl RustDramL1 {
         admit: bool,
     ) -> PyResult<Vec<u32>> {
         let handles = owned_handles(batch, handles)?;
-        Ok(self.complete_grants(py, batch, &handles, tag, admit))
+        Ok(self.complete_grants(py, batch, &handles, tag, admit, vec![]))
     }
 
     fn complete_grants(
@@ -1627,7 +1632,9 @@ impl RustDramL1 {
         handles: &[Option<MemoryHandle>],
         tag: &str,
         admit: bool,
+        identities: Vec<Py<PyAny>>,
     ) -> Vec<u32> {
+        let mut identities = identities.into_iter();
         py.detach(|| {
             let mut state = self.state.write().unwrap();
             let now = Instant::now();
@@ -1635,7 +1642,8 @@ impl RustDramL1 {
                 .keys()
                 .zip(handles)
                 .map(|(key, handle)| {
-                    state.finish_write(key, handle.as_ref(), tag, now, admit) as u32
+                    state.finish_write(key, handle.as_ref(), tag, now, admit, identities.next())
+                        as u32
                 })
                 .collect();
             if let Some(policy) = state.eviction.get_mut().unwrap().as_mut().filter(|_| admit) {

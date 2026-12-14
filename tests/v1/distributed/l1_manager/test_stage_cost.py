@@ -391,3 +391,21 @@ def test_release_public_preserves_position_and_temporary_events(mgr):
     assert mgr.finish_read([A, B]) == {A: E.KEY_NOT_EXIST, B: E.KEY_IN_WRONG_STATE}
     assert mgr.evict(2) == [B]
     assert mgr.memcheck()
+
+
+def test_policy_never_owns_request_metadata(mgr):
+    # Standard
+    import weakref
+
+    class Token:
+        pass
+
+    token = Token()
+    ref = weakref.ref(token)
+    key = ObjectKey(b"c", "m", 0, extra_attributes={"value": token})
+    commit(mgr, [key])
+    del key, token
+    assert ref() is None
+    victim = mgr.evict(1)[0]
+    assert victim == ObjectKey(b"c", "m", 0)
+    assert not victim.extra_attributes
