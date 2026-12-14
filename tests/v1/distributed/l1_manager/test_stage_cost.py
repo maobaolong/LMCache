@@ -369,3 +369,15 @@ def test_named_writer_survives_default_abort(mgr):
     assert mgr.delete([A])[A] is E.KEY_IS_LOCKED
     assert mgr.finish_write([A], "background")[A] is E.SUCCESS
     assert mgr.memcheck()
+
+
+def test_partial_default_batch_keeps_only_successful_grants(mgr):
+    commit(mgr, [A])
+    rows = mgr.reserve_write([A, B], [False, False], L)
+    assert rows[A][0] is E.KEY_NOT_WRITABLE
+    assert rows[B][0] is E.SUCCESS
+    rows[B][1].set_used_size(5)
+    rows.clear()
+    assert mgr.finish_write([A, B]) == {A: E.KEY_NOT_EXIST, B: E.SUCCESS}
+    assert mgr.reserve_read([B])[B][1].get_size() == 5
+    assert mgr.get_staging_memory_usage() == 0
