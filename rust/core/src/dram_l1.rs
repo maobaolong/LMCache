@@ -5,7 +5,7 @@ use crate::object_key_batch::ObjectKeyBatch;
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef};
 use crate::read_lease::{LeaseLayout, ReadLease};
 use foldhash::fast::RandomState;
-use hashbrown::{hash_map::EntryRef, HashMap as NativeIndex, HashTable};
+use hashbrown::{hash_map::RawEntryMut as StagingEntry, HashMap as NativeIndex, HashTable};
 use indexmap::{
     map::{raw_entry_v1::RawEntryMut, RawEntryApiV1},
     IndexMap,
@@ -35,7 +35,7 @@ enum Code {
 
 type Outcome = (u32, Option<MemoryHandle>);
 type PublicReleases<'py> = (Bound<'py, PyBytes>, Vec<(usize, usize)>);
-type ObjectLeases = (Vec<u32>, Vec<Option<Py<ReadLease>>>);
+type ObjectLeases<T = ReadLease> = (Vec<u32>, Vec<Option<Py<T>>>);
 type ReleasedReads = (Vec<u32>, Vec<(usize, usize)>);
 
 fn outcome(code: Code) -> Outcome {
@@ -163,6 +163,8 @@ struct WriteState {
 }
 
 struct WriteGrant {
+    hash: u64,
+    serial: u64,
     deadline: Instant,
     state: Mutex<WriteState>,
 }
@@ -217,6 +219,20 @@ impl MemoryHandle {
             .checked_add(offset)
             .ok_or_else(|| PyValueError::new_err("invalid pool address"))?;
         Ok((ptr, offset, self.used_size()))
+    }
+}
+
+/// The exact generations issued by one full reservation. The manager
+/// discards this snapshot on the first partial completion or replacement.
+#[pyclass(module = "lmcache.v1.distributed._rust_core")]
+#[derive(Default)]
+pub(super) struct WriterBatch(Vec<Option<MemoryHandle>>);
+
+#[pymethods]
+impl WriterBatch {
+    #[new]
+    fn new() -> Self {
+        Self::default()
     }
 }
 
@@ -441,13 +457,17 @@ impl Resident {
     }
 
     fn lock_read(&mut self, now: Instant, ttl: Duration, count: usize) {
+        self.lock_until(now, now + ttl, count);
+    }
+
+    fn lock_until(&mut self, now: Instant, deadline: Instant, count: usize) {
         if !self.is_locked(now) {
             self.readers = 0;
             self.epoch += 1;
             self.prefetched = false;
         }
         self.readers += count;
-        self.deadline = now + ttl;
+        self.deadline = deadline;
     }
 
     fn finish(&mut self, handle: Option<&MemoryHandle>, now: Instant, count: usize) -> Code {
@@ -626,9 +646,7 @@ impl ResidentIndex {
             .from_key_hashed_nocheck(hash, &key)
         {
             let value = Resident {
-                serial: NEXT_RESIDENT
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                    .expect("resident ID exhausted"),
+                serial: staged.grant.serial,
                 block: staged.block,
                 temporary: staged.temporary,
                 readers: 0,
@@ -733,12 +751,23 @@ impl ResidentShard {
 #[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
 pub(super) struct NativeReadDeadline(Instant);
 
-#[derive(Default)]
 struct Index {
     resident: ResidentIndex,
     staging: NativeIndex<ObjectKeyData, Writers, RandomState>,
     staging_bytes: usize,
     eviction: Mutex<Option<EvictionState>>,
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        let resident = ResidentIndex::default();
+        Self {
+            staging: NativeIndex::with_hasher(resident.hash),
+            resident,
+            staging_bytes: 0,
+            eviction: Mutex::default(),
+        }
+    }
 }
 
 impl Drop for Index {
@@ -816,8 +845,28 @@ impl Index {
     ) -> (Code, bool) {
         // Keep the entry through validation so the last writer can transfer
         // its owned key without a second staging lookup. Other tags remain live.
-        let EntryRef::Occupied(mut entry) = self.staging.entry_ref(&key) else {
-            return (Code::Missing, false);
+        // The resident and staging tables share a seed within this index.
+        // A grant from a different manager or before reset can have another
+        // seed. Retry by key on a miss so wrong-state errors are preserved.
+        let hint = handle.and_then(|h| match &h.access {
+            Access::Write(grant) => Some(grant.hash),
+            _ => None,
+        });
+        let mut entry = match hint.and_then(|hash| {
+            match self
+                .staging
+                .raw_entry_mut()
+                .from_key_hashed_nocheck(hash, &key)
+            {
+                StagingEntry::Occupied(entry) => Some(entry),
+                _ => None,
+            }
+        }) {
+            Some(entry) => entry,
+            None => match self.staging.raw_entry_mut().from_key(&key) {
+                StagingEntry::Occupied(entry) => entry,
+                _ => return (Code::Missing, false),
+            },
         };
         let writers = entry.get_mut();
         let Some(staged) = writers.get(tag) else {
@@ -1027,9 +1076,32 @@ impl RustDramL1 {
                 state.staging_bytes += blocks.len() * size;
                 let deadline = Instant::now() + self.write_ttl;
                 let tag: Arc<str> = tag.into();
-                for ((position, key, location), block) in eligible.into_iter().zip(blocks) {
-                    let writers = state.staging.entry(key.into_owned()).or_default();
+                // Acquire one globally unique range per reservation. Only
+                // admitted rows become visible to read slot validation.
+                let first = NEXT_RESIDENT
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        n.checked_add(eligible.len() as u64)
+                    })
+                    .expect("resident ID exhausted");
+                for (ordinal, ((position, key, location), block)) in
+                    eligible.into_iter().zip(blocks).enumerate()
+                {
+                    let hash = location.1;
+                    let writers = match state
+                        .staging
+                        .raw_entry_mut()
+                        .from_key_hashed_nocheck(hash, &key)
+                    {
+                        StagingEntry::Occupied(entry) => entry.into_mut(),
+                        StagingEntry::Vacant(entry) => {
+                            entry
+                                .insert_hashed_nocheck(hash, key.into_owned(), Writers::default())
+                                .1
+                        }
+                    };
                     let grant = Arc::new(WriteGrant {
+                        hash,
+                        serial: first + ordinal as u64,
                         deadline,
                         state: Mutex::new(WriteState {
                             active: true,
@@ -1100,6 +1172,7 @@ impl RustDramL1 {
     /// Keep the exact writer grant inside the returned object. The Python
     /// compatibility view is needed only for tensor/metadata access.
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (batch, size, temporary, tag, allow_resident, layout, pool, base, snapshot=None))]
     fn reserve_writer_leases(
         &self,
         py: Python<'_>,
@@ -1111,7 +1184,8 @@ impl RustDramL1 {
         layout: Py<PyAny>,
         pool: &Bound<'_, PyAny>,
         base: usize,
-    ) -> PyResult<ObjectLeases> {
+        snapshot: Option<PyRefMut<'_, WriterBatch>>,
+    ) -> PyResult<ObjectLeases<PyAny>> {
         // Resident rejection precedes expiry and staged-writer cleanup
         // in reserve_write. Only shortcut this side-effect-free case. A
         // partial match, contention or invalid input takes the normal path.
@@ -1149,7 +1223,7 @@ impl RustDramL1 {
         for handle in &handles {
             let lease = handle
                 .as_ref()
-                .map(|h| ReadLease::from_handle(py, h.clone(), pool.clone().unbind(), base));
+                .map(|h| crate::read_result::lease(py, h.clone(), pool, base).map(Bound::unbind));
             match lease.transpose() {
                 Ok(value) => leases.push(value),
                 Err(error) => {
@@ -1159,7 +1233,23 @@ impl RustDramL1 {
                 }
             }
         }
+        if let Some(mut snapshot) = snapshot {
+            snapshot.0 = handles;
+        }
         Ok((codes, leases))
+    }
+
+    fn _publish_batch(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        snapshot: &mut WriterBatch,
+        tag: &str,
+    ) -> PyResult<(Vec<u32>, Vec<usize>)> {
+        if snapshot.0.len() != batch.len() {
+            return Err(PyValueError::new_err("one writer per key required"));
+        }
+        self.complete_write(py, batch, std::mem::take(&mut snapshot.0), tag, true)
     }
 
     /// Return the positions where another writer already won admission.
@@ -1178,18 +1268,21 @@ impl RustDramL1 {
         &self,
         py: Python<'_>,
         batch: &ObjectKeyBatch,
-        leases: Vec<Option<PyRef<'_, ReadLease>>>,
+        leases: Vec<Option<Py<PyAny>>>,
         tag: &str,
     ) -> PyResult<(Vec<u32>, Vec<usize>)> {
         if leases.len() != batch.keys().len() {
             return Err(PyValueError::new_err("one lease per key required"));
         }
-        // The Python borrows stay on this thread until publication returns.
-        // Only shared Rust references enter the detached transaction.
         let handles = leases
             .iter()
-            .map(|lease| lease.as_ref().map(|l| &l.handle))
-            .collect();
+            .map(|lease| {
+                lease
+                    .as_ref()
+                    .map(|l| crate::read_result::handle(l.bind(py)))
+                    .transpose()
+            })
+            .collect::<PyResult<Vec<_>>>()?;
         self.complete_write(py, batch, handles, tag, true)
     }
 
@@ -1414,7 +1507,7 @@ impl RustDramL1 {
     /// Consume each grant once, directly in its public result tuple. Build
     /// Python objects only after read_outcomes has released the index lock.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (batch, keys, key_type, errors, pool, base, read_locks=None))]
+    #[pyo3(signature = (batch, keys, key_type, errors, pool, base, read_locks=None, order=None))]
     fn read_results<'py>(
         &self,
         batch: &ObjectKeyBatch,
@@ -1424,6 +1517,7 @@ impl RustDramL1 {
         pool: &Bound<'py, PyAny>,
         base: usize,
         read_locks: Option<usize>,
+        order: Option<&mut crate::result_rows::ReadOrder>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if keys.len() != batch.len() {
             return Err(PyValueError::new_err(
@@ -1443,7 +1537,9 @@ impl RustDramL1 {
         if count.is_some()
             && batch.slots.get().is_some()
             && batch.requests.get().is_none()
-            && keys.iter().all(|key| key.get_type().is(key_type))
+            && keys
+                .iter()
+                .all(|key| key.get_type_ptr() == key_type.as_type_ptr())
         {
             let refs = keys
                 .iter()
@@ -1452,23 +1548,33 @@ impl RustDramL1 {
             let _ = batch.requests.set(refs);
         }
         let outcomes = self.read_outcomes(py, batch, count);
+        let mut order =
+            order.filter(|_| batch.requests.get().is_none() && batch.slots.get().is_some());
         let results = crate::result_rows::Rows::new(py, batch.requests.get(), keys.len())?;
-        for (pos, (key, (code, handle))) in keys.iter().zip(outcomes).enumerate() {
+        for (pos, (code, handle)) in outcomes.into_iter().enumerate() {
             if let Some(handle) = handle {
-                let lease =
-                    ReadLease::from_handle(py, handle, pool.clone().unbind(), base)?.into_bound(py);
-                // Pack both borrowed references in one stable-ABI call.
-                // SAFETY: success and lease outlive the call. PyTuple_Pack
-                // returns a new reference or raises an exception.
-                let row = unsafe {
-                    Bound::from_owned_ptr_or_err(
-                        py,
-                        pyo3::ffi::PyTuple_Pack(2, success.as_ptr(), lease.as_ptr()),
-                    )?
-                };
-                results.add(pos, &key, &row)?;
+                let lease = crate::read_result::lease(py, handle, pool, base)?;
+                let row = crate::result_rows::pair(&success, lease)?;
+                if results.try_planned(keys, pos, &row)? {
+                    continue;
+                }
+                let key = keys.get_item(pos)?;
+                if let Some(saved) = order.as_deref_mut() {
+                    if count.is_some() {
+                        saved.capture(pos, &results, &key, &row, key_type)?;
+                        continue;
+                    }
+                    if key.get_type_ptr() == key_type.as_type_ptr()
+                        && saved.insert(pos, &results, &key, &row)?
+                    {
+                        continue;
+                    }
+                }
+                results.dict.set_item(key, row)?;
             } else {
-                results.dict.set_item(key, (error(code)?, py.None()))?;
+                results
+                    .dict
+                    .set_item(keys.get_item(pos)?, (error(code)?, py.None()))?;
             }
         }
         Ok(results.dict)
@@ -1995,6 +2101,9 @@ impl RustDramL1 {
     ) -> Vec<Outcome> {
         self.with_read_index(py, batch, |state| {
             let now = Instant::now();
+            // A public reservation uses one timestamp. Compute its deadline
+            // only once and use the original per-row checks for expiration.
+            let mut deadline = None;
             let slots = batch.slots.get();
             let mut capture =
                 (self.external && count.is_some() && slots.is_none() && batch.len() <= 2048)
@@ -2013,13 +2122,24 @@ impl RustDramL1 {
                         return outcome(Code::Missing);
                     };
                     if let Some(count) = count {
-                        entry.lock_read(now, self.read_ttl, count);
+                        entry.lock_until(
+                            now,
+                            *deadline.get_or_insert_with(|| now + self.read_ttl),
+                            count,
+                        );
                     } else if !entry.is_locked(now) {
                         return outcome(Code::NotReadable);
                     }
                     (
                         Code::Success as u32,
-                        Some(entry.read_handle(count.unwrap_or(0))),
+                        Some(if self.external {
+                            MemoryHandle {
+                                block: Arc::clone(&entry.block),
+                                access: Access::ExternalRead,
+                            }
+                        } else {
+                            entry.read_handle(count.unwrap_or(0))
+                        }),
                     )
                 })
                 .collect();

@@ -294,7 +294,10 @@ class RustDramL1Manager(
                 LeaseLayout,
                 ObjectKeyBatch,
                 ReadLease,
+                ReadOrder,
                 RustDramL1,
+                WriterBatch,
+                _ReadResult,
             )
         except ImportError as exc:
             raise RuntimeError(
@@ -308,8 +311,15 @@ class RustDramL1Manager(
         # The native lease implements the TensorMemoryObj contract, delegating
         # tensor operations to a per-lease view on first access.
         TensorMemoryObj.register(ReadLease)
+        TensorMemoryObj.register(_ReadResult)
         self._read_lease = ReadLease
+        self._read_order = ReadOrder
+        self._recent: tuple[ObjectKeyBatch, ReadOrder] | None = None
         self._lease_layout = LeaseLayout
+        self._writer_batch = WriterBatch
+        self._pending: (
+            tuple[str, list[ObjectKey], WriterBatch, ObjectKeyBatch] | None
+        ) = None
         self._batch_type = ObjectKeyBatch
         self._batch_lock = Lock()
         self._batches: OrderedDict[
@@ -645,8 +655,25 @@ class RustDramL1Manager(
         pool = self._pool
         if pool is None:
             return dict.fromkeys(snapshot, (L1Error.KEY_NOT_EXIST, None))
+        # The batch cache already compared the entire sequence. A new
+        # order, a dead anchor or an ineligible identity gets a new batch.
+        order = None
+        if count is not None:
+            if (
+                snapshot
+                and len(snapshot) <= 2048
+                and type(snapshot[0]) is ObjectKey
+                and not batch._has_read_plan()
+            ):
+                with self._batch_lock:
+                    cached = self._batches.get(id(snapshot[0].identity))
+                if cached is not None and cached[2] is batch:
+                    order = self._read_order(len(snapshot))
+                    self._recent = (batch, order)
+        elif self._recent is not None and self._recent[0] is batch:
+            order = self._recent[1]
         return self._core.read_results(
-            batch, snapshot, ObjectKey, _ERRORS, pool, pool.ptr, count
+            batch, snapshot, ObjectKey, _ERRORS, pool, pool.ptr, count, order
         )
 
     @l1_mgr_synchronized
@@ -677,13 +704,36 @@ class RustDramL1Manager(
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1Error]:
         keys = list(keys)
-        batch = self._batch(keys)
+        prepared = None
+        cached = None
+        if keys and type(keys[0]) is ObjectKey:
+            with self._batch_lock:
+                cached = self._batches.get(id(keys[0].identity))
+            if cached is not None:
+                candidate = cached[2]
+                if candidate._has_read_plan():
+                    prepared = candidate._matched_success(keys, L1Error.SUCCESS)
+        batch = (
+            cached[2]
+            if prepared is not None and cached is not None
+            else self._batch(keys)
+        )
         codes, removed = self._core._release_public(
             batch, validate_read_locks(read_locks)
         )
         all_released = codes.count(_SUCCESS) == len(keys)
         if all_released:
-            results = batch._success_rows(keys, L1Error.SUCCESS, ObjectKey)
+            if (
+                prepared is None
+                and self._recent is not None
+                and self._recent[0] is batch
+            ):
+                prepared = self._recent[1].success(keys, ObjectKey, L1Error.SUCCESS)
+            results = (
+                prepared
+                if prepared is not None
+                else batch._success_rows(keys, L1Error.SUCCESS, ObjectKey)
+            )
             if results is None:
                 results = dict.fromkeys(keys, L1Error.SUCCESS)
         else:
@@ -717,6 +767,7 @@ class RustDramL1Manager(
                 continue
             obj = writers.get(key)
             if obj is not None and not obj.handle.writer_is_active():
+                self._pending = None
                 self._discard(writers.pop(key))
             if not writers:
                 del self._staging[name]
@@ -759,8 +810,28 @@ class RustDramL1Manager(
             for key in keys:
                 self._prune_staging(key, tag)
         flags = list(temporary.values())
+        self._pending = None
+        snapshot = None
+        if (
+            prior is None
+            and type(tag) is str
+            and len(keys) <= 2048
+            and type(keys[0]) is ObjectKey
+        ):
+            with self._batch_lock:
+                plan = self._batches.get(id(keys[0].identity))
+            if plan is not None and plan[2] is batch:
+                snapshot = self._writer_batch()
         codes, objects = self._core.reserve_writer_leases(
-            batch, size, flags, tag, allow_resident, layout, self._pool, self._pool.ptr
+            batch,
+            size,
+            flags,
+            tag,
+            allow_resident,
+            layout,
+            self._pool,
+            self._pool.ptr,
+            snapshot,
         )
         if not objects:
             # The native bridge encodes uniform rejection as one status.
@@ -782,6 +853,8 @@ class RustDramL1Manager(
                 self._staging.setdefault(tag, {}).update(
                     zip(keys, objects, strict=True)
                 )
+                if snapshot is not None:
+                    self._pending = (tag, keys.copy(), snapshot, batch)
             else:
                 for key, code, obj, flag in zip(
                     keys, codes, objects, flags, strict=True
@@ -900,6 +973,7 @@ class RustDramL1Manager(
         self, key: ObjectKey, tag: str, admitted: bool
     ) -> _RustLeasedMemoryObj:
         writers = self._staging[tag]
+        self._pending = None
         obj = writers.pop(key)
         if not writers:
             del self._staging[tag]
@@ -923,24 +997,40 @@ class RustDramL1Manager(
                 return missing
             codes, _ = self._core.publish_writer_leases(batch, [None] * len(keys), tag)
             return dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
-        whole = (
-            writers is not None
-            and len(keys) == len(writers)
-            and (
-                self._batch_type._same_identities(keys, list(writers))
-                if type(keys) is list
-                else all(map(is_, keys, writers))
-            )
-        )
+        # Compare every key against the private, deduplicated reservation
+        # order. Never use the snapshot for a reordered or partial commit.
+        pending, self._pending = self._pending, None
         leases: list[_RustLeasedMemoryObj | None]
-        if whole and writers is not None:
-            leases = list(writers.values())
+        if (
+            pending is not None
+            and type(tag) is str
+            and tag == pending[0]
+            and writers is not None
+            and len(writers) == len(keys)
+            and type(keys) is list
+            and self._batch_type._same_identities(keys, pending[1], ObjectKey)
+        ):
+            whole = True
+            leases = list(writers.values()) if self._listeners else []
+            codes, conflicts = self._core._publish_batch(pending[3], pending[2], tag)
         else:
-            keys = list(dict.fromkeys(keys))
-            leases = list(map((writers or {}).get, keys))
-        codes, conflicts = self._core.publish_writer_leases(
-            self._batch(keys), leases, tag
-        )
+            whole = (
+                writers is not None
+                and len(keys) == len(writers)
+                and (
+                    self._batch_type._same_identities(keys, list(writers))
+                    if type(keys) is list
+                    else all(map(is_, keys, writers))
+                )
+            )
+            if whole and writers is not None:
+                leases = list(writers.values())
+            else:
+                keys = list(dict.fromkeys(keys))
+                leases = list(map((writers or {}).get, keys))
+            codes, conflicts = self._core.publish_writer_leases(
+                self._batch(keys), leases, tag
+            )
         # Matching every distinct key to a successful writer consumes this
         # entire tag, even if the caller rebuilt or reordered the input.
         # Listeners need current keys, while event subscribers also need sizes.
@@ -1179,6 +1269,8 @@ class RustDramL1Manager(
             with self._batch_lock:
                 self._batches.clear()
                 self._pool = None
+            self._pending = None
+            self._recent = None
             self._staging.clear()
             self._quarantine.clear()
             BaseL1Manager.unregister_gauges(self._l1_manager_id)

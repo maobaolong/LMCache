@@ -186,8 +186,10 @@ impl ObjectKeyBatch {
             };
         }
         let rows = crate::result_rows::Rows::new(keys.py(), self.requests.get(), keys.len())?;
-        for (pos, key) in keys.iter().enumerate() {
-            rows.add(pos, &key, value)?;
+        for pos in 0..keys.len() {
+            if !rows.try_planned(keys, pos, value)? {
+                rows.dict.set_item(keys.get_item(pos)?, value)?;
+            }
         }
         Ok(Some(rows.dict))
     }
@@ -195,7 +197,12 @@ impl ObjectKeyBatch {
     // Compare snapshots by identity. Equal values can belong to distinct
     // requests and identity comparison never invokes user-defined __eq__.
     #[staticmethod]
-    fn _same_identities(previous: &Bound<'_, PyList>, current: &Bound<'_, PyList>) -> bool {
+    #[pyo3(signature=(previous,current,exact=None))]
+    fn _same_identities(
+        previous: &Bound<'_, PyList>,
+        current: &Bound<'_, PyList>,
+        exact: Option<&Bound<'_, pyo3::types::PyType>>,
+    ) -> bool {
         let len = previous.len();
         if len != current.len() {
             return false;
@@ -206,14 +213,35 @@ impl ObjectKeyBatch {
             // in bounds, and no Python callback can mutate either list here.
             // Only compare the borrowed pointers, never retain them.
             (0..len as isize).all(|i| unsafe {
-                pyo3::ffi::PyList_GetItem(previous.as_ptr(), i)
-                    == pyo3::ffi::PyList_GetItem(current.as_ptr(), i)
+                let key = pyo3::ffi::PyList_GetItem(previous.as_ptr(), i);
+                key == pyo3::ffi::PyList_GetItem(current.as_ptr(), i)
+                    && exact.is_none_or(|ty| pyo3::ffi::Py_TYPE(key) == ty.as_type_ptr())
             })
         }
         #[cfg(Py_GIL_DISABLED)]
         {
-            previous.iter().zip(current.iter()).all(|(a, b)| a.is(&b))
+            previous
+                .iter()
+                .zip(current.iter())
+                .all(|(a, b)| a.is(&b) && exact.is_none_or(|ty| a.get_type().is(ty)))
         }
+    }
+
+    /// Build uniform status rows while comparing the live request keys.
+    /// A mismatch discards the dictionary before any lock is released.
+    fn _matched_success<'py>(
+        &self,
+        keys: &Bound<'py, PyList>,
+        value: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(requests) = self.requests.get().filter(|plan| plan.len() == keys.len()) else {
+            return Ok(None);
+        };
+        crate::result_rows::Rows::matched(keys, requests, value)
+    }
+
+    fn _has_read_plan(&self) -> bool {
+        self.requests.get().is_some()
     }
 
     fn _matches_read_keys(&self, keys: &Bound<'_, PyList>) -> bool {
