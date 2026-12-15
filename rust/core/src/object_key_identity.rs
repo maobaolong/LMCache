@@ -324,6 +324,11 @@ impl ObjectKeyIdentity {
     }
 
     #[getter]
+    fn has_tags(&self) -> bool {
+        !self.data.context.fields.tags.is_empty()
+    }
+
+    #[getter]
     fn tags<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         py.import("lmcache.v1.common.frozen_dict")?
             .getattr("FrozenDict")?

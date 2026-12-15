@@ -842,3 +842,19 @@ def test_resident_rejection_allows_explicit_and_partial_writes(
     retry = l1.reserve_write([a], [False], _LAYOUT, allow_resident=True)
     assert retry[a][0] is L1Error.SUCCESS
     assert l1.finish_write([a, c]) == dict.fromkeys([a, c], L1Error.SUCCESS)
+
+
+def test_policy_keys_preserve_tags_and_private_snapshots(l1: RustDramL1Manager) -> None:
+    # First Party
+    from lmcache.v1.distributed.l1_manager.rust_dram import _policy_key
+
+    empty = ObjectKey(b"a", "m", 3, 7, "tenant")
+    tagged = ObjectKey(b"a", "m", 3, 7, "tenant", tags={"zone": "us"})
+    batch = l1.batch_from_keys([empty, tagged])
+    assert not batch[0].has_tags and batch[1].has_tags
+    assert _policy_key(batch[0]) == empty
+    assert (
+        _policy_key(batch[0]).identity.tags is not _policy_key(batch[0]).identity.tags
+    )
+    assert _policy_key(batch[1]) == tagged
+    assert _policy_key(tagged.identity) == tagged

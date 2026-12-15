@@ -96,7 +96,9 @@ def _policy_key(
         kv_rank=identity.kv_rank,
         object_group_id=identity.object_group_id,
         cache_salt=identity.cache_salt,
-        tags=identity.tags,
+        # The native tags getter imports FrozenDict and builds a snapshot.
+        # Let the public constructor create the private empty map once.
+        tags=identity.tags if getattr(identity, "has_tags", True) else None,
         extra_attributes=extra_attributes,
     )
 
