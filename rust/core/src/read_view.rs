@@ -80,22 +80,6 @@ pub(super) struct ReadFrame {
 }
 
 impl ReadFrame {
-    pub(super) fn capture(rows: &Bound<'_, PyDict>, n: usize) -> Option<Self> {
-        if rows.len() != n {
-            return None;
-        }
-        let mut items = Vec::with_capacity(n);
-        for (key, row) in rows.iter() {
-            let row = row.cast_into::<PyTuple>().ok()?;
-            let value = row.get_item(1).ok()?.cast_into::<ReadView>().ok()?;
-            items.push((key.unbind(), row.unbind(), value.unbind()));
-        }
-        Some(Self {
-            rows: rows.clone().unbind(),
-            items,
-        })
-    }
-
     pub(super) fn handle(&self, pos: usize) -> &MemoryHandle {
         &self.items[pos].2.get().handle
     }
@@ -121,6 +105,8 @@ impl ReadFrame {
     }
 }
 
+pub(super) type Results<'py> = (Bound<'py, PyDict>, Option<Py<ReadFrame>>);
+
 pub(super) fn assemble<'py>(
     keys: &Bound<'py, PyList>,
     outcomes: Vec<(u32, Option<MemoryHandle>)>,
@@ -128,9 +114,13 @@ pub(super) fn assemble<'py>(
     make_view: Py<PyAny>,
     pool: Py<PyAny>,
     owner: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+    capture: bool,
+) -> PyResult<Results<'py>> {
     let py = keys.py();
     let result = PyDict::new(py);
+    // Retain typed anchors as the rows are built. A missing handle or a
+    // duplicate dictionary key makes this frame ineligible for reuse.
+    let mut items = capture.then(|| Vec::with_capacity(keys.len()));
     let factory = Arc::new(Factory {
         make_view,
         pool,
@@ -146,10 +136,28 @@ pub(super) fn assemble<'py>(
                 factory: factory.clone(),
                 materialized: OnceLock::new(),
             };
-            result.set_item(key, (&success, view))?;
+            if let Some(items) = &mut items {
+                let value = Bound::new(py, view)?;
+                let row = (&success, &value).into_pyobject(py)?;
+                result.set_item(&key, &row)?;
+                items.push((key.unbind(), row.unbind(), value.unbind()));
+            } else {
+                result.set_item(key, (&success, view))?;
+            }
         } else {
+            items = None;
             result.set_item(key, (errors.get_item(code)?, py.None()))?;
         }
     }
-    Ok(result)
+    if let Some(items) =
+        items.filter(|items| items.len() == result.len() && items.len() == keys.len())
+    {
+        let rows = result.copy()?;
+        let frame = ReadFrame {
+            rows: result.unbind(),
+            items,
+        };
+        return Ok((rows, Some(Py::new(py, frame)?)));
+    }
+    Ok((result, None))
 }

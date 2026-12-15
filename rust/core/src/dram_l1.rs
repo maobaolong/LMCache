@@ -1097,8 +1097,8 @@ impl RustDramL1 {
             .iter()
             .any(|(_, handle)| handle.is_some())
             .then(|| WriteBatch(outcomes.iter().map(|(_, h)| h.clone()).collect()));
-        match crate::read_view::assemble(keys, outcomes, errors, make_view, pool, owner) {
-            Ok(rows) => Ok((Some(rows), grants)),
+        match crate::read_view::assemble(keys, outcomes, errors, make_view, pool, owner, false) {
+            Ok((rows, _)) => Ok((Some(rows), grants)),
             Err(error) => {
                 if let Some(grants) = grants {
                     self.complete_grants(py, batch, &grants.0, "", false, vec![]);
@@ -1343,13 +1343,7 @@ impl RustDramL1 {
         } else {
             self.read_outcomes(py, batch, count)
         };
-        let rows = crate::read_view::assemble(&captured, outcomes, errors, make_view, pool, owner)?;
-        if hot {
-            if let Some(frame) = crate::read_view::ReadFrame::capture(&rows, captured.len()) {
-                return Ok((rows.copy()?, Some(Py::new(py, frame)?)));
-            }
-        }
-        Ok((rows, None))
+        crate::read_view::assemble(&captured, outcomes, errors, make_view, pool, owner, hot)
     }
 
     /// Export read results as two arrays to avoid a Python tuple per key.
