@@ -825,3 +825,20 @@ def test_rejected_writers_do_not_consume_prior_grants(l1: RustDramL1Manager) -> 
     assert list(busy) == [b, a]
     assert all(value == (L1Error.KEY_NOT_WRITABLE, None) for value in busy.values())
     assert l1.finish_write([a, b]) == dict.fromkeys([a, b], L1Error.SUCCESS)
+
+
+@pytest.mark.parametrize("l1", [4], indirect=True)
+def test_resident_rejection_allows_explicit_and_partial_writes(
+    l1: RustDramL1Manager,
+) -> None:
+    a, b, c = [ObjectKey(k, "m", 0) for k in (b"a", b"b", b"c")]
+    l1.reserve_write([a, b], [False] * 2, _LAYOUT)
+    assert l1.finish_write([a, b]) == dict.fromkeys([a, b], L1Error.SUCCESS)
+    blocked = l1.reserve_write([b, a], [False] * 2, _LAYOUT)
+    assert list(blocked.values()) == [(L1Error.KEY_NOT_WRITABLE, None)] * 2
+    mixed = l1.reserve_write([b, c], [False] * 2, _LAYOUT)
+    assert mixed[b] == (L1Error.KEY_NOT_WRITABLE, None)
+    assert mixed[c][0] is L1Error.SUCCESS
+    retry = l1.reserve_write([a], [False], _LAYOUT, allow_resident=True)
+    assert retry[a][0] is L1Error.SUCCESS
+    assert l1.finish_write([a, c]) == dict.fromkeys([a, c], L1Error.SUCCESS)

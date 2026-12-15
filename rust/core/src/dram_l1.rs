@@ -1100,6 +1100,22 @@ impl RustDramL1 {
         pool: &Bound<'_, PyAny>,
         base: usize,
     ) -> PyResult<ObjectLeases> {
+        // Resident rejection precedes expiry and staged-writer cleanup
+        // in reserve_write. Only shortcut this side-effect-free case. A
+        // partial match, contention or invalid input takes the normal path.
+        if !allow_resident
+            && self.external
+            && size > 0
+            && temporary.len() == batch.len()
+            && (1..=2048).contains(&batch.len())
+            && self.state.try_write().is_ok_and(|mut state| {
+                batch
+                    .keys()
+                    .all(|key| state.resident.get_mut(&key).is_some())
+            })
+        {
+            return Ok((vec![Code::NotWritable as u32], Vec::new()));
+        }
         let outcomes = self.reserve_write(
             py,
             batch,
