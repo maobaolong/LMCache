@@ -234,6 +234,19 @@ pub(super) struct WriterBatch(Vec<Option<MemoryHandle>>);
 
 #[pymethods]
 impl WriterBatch {
+    /// Check the actual live grants without creating a Python handle or
+    /// a compatibility view for every retry. Same active bit as the scalar
+    /// check. Expiration and revocation belong to the registry operations.
+    #[staticmethod]
+    fn _all_active(leases: &Bound<'_, PyList>) -> PyResult<bool> {
+        for lease in leases.iter() {
+            if !crate::read_result::handle(&lease)?.writer_is_active() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     #[staticmethod]
     fn _writer_rows<'py>(
         keys: &Bound<'py, PyList>,

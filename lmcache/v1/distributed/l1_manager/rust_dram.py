@@ -795,6 +795,22 @@ class RustDramL1Manager(
             if not writers:
                 del self._staging[name]
 
+    def _prune_retries(self, keys: list[ObjectKey], tag: str) -> None:
+        # With the manager lock held, a tag whose writers are all active
+        # has nothing to discard. Bound the scan for a small retry against
+        # a large tag. Any revoked grant takes the per-key quarantine path.
+        writers = self._staging.get(tag)
+        if (
+            writers
+            and type(tag) is str
+            and len(writers) <= min(2048, len(keys) * 2)
+            and self._batch_type._same_identities(keys, keys, ObjectKey)
+            and self._writer_batch._all_active(list(writers.values()))
+        ):
+            return
+        for key in keys:
+            self._prune_staging(key, tag)
+
     def _has_writer(self, key: ObjectKey) -> bool:
         return any(key in writers for writers in self._staging.values())
 
@@ -830,8 +846,7 @@ class RustDramL1Manager(
             # Release the adapter's own reference before retrying allocation.
             # Exposed views and quarantined writers still retain their leases.
             self._core.reap_expired_writers(batch, tag)
-            for key in keys:
-                self._prune_staging(key, tag)
+            self._prune_retries(keys, tag)
         flags = list(temporary.values())
         self._pending = None
         snapshot = None
@@ -859,15 +874,13 @@ class RustDramL1Manager(
         if not objects:
             # The native bridge encodes uniform rejection as one status.
             if retry:
-                for key in keys:
-                    self._prune_staging(key, tag)
+                self._prune_retries(keys, tag)
             return dict.fromkeys(temporary, (_ERRORS[codes[0]], None))
         results: dict[ObjectKey, L1OperationResult] = {}
         successful = []
         try:
             if retry:
-                for key in keys:
-                    self._prune_staging(key, tag)
+                self._prune_retries(keys, tag)
             if codes.count(_SUCCESS) == len(keys) and not any(flags):
                 rows = self._writer_batch._writer_rows(
                     keys, objects, L1Error.SUCCESS, ObjectKey
