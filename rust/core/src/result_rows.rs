@@ -126,7 +126,7 @@ impl<'py, 'a> Rows<'py, 'a> {
         let rows = Self::new(py, None, keys.len())?;
         let attr = pyo3::intern!(py, "_hash_value");
         for key in keys.iter() {
-            if key.get_type().is(key_type) {
+            if key.get_type_ptr() == key_type.as_type_ptr() {
                 let cached = key.getattr(attr)?;
                 if !cached.is_none() {
                     let hash = cached.extract::<isize>()?;
