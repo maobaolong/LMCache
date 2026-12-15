@@ -1331,7 +1331,7 @@ impl RustDramL1 {
             let _ = batch.requests.set(refs);
         }
         let outcomes = self.read_outcomes(py, batch, count);
-        let results = crate::result_rows::Rows::new(py, batch.requests.get());
+        let results = crate::result_rows::Rows::new(py, batch.requests.get(), keys.len())?;
         for (pos, (key, (code, handle))) in keys.iter().zip(outcomes).enumerate() {
             if let Some(handle) = handle {
                 let lease = ReadLease::from_handle(py, handle, pool.clone().unbind(), base)?;

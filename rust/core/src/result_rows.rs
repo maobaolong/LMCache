@@ -10,6 +10,14 @@ pub(super) type Request = (Py<PyWeakrefReference>, isize);
 type Insert =
     unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject, isize) -> libc::c_int;
 
+type Presize = unsafe extern "C" fn(isize) -> *mut PyObject;
+
+#[derive(Clone, Copy)]
+struct Api {
+    insert: Insert,
+    presize: Presize,
+}
+
 /// Interpreter-specific acceleration, isolated from the abi3 linkage.
 /// Only use the CPython 3.12 GIL build whose headers match this signature.
 #[cfg(all(
@@ -18,8 +26,8 @@ type Insert =
     not(PyPy),
     not(GraalPy)
 ))]
-fn insert_api(py: Python<'_>) -> Option<Insert> {
-    static API: std::sync::OnceLock<Option<Insert>> = std::sync::OnceLock::new();
+fn insert_api(py: Python<'_>) -> Option<Api> {
+    static API: std::sync::OnceLock<Option<Api>> = std::sync::OnceLock::new();
     *API.get_or_init(|| {
         if py.version_info().minor != 12 {
             return None;
@@ -28,10 +36,14 @@ fn insert_api(py: Python<'_>) -> Option<Insert> {
         // A missing private symbol always selects normal dictionary insertion.
         unsafe {
             let address = libc::dlsym(libc::RTLD_DEFAULT, c"_PyDict_SetItem_KnownHash".as_ptr());
-            if address.is_null() {
+            let size = libc::dlsym(libc::RTLD_DEFAULT, c"_PyDict_NewPresized".as_ptr());
+            if address.is_null() || size.is_null() {
                 return None;
             }
-            Some(std::mem::transmute::<*mut libc::c_void, Insert>(address))
+            Some(Api {
+                insert: std::mem::transmute::<*mut libc::c_void, Insert>(address),
+                presize: std::mem::transmute::<*mut libc::c_void, Presize>(size),
+            })
         }
     })
 }
@@ -41,7 +53,7 @@ fn insert_api(py: Python<'_>) -> Option<Insert> {
     not(PyPy),
     not(GraalPy)
 )))]
-fn insert_api(_: Python<'_>) -> Option<Insert> {
+fn insert_api(_: Python<'_>) -> Option<Api> {
     None
 }
 
@@ -50,13 +62,29 @@ pub(super) struct Rows<'py, 'a> {
     plan: Option<(Insert, &'a [Request])>,
 }
 impl<'py, 'a> Rows<'py, 'a> {
-    pub(super) fn new(py: Python<'py>, requests: Option<&'a Vec<Request>>) -> Self {
-        let plan = requests.and_then(|r| insert_api(py).map(|insert| (insert, r.as_slice())));
-        Self {
-            dict: PyDict::new(py),
-            plan,
+    pub(super) fn new(
+        py: Python<'py>,
+        requests: Option<&'a Vec<Request>>,
+        len: usize,
+    ) -> PyResult<Self> {
+        if let Some(api) = insert_api(py) {
+            // SAFETY: len is the size of a Python list and therefore fits
+            // Py_ssize_t. The result is an owned dict or a Python exception.
+            let dict = unsafe {
+                Bound::from_owned_ptr_or_err(py, (api.presize)(len as isize))?
+                    .cast_into_unchecked::<PyDict>()
+            };
+            return Ok(Self {
+                dict,
+                plan: requests.map(|r| (api.insert, r.as_slice())),
+            });
         }
+        Ok(Self {
+            dict: PyDict::new(py),
+            plan: None,
+        })
     }
+
     pub(super) fn add(
         &self,
         pos: usize,

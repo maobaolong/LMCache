@@ -180,7 +180,7 @@ impl ObjectKeyBatch {
         if self.requests.get().is_none() {
             return Ok(None);
         }
-        let rows = crate::result_rows::Rows::new(keys.py(), self.requests.get());
+        let rows = crate::result_rows::Rows::new(keys.py(), self.requests.get(), keys.len())?;
         for (pos, key) in keys.iter().enumerate() {
             rows.add(pos, &key, value)?;
         }
