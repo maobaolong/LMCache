@@ -681,7 +681,9 @@ class MPCacheServerContext:
             return None
         check_chunk_hash_key(self, key)
         registry = self.layout_desc_registry
-        registration = registry.require_registration(key.model_name, key.world_size, engine_id)
+        registration = registry.require_registration(
+            key.model_name, key.world_size, engine_id
+        )
         token_hasher = registration.token_hasher
         chunk_size = token_hasher.chunk_size
         if key.start < 0 or key.start % chunk_size or key.end < key.start:

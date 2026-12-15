@@ -7,7 +7,12 @@ The standalone prototype index remains available for direct comparisons.
 
 ## Building
 
-Set `LMCACHE_BUILD_RUST_CORE=1` during the LMCache build. For development
+The Linux CUDA and Apple Silicon CPU release wheels bundle the extension.
+A regular source install defaults to Python. Set `LMCACHE_BUILD_RUST_CORE=1`
+to build it from source with Rust 1.83 or newer. This also works with
+`NO_GPU_EXT=1`. Setting `NO_NATIVE_EXT=1` omits the extension.
+
+For development
 with a Linux LMCache environment, Python 3.12, Rust 1.100 and the test
 dependencies installed, the extension can also be built from the project root.
 
@@ -17,7 +22,7 @@ export CARGO_TARGET_DIR="$PWD/rust/core/target"
 cargo build --manifest-path rust/core/Cargo.toml --locked --release
 cp "$CARGO_TARGET_DIR/release/liblmcache_rust_core.so" "lmcache/v1/distributed/_rust_core$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')"
 python lmcache/v1/transport/grpc/_proto_gen/_generate.py
-PYTHONPATH=. python -m pytest --noconftest -q tests/v1/distributed/l1_manager/test_stage_cost.py tests/v1/distributed/l1_manager/test_rust_dram_config.py tests/v1/distributed/storage_controllers/test_controller_state.py
+PYTHONPATH=. python -m pytest --noconftest -q tests/v1/distributed/rust_core_contract tests/v1/distributed/l1_manager/test_stage_cost.py tests/v1/distributed/l1_manager/test_rust_dram_config.py tests/v1/distributed/storage_controllers/test_controller_state.py
 ```
 
 On macOS, use the compiled .dylib as the copy source. Use a fixed private

@@ -79,7 +79,9 @@ class GpuDmaContext(DMAContext):
         if batch_memcpy_available() and direct_transfer_supported(
             self._cache_context,
             transfer.object_group_id,
-            transfer.memory_objs if start == 0 and end == len(transfer.memory_objs) else transfer.memory_objs[start:end],
+            transfer.memory_objs
+            if start == 0 and end == len(transfer.memory_objs)
+            else transfer.memory_objs[start:end],
             transfer.block_ids_host,
         ):
             run_direct_transfer(

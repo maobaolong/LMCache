@@ -1134,11 +1134,15 @@ class LMCacheDrivenTransferModule(
         gids = list(range(num_object_groups))
         native_owner = (
             self._ctx.storage_manager.native_request_write_l1()
-            if isinstance(key, IPCCacheServerKey) and key.chunk_hashes and not key.has_unfull_chunk(chunk_size)
+            if isinstance(key, IPCCacheServerKey)
+            and key.chunk_hashes
+            and not key.has_unfull_chunk(chunk_size)
             else None
         )
         native_batches = (
-            self._ctx.resolve_native_obj_keys(key, gids, entry.engine_id) if native_owner else None
+            self._ctx.resolve_native_obj_keys(key, gids, entry.engine_id)
+            if native_owner
+            else None
         )
         # Repeated wire hashes use the legacy store's dictionary semantics.
         if native_batches is not None and any(
@@ -1146,7 +1150,9 @@ class LMCacheDrivenTransferModule(
         ):
             native_batches = None
         obj_keys_per_obj_group = (
-            self._ctx.resolve_obj_keys(key, gids, entry.token_hasher, entry.engine_id) if native_batches is None else []
+            self._ctx.resolve_obj_keys(key, gids, entry.token_hasher, entry.engine_id)
+            if native_batches is None
+            else []
         )
         unfull_obj_keys = (
             self._ctx.resolve_unfull_chunk_obj_keys(
@@ -1591,14 +1597,18 @@ class LMCacheDrivenTransferModule(
         if capture is not None and num_object_groups == 1:
             batches = self._ctx.resolve_native_obj_keys(key, [0], entry.engine_id)
             if batches is None and not key.chunk_hashes:
-                (legacy,) = self._ctx.resolve_obj_keys(key, [0], entry.token_hasher, entry.engine_id)
+                (legacy,) = self._ctx.resolve_obj_keys(
+                    key, [0], entry.token_hasher, entry.engine_id
+                )
                 batches = [capture.owner.batch_from_keys(legacy)]
             start = key.start // chunk_size
             if batches is None or not capture.match(batches[0], start):
                 raise InvalidRequestError("RETRIEVE does not match the native lookup")
             native_batch = batches[0]
         obj_keys_per_obj_group = (
-            self._ctx.resolve_obj_keys(key, list(range(num_object_groups)), entry.token_hasher, entry.engine_id)
+            self._ctx.resolve_obj_keys(
+                key, list(range(num_object_groups)), entry.token_hasher, entry.engine_id
+            )
             if native_batch is None
             else []
         )
@@ -1746,9 +1756,7 @@ class LMCacheDrivenTransferModule(
             total_bytes = 0
             retrieve_succeeded = True
             native_release = (
-                capture.claim(
-                    key.start // chunk_size, len(native_batch), whole=True
-                )
+                capture.claim(key.start // chunk_size, len(native_batch), whole=True)
                 if native_batch is not None and capture is not None
                 else None
             )
@@ -1845,11 +1853,20 @@ class LMCacheDrivenTransferModule(
                 retrieve_succeeded = False
             finally:
                 native_completion = None
-                if native_release is not None and len(native_release) and capture is not None:
+                if (
+                    native_release is not None
+                    and len(native_release)
+                    and capture is not None
+                ):
                     native_completion = partial(
                         self._schedule_native_completion,
                         cache_context.cupy_stream,
-                        partial(self._complete_native_read, capture, native_release, native_buffers)
+                        partial(
+                            self._complete_native_read,
+                            capture,
+                            native_release,
+                            native_buffers,
+                        )
                         if native_buffers is not None
                         else partial(capture.finish, native_release),
                     )

@@ -16,8 +16,8 @@ import logging
 import pytest
 
 # First Party
-from lmcache.v1.common.memory_management import HostMemoryBatch
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
+from lmcache.v1.common.memory_management import HostMemoryBatch
 from lmcache.v1.multiprocess.object_group_transfer import (
     direct_copy,
     direct_transfer_supported,

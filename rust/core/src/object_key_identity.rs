@@ -296,7 +296,7 @@ impl ObjectKeyIdentity {
 
     #[getter]
     fn tags<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        py.import("lmcache.v1.utils.frozen_dict")?
+        py.import("lmcache.v1.common.frozen_dict")?
             .getattr("FrozenDict")?
             .call1((self.tags_dict(py)?,))
     }

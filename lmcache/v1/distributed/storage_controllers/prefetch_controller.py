@@ -679,7 +679,6 @@ class PrefetchController(StorageControllerInterface):
         # published instead of busy-polling QUERY_PREFETCH_STATUS.
         self._prefetch_results_lock = threading.Lock()
         self._prefetch_results_cv = threading.Condition(self._prefetch_results_lock)
-        self._requests_awaiting_result: set[PrefetchRequestId] = set()
         self._completed_results: dict[PrefetchRequestId, PrefetchResult] = {}
         # Requests whose result is not yet published and is still wanted by a
         # caller (not abandoned).  Guarded by the results lock.
@@ -724,7 +723,6 @@ class PrefetchController(StorageControllerInterface):
                 ),
             )
 
-        self._admission_listener = _AdmissionWakeListener(self._wake_pending_admission)
         self._stop_flag = threading.Event()
         self._admission_listener = _AdmissionWakeListener(self._wake_pending_admission)
         self._thread = threading.Thread(
@@ -965,9 +963,6 @@ class PrefetchController(StorageControllerInterface):
         for manager in self._l1_managers.values():
             manager.unregister_listener(self._admission_listener)
         self._cleanup_in_flight_requests()
-        for manager in self._l1_managers.values():
-            if hasattr(manager, "unregister_listener"):
-                manager.unregister_listener(self._admission_listener)
         self._queue.clear()
         self._submission_efd.close()
         self._adapter_ctrl_efd.close()

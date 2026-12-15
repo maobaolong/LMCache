@@ -2,8 +2,10 @@
 """Cross the real gRPC request boundary with packed native keys."""
 
 # Standard
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import replace
+from queue import Queue
 from unittest.mock import MagicMock
 
 # Third Party
@@ -23,6 +25,10 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    current_dma_contexts,
+)
+from lmcache.v1.multiprocess.object_group_transfer.engines import TransferEngine
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 
 
@@ -45,8 +51,11 @@ def test_native_request_store_lookup_retrieve_and_release(
     )
     layout = MemoryLayoutDesc([torch.Size([4096])], [torch.uint8])
     with ExitStack() as close:
-        ctx = MPCacheServerContext(config, chunk_size=2)
+        ctx = MPCacheServerContext(config, chunk_size=8)
         close.callback(ctx.close)
+        # A second model uses the server default. The packed path must use
+        # this request's registration for lookup, transfer and release.
+        ctx.layout_desc_registry.register("other", 1, layout, 8, "blake3")
         ctx.layout_desc_registry.register("model", 1, layout, 2, "blake3")
         lookup = LookupModule(ctx)
         close.callback(lookup.close)
@@ -62,7 +71,13 @@ def test_native_request_store_lookup_retrieve_and_release(
         attn = ctx.layout_desc_registry.find_attn_desc("model", 1)
         device.kv_layer_groups_manager.get_attn_desc.return_value = attn
         backend = MagicMock()
-        entry = ContextEntry(device, "model", 1, event_backend=backend)
+        entry = ContextEntry(
+            device,
+            "model",
+            1,
+            ctx.layout_desc_registry.get_token_hasher("model", 1),
+            event_backend=backend,
+        )
         monkeypatch.setattr(module, "get_and_touch_context_entry", lambda _: entry)
         monkeypatch.setattr(transfer, "torch_dev", MagicMock())
         monkeypatch.setattr(transfer, "get_layout_desc", lambda *a, **k: layout)
@@ -128,7 +143,27 @@ def test_native_request_store_lookup_retrieve_and_release(
             client.free_lookup_locks(first, 1, ()).result(timeout=5)
             assert owner.report_status()["read_locked_count"] == 2
         worker = replace(second, worker_id=0)
-        assert client.retrieve(worker, 1, [[1, 2]], b"event", 0).result(timeout=5)[1]
+        # Hold the DMA reports back. A repeated report from the first
+        # engine must not enqueue a release on behalf of the second.
+        reports: Queue[Callable[[bool], None]] = Queue()
+
+        def defer_transfer(*args: object, **kwargs: object) -> None:
+            contexts = current_dma_contexts()
+            assert contexts is not None
+            for engine in (TransferEngine.GPU_DMA, TransferEngine.NIC_DMA):
+                dma = MagicMock()
+                dma.flush.side_effect = reports.put
+                contexts.get(engine, MagicMock(return_value=dma))
+
+        device.transfer_object_group.side_effect = defer_transfer
+        reply = client.retrieve(worker, 1, [[1, 2]], b"event", 0)
+        first_done, last_done = reports.get(timeout=5), reports.get(timeout=5)
+        first_done(True)
+        first_done(True)
+        assert not queued
+        assert owner.report_status()["read_locked_count"] == 2
+        last_done(True)
+        assert reply.result(timeout=5)[1]
         assert owner.report_status()["read_locked_count"] == 2
         ticket = queued.pop()
         module._finish_native_request(ticket)

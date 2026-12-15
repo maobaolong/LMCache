@@ -19,6 +19,7 @@ import torch
 
 # First Party
 from lmcache import device_ops
+from lmcache.v1.common.frozen_dict import FrozenDict
 from lmcache.v1.common.memory_management import HostMemoryBatch
 from lmcache.v1.distributed.api import (
     L1BackendType,
@@ -46,9 +47,6 @@ from lmcache.v1.distributed.l1_manager.base import (
     next_l1_manager_id,
     validate_read_locks,
 )
-from lmcache.v1.memory_allocators.mixed_memory_allocator import (
-    MixedMemoryAllocator,
-)
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,
@@ -58,7 +56,9 @@ from lmcache.v1.memory_management import (
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 from lmcache.v1.mp_observability.otel_init import register_gauge
-from lmcache.v1.utils.frozen_dict import FrozenDict
+from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
+    MixedMemoryAllocator,
+)
 
 if TYPE_CHECKING:
     # First Party

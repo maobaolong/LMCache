@@ -1136,7 +1136,9 @@ class LookupModule(DiscoverableModule, EngineModule):
                 EventType.MP_LOOKUP_PREFETCH_END
             ):
                 found_count = job.start_chunk + len(native.batch)
-                session = self._ctx.session_manager.get_or_create(job.request_id)
+                session = self._ctx.session_manager.get_or_create(
+                    job.request_id, job.token_hasher
+                )
                 session.record_prefetch_result(found_count, (0,), native_read=native)
                 return found_count * job.chunk_size
         result = self._ctx.storage_manager.query_prefetch_status(job.handle)

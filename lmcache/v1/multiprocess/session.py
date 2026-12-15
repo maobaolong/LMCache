@@ -27,9 +27,9 @@ from lmcache.v1.distributed.api import ObjectKey
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.multiprocess.engine_context import LayoutDescEntry
     from lmcache.v1.distributed._rust_core import NativeReadDeadline, ObjectKeyBatch
     from lmcache.v1.distributed.l1_manager.rust_dram import RustDramL1Manager
+    from lmcache.v1.multiprocess.engine_context import LayoutDescEntry
 
 
 @dataclass

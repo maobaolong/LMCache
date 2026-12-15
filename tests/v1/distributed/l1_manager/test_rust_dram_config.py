@@ -16,6 +16,7 @@ import torch
 # First Party
 from lmcache import torch_dev, torch_device_type
 from lmcache.v1.distributed.api import (
+    UNFULL_CHUNK_ATTRIBUTE,
     GroupedObjectKeys,
     MemoryLayoutDesc,
     ObjectKey,
@@ -534,9 +535,13 @@ def test_storage_controllers_round_trip_through_l2(
             assert storage.add_l2_adapter(adapter_config) != 0
         (l1,) = storage.l1_managers()
         key = ObjectKey(b"stored", "model", 0)
-        reservations = storage.reserve_write([key], _LAYOUT)
-        assert key in reservations
-        storage.finish_write([key], l1_owners_of(reservations))
+        tail = ObjectKey(
+            b"partial", "model", 0, extra_attributes={UNFULL_CHUNK_ATTRIBUTE: True}
+        )
+        keys = [key, tail]
+        reservations = storage.reserve_write(keys, _LAYOUT)
+        assert set(reservations) == set(keys)
+        storage.finish_write(keys, l1_owners_of(reservations))
         del reservations
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -549,6 +554,11 @@ def test_storage_controllers_round_trip_through_l2(
             time.sleep(0.01)
         else:
             pytest.fail("The L2 store did not complete")
+        # Both keys were in the same notification. Only the full chunk
+        # may reach L2, including with the native controller and planner.
+        assert status["l2_adapters"][0]["stored_object_count"] == 1
+        assert l1.reserve_read([tail])[tail][0] is L1Error.SUCCESS
+        l1.finish_read([tail])
         storage.clear()
         assert l1.get_memory_usage()[0] == 0
         handle = storage.submit_prefetch_task(
