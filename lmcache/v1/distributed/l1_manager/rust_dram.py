@@ -2,12 +2,12 @@
 """Bridge the distributed storage manager to an opt-in Rust DRAM index."""
 
 # Standard
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Iterable
-from functools import cached_property, lru_cache
+from functools import cached_property, lru_cache, wraps
 from itertools import repeat
 from operator import is_
-from threading import Lock, RLock
+from threading import Condition, Lock, RLock, get_ident
 from typing import TYPE_CHECKING, overload
 import ctypes
 import time
@@ -299,6 +299,68 @@ class RustTransferBatch(HostMemoryBatch):
         return self._objects.values()
 
 
+class _ReadTurns:
+    """Limit lock handoffs between readers without queuing writers here.
+
+    Short calls can run back to back while the next reader wakes. When
+    the time budget runs out, only the first waiter can start a turn.
+    The manager's RLock still protects every operation, including callbacks.
+    """
+
+    def __init__(self) -> None:
+        self._gate = RLock()
+        self._waiting: deque[Condition] = deque()
+        self._spare: Condition | None = None
+        self.owner: int | None = None
+        self._until = 0
+        self.hot = False
+
+    def __enter__(self) -> None:
+        with self._gate:
+            if self.owner is not None or (
+                self._waiting and time.monotonic_ns() >= self._until
+            ):
+                # The last successful waiter has left its condition empty.
+                # Reuse one under the gate without retaining worker threads.
+                turn, self._spare = self._spare or Condition(self._gate), None
+                self._waiting.append(turn)
+                try:
+                    while self.owner is not None or self._waiting[0] is not turn:
+                        turn.wait()
+                    # Spend at most 0.5 ms on bypasses. Shorten the window
+                    # for a deep queue to limit cumulative head-of-line delay.
+                    budget = min(500_000, 4_000_000 // len(self._waiting))
+                    self._until = time.monotonic_ns() + budget
+                    self.owner = get_ident()
+                    self._spare = turn
+                finally:
+                    self._waiting.remove(turn)
+                    if self.owner is None and self._waiting:
+                        self._waiting[0].notify()
+            else:
+                self.owner = get_ident()
+
+    def __exit__(self, *exc: object) -> None:
+        with self._gate:
+            self.owner = None
+            if self._waiting:
+                self._waiting[0].notify()
+
+
+def _queue_read(func):
+    @wraps(func)
+    def wrapper(self: "RustDramL1Manager", *args, **kwargs):
+        # A listener might own the manager lock while an admitted reader
+        # waits for it. Never queue a nested call behind that reader.
+        turns = self._read_turns
+        if not turns.hot or self._owns_lock() or turns.owner == get_ident():
+            return func(self, *args, **kwargs)
+        with turns:
+            return func(self, *args, **kwargs)
+
+    return wrapper
+
+
 class RustDramL1Manager(
     L1ManagerInterface, L1PrefetchProbe, L1OrderedReadViews, L1PolicyBoundary
 ):
@@ -340,9 +402,11 @@ class RustDramL1Manager(
         self._recent: tuple[ObjectKeyBatch, ReadOrder] | None = None
         self._lease_layout = LeaseLayout
         self._writer_batch = WriterBatch
-        self._pending: (
-            tuple[str, list[ObjectKey], WriterBatch, ObjectKeyBatch] | None
-        ) = None
+        # Keep independent snapshots for interleaved reservations. Each
+        # key is already held by staging. The token only selects a candidate.
+        self._pending: dict[
+            int, tuple[str, list[ObjectKey], WriterBatch, ObjectKeyBatch]
+        ] = {}
         self._batch_type = ObjectKeyBatch
         self._batch_lock = Lock()
         self._batches: OrderedDict[
@@ -366,6 +430,9 @@ class RustDramL1Manager(
             MixedMemoryAllocator(size, align_bytes=alignment), self._l1_manager_id
         )
         self._lock = RLock()
+        # Fall back to plain synchronization without an ownership probe.
+        self._owns_lock = getattr(self._lock, "_is_owned", lambda: True)
+        self._read_turns = _ReadTurns()
         self._listeners: list[L1ManagerListener] = []
         self._event_bus = get_event_bus()
         self._staging: dict[str, dict[ObjectKey, _RustLeasedMemoryObj]] = {}
@@ -682,11 +749,16 @@ class RustDramL1Manager(
         # order, a dead anchor or an ineligible identity gets a new batch.
         order = None
         if count is not None:
+            # A planned reservation predicts short calls. Cold lookups can
+            # release the GIL for longer, where a second queue only adds
+            # delay. This hint never selects keys or skips the manager lock.
+            planned = batch._has_read_plan()
+            self._read_turns.hot = planned
             if (
                 snapshot
                 and len(snapshot) <= 2048
                 and type(snapshot[0]) is ObjectKey
-                and not batch._has_read_plan()
+                and not planned
             ):
                 with self._batch_lock:
                     cached = self._batches.get(id(snapshot[0].identity))
@@ -699,6 +771,7 @@ class RustDramL1Manager(
             batch, snapshot, ObjectKey, _ERRORS, pool, pool.ptr, count, order
         )
 
+    @_queue_read
     @l1_mgr_synchronized
     def reserve_read(
         self, keys: list[ObjectKey], read_locks: int = 1
@@ -710,6 +783,7 @@ class RustDramL1Manager(
             )
         return results
 
+    @_queue_read
     @l1_mgr_synchronized
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
         return self._read_leases(keys, None)
@@ -722,6 +796,7 @@ class RustDramL1Manager(
             return None
         return self._core._ordered_views(self._batch(keys), pool, pool.ptr)
 
+    @_queue_read
     @l1_mgr_synchronized
     def finish_read(
         self, keys: list[ObjectKey], read_locks: int = 1
@@ -790,7 +865,7 @@ class RustDramL1Manager(
                 continue
             obj = writers.get(key)
             if obj is not None and not obj.handle.writer_is_active():
-                self._pending = None
+                self._pending.clear()
                 self._discard(writers.pop(key))
             if not writers:
                 del self._staging[name]
@@ -843,15 +918,15 @@ class RustDramL1Manager(
         prior = self._staging.get(tag)
         retry = prior is not None and any(key in prior for key in keys)
         if retry:
+            self._pending.clear()
             # Release the adapter's own reference before retrying allocation.
             # Exposed views and quarantined writers still retain their leases.
             self._core.reap_expired_writers(batch, tag)
             self._prune_retries(keys, tag)
         flags = list(temporary.values())
-        self._pending = None
         snapshot = None
         if (
-            prior is None
+            not retry
             and type(tag) is str
             and len(keys) <= 2048
             and type(keys[0]) is ObjectKey
@@ -900,7 +975,9 @@ class RustDramL1Manager(
                     if writers is not staged:
                         writers.update(staged)
                 if snapshot is not None:
-                    self._pending = (tag, keys.copy(), snapshot, batch)
+                    if len(self._pending) >= 16:
+                        self._pending.pop(next(iter(self._pending)))
+                    self._pending[id(keys[0])] = (tag, keys.copy(), snapshot, batch)
             else:
                 for key, code, obj, flag in zip(
                     keys, codes, objects, flags, strict=True
@@ -1019,7 +1096,7 @@ class RustDramL1Manager(
         self, key: ObjectKey, tag: str, admitted: bool
     ) -> _RustLeasedMemoryObj:
         writers = self._staging[tag]
-        self._pending = None
+        self._pending.clear()
         obj = writers.pop(key)
         if not writers:
             del self._staging[tag]
@@ -1045,7 +1122,11 @@ class RustDramL1Manager(
             return dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
         # Compare every key against the private, deduplicated reservation
         # order. Never use the snapshot for a reordered or partial commit.
-        pending, self._pending = self._pending, None
+        pending = (
+            self._pending.pop(id(keys[0]), None)
+            if type(keys) is list and keys
+            else None
+        )
         distinct = None
         leases: list[_RustLeasedMemoryObj | None]
         if (
@@ -1053,14 +1134,19 @@ class RustDramL1Manager(
             and type(tag) is str
             and tag == pending[0]
             and writers is not None
-            and len(writers) == len(keys)
-            and type(keys) is list
+            and len(writers) >= len(keys)
             and self._batch_type._same_identities(keys, pending[1], ObjectKey)
         ):
-            whole = True
-            leases = list(writers.values()) if self._listeners else []
+            keys = pending[1]
+            whole = len(writers) == len(keys)
+            if not whole:
+                distinct = dict.fromkeys(keys, L1Error.SUCCESS)
+            leases = list(writers.values()) if whole and self._listeners else []
             codes, conflicts = self._core._publish_batch(pending[3], pending[2], tag)
         else:
+            # A partial, reordered or rebuilt request can consume rows
+            # from several snapshots. Retire them before publishing.
+            self._pending.clear()
             whole = (
                 writers is not None
                 and len(keys) == len(writers)
@@ -1262,6 +1348,7 @@ class RustDramL1Manager(
         self._report_deleted(removed)
         self._notify("on_l1_keys_deleted_by_manager", None, expired)
 
+    @_queue_read
     @l1_mgr_synchronized
     def touch_keys(self, keys: list[ObjectKey]) -> None:
         if self.eviction_implementation != "python":
@@ -1335,7 +1422,7 @@ class RustDramL1Manager(
             with self._batch_lock:
                 self._batches.clear()
                 self._pool = None
-            self._pending = None
+            self._pending.clear()
             self._recent = None
             self._staging.clear()
             self._quarantine.clear()
