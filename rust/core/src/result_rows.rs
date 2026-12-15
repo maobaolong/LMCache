@@ -328,24 +328,18 @@ impl ReadOrder {
     }
 }
 
-/// Transfer the lease directly to the tuple. The tuple owns both
-/// references before it can escape to the result dictionary.
+/// Build a fresh result tuple in one stable ABI call.
 #[inline(always)]
 pub(super) fn pair<'py>(
     status: &Bound<'py, PyAny>,
     lease: Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    use pyo3::ffi;
-    let py = status.py();
-    // SAFETY: tuple is freshly allocated with two empty slots. The
-    // stable ABI steals each new reference even if the setter fails.
+    // SAFETY: both arguments stay live during the call. PyTuple_Pack
+    // takes its own references and returns a new tuple or a Python error.
     unsafe {
-        let row = Bound::from_owned_ptr_or_err(py, ffi::PyTuple_New(2))?;
-        if ffi::PyTuple_SetItem(row.as_ptr(), 0, status.clone().into_ptr()) != 0
-            || ffi::PyTuple_SetItem(row.as_ptr(), 1, lease.into_ptr()) != 0
-        {
-            return Err(PyErr::fetch(py));
-        }
-        Ok(row)
+        Bound::from_owned_ptr_or_err(
+            status.py(),
+            pyo3::ffi::PyTuple_Pack(2, status.as_ptr(), lease.as_ptr()),
+        )
     }
 }
