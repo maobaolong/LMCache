@@ -389,10 +389,12 @@ class RustDramL1Manager(
                 if live is not None and batch._same_identities(previous, identities):
                     self._batches.move_to_end(token)
                     return batch
-        if identities and self._can_pack(identities):
+        packed = self._shared_hashes(identities) if identities else None
+        if packed is not None:
+            hashes, cacheable = packed
             first = identities[0]
             batch = self._batch_type(
-                [identity.chunk_hash for identity in identities],
+                hashes,
                 [first.kv_rank],
                 first.model_name,
                 first.object_group_id,
@@ -404,7 +406,7 @@ class RustDramL1Manager(
                 and keys
                 and type(keys[0]) is ObjectKey
                 and len(identities) <= 2048
-                and all(type(item.chunk_hash) is bytes for item in identities)
+                and cacheable
             ):
                 # Anchor reuse to the first request key, never to an identity
                 # held by this cache. Drop the entire identity list when that
@@ -421,20 +423,24 @@ class RustDramL1Manager(
         return self._batch_type.from_identities(identities)
 
     @staticmethod
-    def _can_pack(identities: list[ObjectKeyIdentity]) -> bool:
-        """Recognize rows whose keys share one validated identity context."""
+    def _shared_hashes(
+        identities: list[ObjectKeyIdentity],
+    ) -> tuple[list[bytes], bool] | None:
+        """Collect hashes and cache eligibility while checking the shared context."""
         first = identities[0]
         tags = first.tags
         if type(first) is not ObjectKeyIdentity or type(tags) is not FrozenDict:
-            return False
+            return None
         if any(type(k) is not str or type(v) is not str for k, v in tags.items()):
-            return False
+            return None
         model, rank, group, salt = (
             first.model_name,
             first.kv_rank,
             first.object_group_id,
             first.cache_salt,
         )
+        hashes = []
+        cacheable = True
         for identity in identities:
             if (
                 type(identity) is not ObjectKeyIdentity
@@ -443,12 +449,16 @@ class RustDramL1Manager(
                 or identity.object_group_id is not group
                 or identity.cache_salt is not salt
             ):
-                return False
+                return None
+            digest = identity.chunk_hash
+            hashes.append(digest)
+            if type(digest) is not bytes:
+                cacheable = False
             other_tags = identity.tags
             if other_tags is tags:
                 continue
             if type(other_tags) is not FrozenDict:
-                return False
+                return None
             # Compare only plain strings so user-defined equality cannot
             # collapse distinct serialized tag values into one context.
             if tags or other_tags:
@@ -459,8 +469,8 @@ class RustDramL1Manager(
                     )
                     or tags != other_tags
                 ):
-                    return False
-        return True
+                    return None
+        return hashes, cacheable
 
     def _memory_obj(self, handle: "MemoryHandle") -> _RustLeasedMemoryObj:
         if self._pool is None:
@@ -919,7 +929,11 @@ class RustDramL1Manager(
         whole = (
             writers is not None
             and len(keys) == len(writers)
-            and all(map(is_, keys, writers))
+            and (
+                self._batch_type._same_identities(keys, list(writers))
+                if type(keys) is list
+                else all(map(is_, keys, writers))
+            )
         )
         leases: list[_RustLeasedMemoryObj | None]
         if whole and writers is not None:

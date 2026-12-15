@@ -858,3 +858,19 @@ def test_policy_keys_preserve_tags_and_private_snapshots(l1: RustDramL1Manager) 
     )
     assert _policy_key(batch[1]) == tagged
     assert _policy_key(tagged.identity) == tagged
+
+
+def test_batch_with_digest_subclass_does_not_retain_tail_identity(
+    l1: RustDramL1Manager,
+) -> None:
+    class Digest(bytes):
+        pass
+
+    anchor = ObjectKey(b"first", "model", 0)
+    tail = ObjectKey(Digest(b"second"), "model", 0)
+    identity = weakref.ref(tail.identity)
+    batch = l1.batch_from_keys([anchor, tail])
+    del tail
+    assert identity() is None
+    assert batch[0].chunk_hash == anchor.chunk_hash
+    assert batch[1].chunk_hash == b"second"
