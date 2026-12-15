@@ -309,13 +309,16 @@ class ObjectKey:
         if identity is None:
             if chunk_hash is None or model_name is None or kv_rank is None:
                 raise TypeError("chunk_hash, model_name and kv_rank are required")
+            # This constructor also runs once per row when decoding packed
+            # input. Use the field order directly, preserving validation and
+            # the per-key tag snapshot in ObjectKeyIdentity.__post_init__.
             identity = ObjectKeyIdentity(
-                chunk_hash=chunk_hash,
-                model_name=model_name,
-                kv_rank=kv_rank,
-                object_group_id=object_group_id if object_group_id is not None else 0,
-                cache_salt=cache_salt if cache_salt is not None else "",
-                tags=tags if tags is not None else {},
+                chunk_hash,
+                kv_rank,
+                model_name,
+                object_group_id if object_group_id is not None else 0,
+                cache_salt if cache_salt is not None else "",
+                tags if tags is not None else {},
             )
         elif (
             chunk_hash is not None
