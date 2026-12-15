@@ -188,7 +188,7 @@ enum Access {
 }
 
 /// Keeps the backing bytes reserved even after the index removes the key.
-#[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
+#[pyclass(from_py_object, frozen, module = "lmcache.v1.distributed._rust_core")]
 #[derive(Clone)]
 pub(super) struct MemoryHandle {
     block: Arc<Block>,

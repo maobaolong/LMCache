@@ -52,7 +52,7 @@ impl HashRanges {
 /// A batch for one group, ordered by chunk hash then by KV rank.
 // PyO3 provides sequence indexing by default. With the sequence flag, CPython
 // adjusts negative indices before our __getitem__ normalizes them again.
-#[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
+#[pyclass(from_py_object, frozen, module = "lmcache.v1.distributed._rust_core")]
 #[derive(Clone)]
 pub(super) struct ObjectKeyBatch {
     // Hints are positional. Slices and gathered batches start with no hints.
