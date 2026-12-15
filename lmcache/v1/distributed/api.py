@@ -351,6 +351,10 @@ class ObjectKey:
             dict(extra_attributes) if extra_attributes is not None else {},
         )
 
+    # A class default keeps decoded keys lazy and permits a direct attribute
+    # load on repeated dictionary insertions. It is not a dataclass field.
+    _hash_value = None  # type: int | None
+
     def __hash__(self) -> int:
         """Hash the identity, computing it at most once per object.
 
@@ -364,7 +368,7 @@ class ObjectKey:
             ``__init__``.
         """
         # Avoid materializing an instance dictionary just to cache a hash.
-        value = getattr(self, _OBJECT_KEY_HASH_ATTR, None)
+        value = self._hash_value
         if value is None:
             value = hash(self.identity)
             object.__setattr__(self, _OBJECT_KEY_HASH_ATTR, value)
