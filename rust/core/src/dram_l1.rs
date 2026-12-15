@@ -8,7 +8,7 @@ use foldhash::fast::RandomState;
 use hashbrown::{HashMap as NativeIndex, HashTable};
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyDict, PyList};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1152,35 +1152,42 @@ impl RustDramL1 {
         self.read_outcomes(py, batch, count).into_iter().unzip()
     }
 
-    /// Move the grants directly into the public read objects. No Python
-    /// MemoryHandle is created and cloned for every successful position.
-    #[pyo3(signature = (batch, pool, base, read_locks=None))]
-    fn read_lease_arrays(
+    /// Consume each grant once, directly in its public result tuple. Build
+    /// Python objects only after read_outcomes has released the index lock.
+    #[pyo3(signature = (batch, keys, errors, pool, base, read_locks=None))]
+    fn read_results<'py>(
         &self,
-        py: Python<'_>,
         batch: &ObjectKeyBatch,
-        pool: &Bound<'_, PyAny>,
+        keys: &Bound<'py, PyList>,
+        errors: &Bound<'py, PyDict>,
+        pool: &Bound<'py, PyAny>,
         base: usize,
         read_locks: Option<usize>,
-    ) -> (Vec<u32>, Vec<Option<ReadLease>>) {
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if keys.len() != batch.len() {
+            return Err(PyValueError::new_err(
+                "one result key per batch position required",
+            ));
+        }
+        let py = keys.py();
+        let error = |code| {
+            errors
+                .get_item(code)?
+                .ok_or_else(|| PyValueError::new_err("unknown L1 status"))
+        };
+        let success = error(Code::Success as u32)?;
         let count = read_locks.map(|count| count.clamp(1, 128));
         let outcomes = self.read_outcomes(py, batch, count);
-        // A nonempty code array is required only for mixed or failed reads.
-        let codes = if outcomes
-            .iter()
-            .all(|(code, _)| *code == Code::Success as u32)
-        {
-            Vec::new()
-        } else {
-            outcomes.iter().map(|(code, _)| *code).collect()
-        };
-        let leases = outcomes
-            .into_iter()
-            .map(|(_, handle)| {
-                handle.map(|h| ReadLease::from_handle(h, pool.clone().unbind(), base))
-            })
-            .collect();
-        (codes, leases)
+        let results = PyDict::new(py);
+        for (key, (code, handle)) in keys.iter().zip(outcomes) {
+            if let Some(handle) = handle {
+                let lease = ReadLease::from_handle(handle, pool.clone().unbind(), base);
+                results.set_item(key, (&success, lease))?;
+            } else {
+                results.set_item(key, (error(code)?, py.None()))?;
+            }
+        }
+        Ok(results)
     }
 
     #[pyo3(signature = (batch, deadline=None))]

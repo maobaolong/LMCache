@@ -538,6 +538,40 @@ def test_transfer_regions_preserve_holes_and_current_lengths(
     l1.finish_write_batch(batch, writers, "store", False, None)
 
 
+def test_batch_results_keep_order_grants_and_independent_lifetimes(
+    l1: RustDramL1Manager,
+) -> None:
+    first = ObjectKey(b"a", "model", 0, extra_attributes={"request": 1})
+    alias = ObjectKey(b"a", "model", 0, extra_attributes={"request": 2})
+    missing = ObjectKey(b"b", "model", 0)
+    l1.reserve_write([first], [False], _LAYOUT)
+    l1.finish_write([first])
+    assert l1.reserve_read([]) == {}
+    assert l1.unsafe_read([first, missing]) == {
+        first: (L1Error.KEY_NOT_READABLE, None),
+        missing: (L1Error.KEY_NOT_EXIST, None),
+    }
+    rows = l1.reserve_read([alias, missing, first])
+    assert type(rows) is dict and type(rows[first]) is tuple
+    assert list(rows) == [first, missing] and next(iter(rows)) is alias
+    assert rows[missing] == (L1Error.KEY_NOT_EXIST, None)
+    lease = rows[first][1]
+    assert lease is not None
+    ref = weakref.ref(lease)
+    rows.clear()
+    assert l1.finish_read([first])[first] is L1Error.SUCCESS
+    other = l1.unsafe_read([first])[first][1]
+    assert other is not None and other is not lease
+    assert other.data_ptr == lease.data_ptr
+    del lease
+    assert ref() is None
+    assert l1.finish_read([first])[first] is L1Error.SUCCESS
+    l1.delete([first])
+    assert l1.get_memory_usage()[0] == 4096
+    del other
+    assert l1.get_memory_usage()[0] == 0
+
+
 def test_read_leases_materialize_once_and_keep_independent_state(
     l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
 ) -> None:

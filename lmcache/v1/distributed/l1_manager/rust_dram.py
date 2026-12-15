@@ -623,16 +623,14 @@ class RustDramL1Manager(
     def _read_leases(
         self, keys: list[ObjectKey], count: int | None
     ) -> dict[ObjectKey, L1OperationResult]:
-        batch = self._batch(keys)
+        # Keep the original key objects in position while native lookup
+        # releases the GIL. Callers may mutate their input list.
+        snapshot = list(keys)
+        batch = self._batch(snapshot)
         pool = self._pool
         if pool is None:
-            return dict.fromkeys(keys, (L1Error.KEY_NOT_EXIST, None))
-        codes, leases = self._core.read_lease_arrays(batch, pool, pool.ptr, count)
-        # The native all-hit case omits the redundant vector of success codes.
-        if not codes:
-            return dict(zip(keys, zip(repeat(L1Error.SUCCESS), leases), strict=True))
-        results = zip(map(_ERRORS.__getitem__, codes), leases, strict=True)
-        return dict(zip(keys, results, strict=True))
+            return dict.fromkeys(snapshot, (L1Error.KEY_NOT_EXIST, None))
+        return self._core.read_results(batch, snapshot, _ERRORS, pool, pool.ptr, count)
 
     @l1_mgr_synchronized
     def reserve_read(
