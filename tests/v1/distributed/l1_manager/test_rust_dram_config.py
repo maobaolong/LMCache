@@ -858,3 +858,37 @@ def test_policy_keys_preserve_tags_and_private_snapshots(l1: RustDramL1Manager) 
     )
     assert _policy_key(batch[1]) == tagged
     assert _policy_key(tagged.identity) == tagged
+
+
+def test_eviction_releases_public_writer_superseded_by_transfer() -> None:
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
+    config = DRAML1ManagerConfig.from_dict(
+        _settings(
+            implementation="rust",
+            eviction_implementation="rust",
+            size_gb=8192 / (1 << 30),
+        ),
+        EvictionConfig("LRU"),
+        write_ttl=1,
+    )
+    manager = create_l1_manager(config)
+    assert isinstance(manager, RustDramL1Manager)
+    key = ObjectKey(b"transfer", "model", 0)
+    try:
+        _, writer = manager.reserve_write([key], [False], _LAYOUT, "store")[key]
+        assert writer is not None
+        previous = weakref.ref(writer)
+        del writer
+        deadline = time.monotonic() + 3
+        while not manager.is_key_evictable(key) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert manager.is_key_evictable(key)
+        batch = manager.batch_from_keys([key])
+        transfer = manager.reserve_write_batch(batch, _LAYOUT, "store")
+        assert manager.finish_write_batch(batch, transfer, "store", True, None) == [
+            L1Error.SUCCESS.value
+        ]
+        manager.evict_lru(1.0)
+        assert previous() is None
+    finally:
+        manager.close()

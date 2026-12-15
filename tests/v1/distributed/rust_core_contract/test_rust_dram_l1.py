@@ -187,7 +187,10 @@ def test_policy_reaps_expired_staging_without_deleting_a_live_read(mode: str) ->
         _, events = l1.poll_policy_events()[-1]
         l1.apply_eviction(key, [events[0][1]])
     else:
-        l1.evict_lru(1.0)
+        changes = l1.evict_lru(1.0, report=False)
+        assert [(k.chunk_hash, gone, size) for k, gone, size in changes] == [
+            (b"key", False, None)
+        ]
     assert not staging.writer_is_active()
     assert l1.staging_bytes() == 0
     assert reader.read() == b"x"
@@ -317,13 +320,19 @@ def test_resident_eviction_skips_active_prefix_and_reuses_slots() -> None:
         assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)] == [b"c"]
 
 
-def test_unobserved_eviction_respects_quota_and_locked_rows() -> None:
+@pytest.mark.parametrize("staged", [False, True])
+def test_unobserved_eviction_respects_quota_and_locked_rows(staged: bool) -> None:
     l1 = native.RustDramL1(256, alignment=8, external=True, eviction="rust")
     batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
     result = l1.reserve_write(batch, 8, [False] * 3, layout=object())
     l1.finish_write(batch, [h for _, h in result])
     l1.reserve_read(batch[2:])
-    assert l1.evict_lru(0.5, report=False) == []
+    if staged:
+        pending = native.ObjectKeyBatch([b"pending"], [0], "model")
+        _, writer = l1.reserve_write(pending, 8, [False], layout=object())[0]
+    assert l1.evict_lru(0.25 if staged else 0.5, report=False) == []
+    if staged:
+        assert writer.writer_is_active()
     assert l1.residents(batch) == [8, None, 8]
     assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)] == [b"a"]
 

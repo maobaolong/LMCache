@@ -774,12 +774,17 @@ impl Index {
                 .is_some_and(|writers| writers.values().any(|entry| !entry.grant.is_live(now)))
     }
 
-    fn evict(&mut self, key: ObjectKeyRef<'_>, now: Instant) -> Option<PolicyRelease> {
+    fn evict(
+        &mut self,
+        key: ObjectKeyRef<'_>,
+        now: Instant,
+        report: bool,
+    ) -> Option<PolicyRelease> {
         let staged_before = self.staging_bytes;
         let (code, size) = self.delete(key, now, false, false);
         let removed = matches!(code, Code::Success);
         // A live reader or writer can keep the key while expired writers are reclaimed.
-        (removed || staged_before != self.staging_bytes).then(|| {
+        ((report && removed) || staged_before != self.staging_bytes).then(|| {
             (
                 ObjectKeyIdentity::from_data(key.into_owned()),
                 removed,
@@ -1692,13 +1697,15 @@ impl RustDramL1 {
                         .as_ref()
                         .filter(|policy| policy.queues_events())?;
                     (policy.version(key) == Some(version)).then_some(())?;
-                    state.evict(key, now)
+                    state.evict(key, now, true)
                 })
                 .collect()
         }))
     }
 
     /// Select and discard LRU candidates under the same native index lock.
+    /// Even without victim reports, return changes to staging so the manager
+    /// can release revoked writers, including those under a live reader.
     #[pyo3(signature = (ratio, *, report=true))]
     fn evict_lru(&self, py: Python<'_>, ratio: f64, report: bool) -> Vec<PolicyRelease> {
         py.detach(|| {
@@ -1744,7 +1751,7 @@ impl RustDramL1 {
             drop(policy);
             candidates
                 .iter()
-                .filter_map(|key| state.evict(key.as_key(), now))
+                .filter_map(|key| state.evict(key.as_key(), now, report))
                 .collect()
         })
     }

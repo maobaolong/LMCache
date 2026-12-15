@@ -335,6 +335,7 @@ class RustDramL1Manager(
         self._lock = RLock()
         self._listeners: list[L1ManagerListener] = []
         self._event_bus = get_event_bus()
+        self._shared_writer_tag = False
         self._staging: dict[str, dict[ObjectKey, _RustLeasedMemoryObj]] = {}
         self._quarantine: list[_RustLeasedMemoryObj] = []
         BaseL1Manager.register_gauges(self)
@@ -820,6 +821,10 @@ class RustDramL1Manager(
             shape.numel() * dtype.itemsize
             for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
         )
+        # A transfer can supersede an expired public grant without updating
+        # the Python table. Keep full victim reconciliation until it drains.
+        if tag in self._staging:
+            self._shared_writer_tag = True
         _, handles = self._core.reserve_writer_arrays(
             batch, size, [False] * len(batch), tag, False, layout_desc
         )
@@ -1070,10 +1075,14 @@ class RustDramL1Manager(
     @l1_mgr_synchronized
     def evict_lru(self, ratio: float) -> None:
         """Run native LRU and notify existing L1 observers of its deletions."""
-        if not self._staging and not self._listeners and not self._event_bus.enabled:
-            self._core.evict_lru(ratio, report=False)
-            return
-        self._report_policy_evictions(self._core.evict_lru(ratio))
+        if not self._staging:
+            self._shared_writer_tag = False
+        report = (
+            self._shared_writer_tag or bool(self._listeners) or self._event_bus.enabled
+        )
+        victims = self._core.evict_lru(ratio, report=report)
+        if victims:
+            self._report_policy_evictions(victims)
 
     def _report_policy_evictions(
         self, evicted: list[tuple[ObjectKeyIdentity, bool, int | None]]
