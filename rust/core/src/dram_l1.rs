@@ -1357,6 +1357,9 @@ impl RustDramL1 {
         };
         let success = error(Code::Success as u32)?;
         let count = read_locks.map(|count| count.clamp(1, 128));
+        let outcomes = self.read_outcomes(py, batch, count);
+        // Capture on the first fully resident reservation, so the matching
+        // fetch and release can share hash and ordering checks immediately.
         // Only exact, frozen ObjectKey instances can take the shortcut.
         // Subclasses may compute their identity dynamically.
         if count.is_some()
@@ -1370,7 +1373,6 @@ impl RustDramL1 {
                 .collect::<PyResult<Vec<_>>>()?;
             let _ = batch.requests.set(refs);
         }
-        let outcomes = self.read_outcomes(py, batch, count);
         let results = crate::result_rows::Rows::new(py, batch.requests.get(), keys.len())?;
         for (pos, (key, (code, handle))) in keys.iter().zip(outcomes).enumerate() {
             if let Some(handle) = handle {
