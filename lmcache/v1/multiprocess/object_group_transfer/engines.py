@@ -14,6 +14,7 @@ import enum
 import torch
 
 # First Party
+from lmcache.v1.common.memory_management import HostMemoryBatch
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
@@ -264,6 +265,8 @@ def split_into_runs(
     Returns:
         ``(engine, start, end)`` per run, in chunk order.
     """
+    if isinstance(memory_objs, HostMemoryBatch) and len(memory_objs):
+        return [(TransferEngine.GPU_DMA, 0, len(memory_objs))]
     engines: list[TransferEngine | None] = [
         None if memory_obj is None else select_engine(cache_context, memory_obj)
         for memory_obj in memory_objs

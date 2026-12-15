@@ -3,7 +3,7 @@
 
 # Standard
 from dataclasses import dataclass, field, replace
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 import threading
 
 # First Party
@@ -17,6 +17,8 @@ from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
+    _lookup_kv_ranks,
+    ipc_key_to_native_batch,
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG, StorageManagerConfig
@@ -27,6 +29,10 @@ from lmcache.v1.multiprocess.session import SessionManager
 from lmcache.v1.transport.errors import InvalidRequestError
 
 logger = init_logger(__name__)
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed._rust_core import ObjectKeyBatch
 
 
 class ShmPoolInfo(TypedDict):
@@ -663,6 +669,46 @@ class MPCacheServerContext:
     def layout_desc_registry(self) -> LayoutDescRegistry:
         """Return the registered layouts and their hashing metadata."""
         return self._layout_desc_registry
+
+    def resolve_native_obj_keys(
+        self,
+        key: IPCCacheServerKey,
+        object_group_ids: list[int],
+        engine_id: str | None = None,
+    ) -> "list[ObjectKeyBatch] | None":
+        """Resolve supported aligned worker requests without Python keys."""
+        if not key.chunk_hashes or not self.storage_manager.native_request_l1():
+            return None
+        check_chunk_hash_key(self, key)
+        registry = self.layout_desc_registry
+        registration = registry.require_registration(
+            key.model_name, key.world_size, engine_id
+        )
+        token_hasher = registration.token_hasher
+        chunk_size = token_hasher.chunk_size
+        if key.start < 0 or key.start % chunk_size or key.end < key.start:
+            return None
+        if key.worker_id is None:
+            raise ValueError("Must resolve keys with worker_id != None")
+        session = self.session_manager.get_or_create(key.request_id, token_hasher)
+        hashes = session.ingest_packed_hashes(key)
+        if session.lookup_ipc_key is None:
+            session.lookup_ipc_key = key.no_worker_id_version()
+            session.lookup_layout = registration
+        shard = registration.shard_replication_desc
+        return [
+            ipc_key_to_native_batch(
+                key,
+                hashes,
+                key.start // chunk_size,
+                key.end // chunk_size,
+                gid,
+                list(
+                    _lookup_kv_ranks(key, shard.tp_replicas(gid), shard.dcp_shards(gid))
+                ),
+            )
+            for gid in object_group_ids
+        ]
 
     def resolve_obj_keys(
         self,

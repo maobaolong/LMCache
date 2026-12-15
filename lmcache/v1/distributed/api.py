@@ -9,7 +9,7 @@ Could be implemented by native code in the future
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal, get_args
+from typing import TYPE_CHECKING, Literal, cast, get_args
 import enum
 
 # First Party
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     # First Party
     from lmcache.lmcache_native import Bitmap
     from lmcache.v1.common.custom_types import IPCCacheServerKey
+    from lmcache.v1.distributed._rust_core import ObjectKeyBatch
 
 logger = init_logger(__name__)
 
@@ -425,6 +426,10 @@ class ObjectKey:
             dict(extra_attributes) if extra_attributes is not None else {},
         )
 
+    # A class default keeps decoded keys lazy and permits a direct attribute
+    # load on repeated dictionary insertions. It is not a dataclass field.
+    _hash_value = cast(int | None, None)
+
     def __hash__(self) -> int:
         """Hash the identity, computing it at most once per object.
 
@@ -437,11 +442,12 @@ class ObjectKey:
             encoding. It is set lazily because msgspec decoding bypasses
             ``__init__``.
         """
-        # A miss is the common first call, so avoid raising KeyError for it.
-        value = self.__dict__.get(_OBJECT_KEY_HASH_ATTR)
+        # Reading __dict__ eagerly materializes a mapping for every new key
+        # on CPython. Keep the cached value in the normal instance storage.
+        value = self._hash_value
         if value is None:
             value = hash(self.identity)
-            self.__dict__[_OBJECT_KEY_HASH_ATTR] = value
+            object.__setattr__(self, _OBJECT_KEY_HASH_ATTR, value)
         return value
 
     def __getstate__(self) -> dict[str, object]:
@@ -969,6 +975,32 @@ def ipc_key_to_object_keys(
             ]
         )
     return keys
+
+
+def ipc_key_to_native_batch(
+    ipc_key: "IPCCacheServerKey",
+    packed: bytes,
+    start_chunk: int,
+    end_chunk: int,
+    object_group_id: int,
+    kv_ranks: list[int],
+) -> "ObjectKeyBatch":
+    """Decode one wire key grid using the same identity fields as Python keys."""
+    # First Party
+    from lmcache.v1.common.custom_types import CHUNK_HASH_BYTES
+    from lmcache.v1.distributed._rust_core import ObjectKeyBatch
+
+    return ObjectKeyBatch.from_packed(
+        packed,
+        CHUNK_HASH_BYTES,
+        start_chunk,
+        end_chunk,
+        kv_ranks,
+        ipc_key.model_name,
+        object_group_id,
+        ipc_key.cache_salt,
+        get_request_tags(ipc_key.request_configs),
+    )
 
 
 def ipc_key_to_grouped_object_keys(

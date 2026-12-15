@@ -1,39 +1,44 @@
-# LMCache Rust core
+# Rust DRAM L1 and request orchestration
 
-The extension exports `lmcache.v1.distributed._rust_core.ObjectKeyIdentity` with the
-six identity fields used by LMCache. The existing Python dataclass and server
-keep their current implementation.
+This port of the [production core](https://github.com/maobaolong/LMCache/tree/5271816575d1ebd1ad71e794e2451efc8b95c968/rust/core)
+keeps the Python L1 as the default. The existing prototype constructor uses
+the same native engine and still returns victims from count-based eviction.
+The standalone prototype index remains available for direct comparisons.
 
-The main Linux CUDA and Apple Silicon CPU release wheels bundle the prebuilt
-extension. A regular source install uses Python and needs no Rust toolchain.
-The source distribution includes the Rust sources and lockfile. To build the
-extension from source as part of an LMCache install, set
-`LMCACHE_BUILD_RUST_CORE=1` on the regular build command with Rust 1.83 or newer
-installed. This works with `NO_GPU_EXT=1` for CPU builds. `NO_NATIVE_EXT=1`
-omits the extension.
+## Building
 
-Build and test the extension from the repository root on Linux or macOS with
-the LMCache Python test dependencies installed:
+The Linux CUDA and Apple Silicon CPU release wheels bundle the extension.
+A regular source install defaults to Python. Set `LMCACHE_BUILD_RUST_CORE=1`
+to build it from source with Rust 1.83 or newer. This also works with
+`NO_GPU_EXT=1`. Setting `NO_NATIVE_EXT=1` omits the extension.
 
-```sh
-(
-    set -e
-    cargo build --locked --manifest-path rust/core/Cargo.toml --target-dir rust/core/target
-    case "$(uname -s)" in
-        Darwin) library=liblmcache_rust_core.dylib ;;
-        Linux) library=liblmcache_rust_core.so ;;
-    esac
-    suffix=$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
-    extension="lmcache/v1/distributed/_rust_core$suffix"
-    if [ -e "$extension" ] || [ -L "$extension" ]; then
-        echo "A Rust extension already exists at $extension. Move it aside before running these tests." >&2
-        exit 1
-    fi
-    ln -s "$PWD/rust/core/target/debug/$library" "$extension"
-    trap 'rm -f "$extension"' EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    python -m pytest tests/v1/distributed/rust_core_contract/test_rust_object_key_identity.py
-)
+For development
+with a Linux LMCache environment, Python 3.12, Rust 1.100 and the test
+dependencies installed, the extension can also be built from the project root.
+
+```bash
+export PYO3_PYTHON="$(command -v python)"
+export CARGO_TARGET_DIR="$PWD/rust/core/target"
+cargo build --manifest-path rust/core/Cargo.toml --locked --release
+cp "$CARGO_TARGET_DIR/release/liblmcache_rust_core.so" "lmcache/v1/distributed/_rust_core$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')"
+python lmcache/v1/transport/grpc/_proto_gen/_generate.py
+PYTHONPATH=. python -m pytest --noconftest -q tests/v1/distributed/rust_core_contract tests/v1/distributed/l1_manager/test_stage_cost.py tests/v1/distributed/l1_manager/test_rust_dram_config.py tests/v1/distributed/storage_controllers/test_controller_state.py
 ```
+
+On macOS, use the compiled .dylib as the copy source. Use a fixed private
+DRAM pool with lazy allocation disabled. Set `implementation` to `rust`
+in the DRAM configuration. For LRU, `eviction_implementation` accepts
+`python`, `queued` and `rust`. The last mode handles recency and eviction
+entirely in the native registry. Native controller scheduling, storage
+planning and packed request keys are separate options selected with
+`--storage-controllers rust`, `--storage-manager rust` and
+`--native-request-keys`. Unsupported request layouts, policies and observers
+can require the Python key path.
+
+## Benchmark boundary
+
+The prebuilt manager driver uses 64-byte allocations and ten-year grant
+timeouts. Production uses configured TTLs. It checks admission, occupancy,
+release and eviction, and includes an explicit LRU touch in the reserve-read
+window. Timed calls do not consume tensors, run a model or issue GPU copies.
+The latency of first buffer access matters for workloads that export views.

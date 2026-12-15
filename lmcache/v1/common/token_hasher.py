@@ -297,12 +297,16 @@ class TokenHasher:
         Raises:
             ValueError: If this server hashes with another algorithm.
         """
+        self.validate_client_chunk_hashes()
+        return key.split_chunk_hashes()
+
+    def validate_client_chunk_hashes(self) -> None:
+        """Require the server and client to use the same hash algorithm."""
         if self.hash_algorithm_name != "blake3":
             raise ValueError(
                 "Client-computed chunk hashes are blake3; this server hashes "
                 f"tokens with {self.hash_algorithm_name!r}"
             )
-        return key.split_chunk_hashes()
 
     def compute_chunk_hashes(
         self,
