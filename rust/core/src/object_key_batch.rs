@@ -191,13 +191,7 @@ impl ObjectKeyBatch {
         let Some(requests) = self.requests.get() else {
             return false;
         };
-        requests.len() == keys.len()
-            && requests.iter().zip(keys.iter()).all(|((saved, _), key)| {
-                saved
-                    .bind(keys.py())
-                    .upgrade()
-                    .is_some_and(|current| current.is(&key))
-            })
+        crate::result_rows::matches(requests, keys)
     }
 
     /// Snapshot heterogeneous Python ObjectKeyIdentity values in input order.
