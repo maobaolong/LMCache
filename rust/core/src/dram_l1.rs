@@ -1509,8 +1509,7 @@ impl RustDramL1 {
 
     /// Advance recency on explicit L1 touches.
     fn touch_policy_keys(&self, py: Python<'_>, batch: &ObjectKeyBatch) {
-        py.detach(|| {
-            let mut state = self.state.write().unwrap();
+        self.with_read_index(py, batch, |state| {
             if let Some(policy) = state.eviction.get_mut().unwrap().as_mut() {
                 policy.touch(batch);
             }
@@ -1805,14 +1804,31 @@ impl RustDramL1 {
         }))
     }
 
+    /// A short, previously planned batch already runs under the manager's
+    /// Python lock. Avoid handing off the GIL while other callers would just
+    /// wait on that same lock. Never wait for the registry with the GIL, and
+    /// never drop a Python-owned allocation in the attached fast path.
+    fn with_read_index<R: Send>(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        op: impl FnOnce(&mut Index) -> R + Send,
+    ) -> R {
+        if batch.slots.get().is_some() {
+            if let Ok(mut state) = self.state.try_write() {
+                return op(&mut state);
+            }
+        }
+        py.detach(|| op(&mut self.state.write().unwrap()))
+    }
+
     fn read_outcomes(
         &self,
         py: Python<'_>,
         batch: &ObjectKeyBatch,
         count: Option<usize>,
     ) -> Vec<Outcome> {
-        py.detach(|| {
-            let mut state = self.state.write().unwrap();
+        self.with_read_index(py, batch, |state| {
             let now = Instant::now();
             let slots = batch.slots.get();
             let mut capture =
