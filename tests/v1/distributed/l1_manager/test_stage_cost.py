@@ -677,3 +677,27 @@ def test_read_frame_requires_unique_successful_rows(mgr):
     assert partial[B][0] is E.KEY_NOT_EXIST
     assert mgr.unsafe_read([A, B])[B][0] is E.KEY_NOT_EXIST
     assert mgr.finish_read([A])[A] is E.SUCCESS
+
+
+def test_discarded_read_views_balance_type_references(mgr):
+    # Standard
+    import gc
+    import sys
+    import sysconfig
+
+    if sys.implementation.name != "cpython" or sysconfig.get_config_var(
+        "Py_GIL_DISABLED"
+    ):
+        pytest.skip("requires CPython with GIL")
+    commit(mgr, [A])
+    lease_type = type(mgr.reserve_read([A])[A][1])
+    mgr.finish_read([A])
+    gc.collect()
+    before = sys.getrefcount(lease_type)
+    for _ in range(64):
+        row = mgr.reserve_read([A])[A]
+        assert gc.is_tracked(row[1])
+        mgr.finish_read([A])
+        del row
+    gc.collect()
+    assert sys.getrefcount(lease_type) <= before + 2
