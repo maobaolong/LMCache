@@ -1034,3 +1034,58 @@ def test_cold_read_hashes_stop_at_a_hole_or_changed_identity(
     assert results[keys[2]][0] == L1Error.SUCCESS
     assert l1.finish_read(mixed)[missing] == L1Error.KEY_NOT_EXIST
     assert all(l1.is_key_evictable(k) for k in keys)
+
+
+def test_inline_tensor_preserves_layout_and_escaped_storage(
+    l1: RustDramL1Manager,
+) -> None:
+    key = ObjectKey(b"inline", "model", 0)
+    layout = MemoryLayoutDesc([torch.Size([2, 3])], [torch.float32])
+    _, writer = l1.reserve_write([key], [False], layout)[key]
+    assert writer is not None
+    original = writer.tensor
+    assert original is not None and original.shape == (2, 3)
+    original.fill_(17)
+    original.transpose_(0, 1)
+    assert writer.tensor is not None and writer.tensor.shape == (2, 3)
+    del original, writer
+    assert l1.finish_write([key])[key] == L1Error.SUCCESS
+    assert l1.reserve_prefetch_hits([key], 1) == [0]
+    views = l1.read_locked_views([key])
+    assert views is not None
+    escaped = views[0].tensor
+    assert escaped is not None and escaped.dtype == torch.float32
+    assert escaped.data_ptr() == views[0].data_ptr
+    assert escaped.shape == (2, 3)
+    assert escaped.untyped_storage().nbytes() == 4096
+    other = views[0].tensor
+    assert other is not None and other is not escaped
+    assert other.data_ptr() == escaped.data_ptr()
+    other.transpose_(0, 1)
+    assert escaped.shape == (2, 3)
+    del other
+    assert views[0].get_shape() == (2, 3)
+    del views
+    l1.finish_read([key])
+    l1.delete([key])
+    assert l1.get_memory_usage()[0] == 4096
+    assert torch.equal(escaped, torch.full((2, 3), 17.0))
+    del escaped
+    assert l1.get_memory_usage()[0] == 0
+
+
+def test_inline_narrowed_read_uses_byte_view(l1: RustDramL1Manager) -> None:
+    key = ObjectKey(b"narrow", "model", 0)
+    layout = MemoryLayoutDesc([torch.Size([4])], [torch.float32])
+    _, writer = l1.reserve_write([key], [False], layout)[key]
+    assert writer is not None
+    writer.set_used_size(3)
+    writer.byte_array.cast("B")[:] = b"abc"
+    assert l1.finish_write([key])[key] == L1Error.SUCCESS
+    assert l1.reserve_prefetch_hits([key], 1) == [0]
+    views = l1.read_locked_views([key])
+    assert views is not None
+    tensor = views[0].tensor
+    assert tensor is not None and tensor.dtype == torch.uint8
+    assert tensor.tolist() == [97, 98, 99]
+    assert l1.finish_read([key])[key] == L1Error.SUCCESS

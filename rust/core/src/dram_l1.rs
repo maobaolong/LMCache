@@ -213,6 +213,10 @@ pub(super) fn _host_regions(
 }
 
 impl MemoryHandle {
+    pub(super) fn is_external_reader(&self) -> bool {
+        matches!(self.access, Access::ExternalRead)
+    }
+
     fn host_region(&self, base: usize) -> PyResult<HostRegion> {
         let offset = self.offset();
         let ptr = base

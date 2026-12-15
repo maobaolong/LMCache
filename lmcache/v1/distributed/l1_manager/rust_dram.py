@@ -112,6 +112,32 @@ class _PinnedPool:
         self.ptr = self.allocator.buffer.data_ptr()
         self.view_lock = RLock()
 
+    def exporter(self, handle: "MemoryHandle") -> ctypes.Array:
+        exporter = _leased_exporter_type(handle.extent).from_address(
+            self.ptr + handle.offset
+        )
+        exporter.pool = self  # type: ignore[attr-defined]
+        exporter.lease = handle  # type: ignore[attr-defined]
+        return exporter
+
+    def _read_tensor(self, handle: "MemoryHandle") -> torch.Tensor | None:
+        # A pristine read has no mutable view state. Give the returned
+        # storage its own lease instead of retaining Python metadata and
+        # a cached raw tensor for every row until the entire batch exits.
+        layout = handle.layout
+        if len(layout.shapes) != 1 or len(layout.dtypes) != 1:
+            return None
+        shape, dtype = layout.shapes[0], layout.dtypes[0]
+        size = handle.used_size
+        if size == 0 or size != shape.numel() * dtype.itemsize:
+            return None
+        # Keep the full allocation as backing storage, including padding.
+        # Reinterpret the bytes just as TensorMemoryObj.tensor does.
+        raw = torch.frombuffer(self.exporter(handle), dtype=torch.uint8)
+        if size != handle.extent:
+            raw = raw[:size]
+        return raw.view(dtype).view(shape)
+
     def read_view(self, handle: "MemoryHandle") -> "_RustLeasedMemoryObj":
         """Build the compatibility view on the first rich lease access."""
         return _RustLeasedMemoryObj(self, handle, self.owner)
@@ -170,10 +196,7 @@ class _RustLeasedMemoryObj(TensorMemoryObj):
 
     @cached_property
     def _exporter(self) -> ctypes.Array:
-        exporter = _leased_exporter_type(self.handle.extent).from_address(self.data_ptr)
-        exporter.pool = self._pool  # type: ignore[attr-defined]
-        exporter.lease = self.handle  # type: ignore[attr-defined]
-        return exporter
+        return self._pool.exporter(self.handle)
 
     @cached_property
     def raw_data(self) -> torch.Tensor:
