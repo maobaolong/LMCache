@@ -324,9 +324,9 @@ class _ReadTurns:
                 try:
                     while self.owner is not None or self._waiting[0] is not turn:
                         turn.wait()
-                    # Spend at most 1 ms on bypasses. Shorten the window
+                    # Spend at most 0.5 ms on bypasses. Shorten the window
                     # for a deep queue to limit cumulative head-of-line delay.
-                    budget = min(1_000_000, 4_000_000 // len(self._waiting))
+                    budget = min(500_000, 4_000_000 // len(self._waiting))
                     self._until = time.monotonic_ns() + budget
                     self.owner = get_ident()
                 finally:
