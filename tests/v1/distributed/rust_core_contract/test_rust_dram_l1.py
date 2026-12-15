@@ -187,11 +187,42 @@ def test_policy_reaps_expired_staging_without_deleting_a_live_read(mode: str) ->
         _, events = l1.poll_policy_events()[-1]
         l1.apply_eviction(key, [events[0][1]])
     else:
-        l1.evict_lru(1.0)
+        changes = l1.evict_lru(1.0, report=False)
+        assert [(k.chunk_hash, gone, size) for k, gone, size in changes] == [
+            (b"key", False, None)
+        ]
     assert not staging.writer_is_active()
     assert l1.staging_bytes() == 0
     assert reader.read() == b"x"
     assert l1.residents(key) == [1]
+
+
+def test_publication_retains_unmatched_writer_after_partial_success() -> None:
+    l1 = native.RustDramL1(64, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    _, leases = l1.reserve_writer_leases(
+        batch, 8, [False, False], "store", False, object(), object(), 0
+    )
+    success = L1Error.SUCCESS.value
+    wrong = L1Error.KEY_IN_WRONG_STATE.value
+    assert l1.publish_writer_leases(batch, [leases[0]] * 2, "store") == (
+        [success, wrong],
+        [],
+    )
+    assert l1.residents(batch) == [8, None]
+    assert l1.publish_writer_leases(batch[1:], leases[1:], "store") == ([success], [])
+    assert l1.residents(batch) == [8, 8]
+
+
+def test_native_eviction_uses_current_resident_index_after_reset() -> None:
+    l1 = native.RustDramL1(64, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    for _ in range(3):
+        l1.reset()
+        rows = l1.reserve_write(batch, 8, [False, False], layout=object())
+        l1.finish_write(batch, [handle for _, handle in rows])
+        assert [key.chunk_hash for key, _, _ in l1.evict_lru(0.5)] == [b"b"]
+        assert l1.residents(batch) == [8, None]
 
 
 def test_native_lookup_retains_and_touches_only_the_prefix() -> None:
@@ -289,12 +320,101 @@ def test_resident_eviction_skips_active_prefix_and_reuses_slots() -> None:
         assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)] == [b"c"]
 
 
-def test_unobserved_eviction_respects_quota_and_locked_rows() -> None:
+@pytest.mark.parametrize("staged", [False, True])
+def test_unobserved_eviction_respects_quota_and_locked_rows(staged: bool) -> None:
     l1 = native.RustDramL1(256, alignment=8, external=True, eviction="rust")
     batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
     result = l1.reserve_write(batch, 8, [False] * 3, layout=object())
     l1.finish_write(batch, [h for _, h in result])
     l1.reserve_read(batch[2:])
-    assert l1.evict_lru(0.5, report=False) == []
+    if staged:
+        pending = native.ObjectKeyBatch([b"pending"], [0], "model")
+        _, writer = l1.reserve_write(pending, 8, [False], layout=object())[0]
+    assert l1.evict_lru(0.25 if staged else 0.5, report=False) == []
+    if staged:
+        assert writer.writer_is_active()
     assert l1.residents(batch) == [8, None, 8]
     assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)] == [b"a"]
+
+
+def test_read_positions_survive_replacement_slicing_and_cross_manager_use() -> None:
+    keys = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    first = native.RustDramL1(128, alignment=8, external=True, eviction="rust")
+    other = native.RustDramL1(128, alignment=8, external=True, eviction="rust")
+
+    def publish(manager, batch, size):
+        writes = manager.reserve_write(
+            batch, size, [False] * len(batch), layout=object()
+        )
+        manager.finish_write(batch, [handle for _, handle in writes])
+
+    publish(first, keys, 2)
+    reads = first.reserve_read(keys)
+    first.finish_read_by_key(keys, 1)
+    assert len(first.evict_lru(1.0)) == 2
+    publish(first, keys[::-1], 3)
+    publish(other, keys[1:], 4)
+    for manager, expected in ((first, [3, 3]), (other, [None, 4])):
+        rows = manager.reserve_read(keys)
+        assert [h.used_size if h else None for _, h in rows] == expected
+        manager.finish_read_by_key(keys, 1)
+    assert [h.used_size for _, h in reads] == [2, 2]
+
+
+def test_cached_touches_do_not_promote_a_reused_slot() -> None:
+    l1 = native.RustDramL1(128, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
+    touched = batch[2:]
+    for keys in (batch, native.ObjectKeyBatch([b"x", b"y", b"z"], [0], "model")):
+        writes = l1.reserve_write(keys, 1, [False] * 3, layout=object())
+        l1.finish_write(keys, [h for _, h in writes])
+        l1.touch_policy_keys(touched)
+        l1.touch_policy_keys(touched)
+        victims = [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)]
+        assert victims == ([b"b", b"a", b"c"] if keys is batch else [b"z", b"y", b"x"])
+
+
+def test_planned_release_handles_overlapping_expiration_and_duplicates() -> None:
+    l1 = native.RustDramL1(128, alignment=8, external=True, read_ttl_ms=100)
+    keys = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    writes = l1.reserve_write(keys, 1, [False] * 2, layout=object())
+    l1.finish_write(keys, [h for _, h in writes])
+    ok = L1Error.SUCCESS.value
+    expired = L1Error.KEY_IN_WRONG_STATE.value
+    l1.reserve_read(keys)
+    time.sleep(0.12)
+    l1.reserve_read(keys[:1])
+    codes, deleted = l1._release_public(keys, 1)
+    assert list(codes) == [ok, expired] and not deleted
+    duplicates = keys.select([0, 0, 1])
+    l1.reserve_read(duplicates)
+    codes, deleted = l1._release_public(duplicates, 2)
+    assert list(codes) == [ok, expired, ok] and not deleted
+
+
+def test_interleaved_touch_prevents_tail_refresh() -> None:
+    l1 = native.RustDramL1(128, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
+    first = l1.reserve_write(batch[:1], 1, [False], layout=object())
+    l1.finish_write(batch[:1], [first[0][1]])
+    rest = l1.reserve_write(batch[1:], 1, [False, False], layout=object())
+    l1.touch_policy_keys(batch[:1])
+    l1.finish_write(batch[1:], [h for _, h in rest])
+    assert [k.chunk_hash for k, _, _ in l1.evict_lru(1.0)] == [b"a", b"c", b"b"]
+
+
+def test_array_bridge_keeps_original_grant_contract() -> None:
+    l1 = native.RustDramL1(256, alignment=8, external=True)
+    keys = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    ok = L1Error.SUCCESS.value
+    codes, writers = l1.reserve_writer_arrays(
+        keys, 1, [False, False], "id", False, object()
+    )
+    assert codes == [ok, ok]
+    assert l1.publish_writers(keys, writers, "id") == (codes, [])
+    status, leases = l1.read_lease_arrays(keys, object(), 0, 1)
+    assert not status and len(leases) == 2
+    assert leases[0].get_size() == 1
+    status, more = l1.read_lease_arrays(keys, object(), 0)
+    assert not status and more[0] is not leases[0]
+    assert l1.finish_read_arrays(keys, 1) == (codes, [])

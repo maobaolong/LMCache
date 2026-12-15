@@ -4,6 +4,7 @@
 # Standard
 from collections.abc import Iterator
 from threading import Event
+import gc
 import json
 import sys
 import time
@@ -538,6 +539,68 @@ def test_transfer_regions_preserve_holes_and_current_lengths(
     l1.finish_write_batch(batch, writers, "store", False, None)
 
 
+def test_batch_results_keep_order_grants_and_independent_lifetimes(
+    l1: RustDramL1Manager,
+) -> None:
+    first = ObjectKey(b"a", "model", 0, extra_attributes={"request": 1})
+    alias = ObjectKey(b"a", "model", 0, extra_attributes={"request": 2})
+    missing = ObjectKey(b"b", "model", 0)
+    l1.reserve_write([first], [False], _LAYOUT)
+    l1.finish_write([first])
+    assert l1.reserve_read([]) == {}
+    assert l1.unsafe_read([first, missing]) == {
+        first: (L1Error.KEY_NOT_READABLE, None),
+        missing: (L1Error.KEY_NOT_EXIST, None),
+    }
+    rows = l1.reserve_read([alias, missing, first])
+    assert type(rows) is dict and type(rows[first]) is tuple
+    assert list(rows) == [first, missing] and next(iter(rows)) is alias
+    assert rows[missing] == (L1Error.KEY_NOT_EXIST, None)
+    lease = rows[first][1]
+    assert lease is not None
+    ref = weakref.ref(lease)
+    rows.clear()
+    assert l1.finish_read([first])[first] is L1Error.SUCCESS
+    other = l1.unsafe_read([first])[first][1]
+    assert other is not None and other is not lease
+    assert other.data_ptr == lease.data_ptr
+    del lease
+    assert ref() is None
+    assert l1.finish_read([first])[first] is L1Error.SUCCESS
+    l1.delete([first])
+    assert l1.get_memory_usage()[0] == 4096
+    del other
+    assert l1.get_memory_usage()[0] == 0
+
+
+def test_recycled_read_allocations_still_collect_view_cycles(
+    l1: RustDramL1Manager,
+) -> None:
+    key = ObjectKey(b"recycle", "model", 0)
+    l1.reserve_write([key], [False], _LAYOUT)
+    l1.finish_write([key])
+    l1.reserve_read([key])
+    for _ in range(3):
+        lease = l1.unsafe_read([key])[key][1]
+        assert lease is not None and gc.is_tracked(lease)
+        ref = weakref.ref(lease)
+        assert lease.is_valid()
+        lease.invalidate()
+        del lease
+        assert ref() is None
+    for _ in range(2):
+        lease = l1.unsafe_read([key])[key][1]
+        assert lease is not None and gc.is_tracked(lease)
+        ref = weakref.ref(lease)
+        lease.back_reference = lease
+        del lease
+        gc.collect()
+        assert ref() is None
+    l1.finish_read([key])
+    l1.delete([key])
+    assert l1.get_memory_usage()[0] == 0
+
+
 def test_read_leases_materialize_once_and_keep_independent_state(
     l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -664,3 +727,168 @@ def test_interleaved_tags_and_conflicting_publication(l1: RustDramL1Manager) -> 
     assert loser.unpin()
     assert l1.finish_read([a]) == {a: L1Error.SUCCESS}
     assert not l1._staging
+
+
+def test_writer_leases_defer_views_and_keep_cycles_collectible(
+    l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # First Party
+    from lmcache.v1.distributed.l1_manager import rust_dram
+
+    key = ObjectKey(b"writer", "model", 0)
+    original = rust_dram._RustLeasedMemoryObj
+    views = []
+
+    def new_view(*args):
+        views.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(rust_dram, "_RustLeasedMemoryObj", new_view)
+    l1.register_listener(L1EvictionPolicy(LRUEvictionPolicy()))
+    writer = l1.reserve_write([key], [False], _LAYOUT)[key][1]
+    assert writer is not None and writer.get_size() == 8
+    assert not writer.is_temporary and not writer.is_pinned
+    assert l1.finish_write([key])[key] == L1Error.SUCCESS
+    assert not views
+    vars(writer)["extra"] = writer
+    assert len(views) == 1
+    l1.delete([key])
+    assert l1.get_memory_usage()[0] == 4096
+    ref = weakref.ref(writer)
+    del writer
+    gc.collect()
+    assert ref() is None and l1.get_memory_usage()[0] == 0
+
+
+@pytest.mark.parametrize("l1", [2], indirect=True)
+def test_hot_reads_revalidate_order_and_never_own_requests(
+    l1: RustDramL1Manager,
+) -> None:
+    keys = [ObjectKey(h, "model", 0) for h in (b"one", b"two")]
+    l1.reserve_write(keys, [False] * 2, _LAYOUT)
+    l1.finish_write(keys)
+    for _ in range(3):
+        l1.reserve_read(keys)
+        l1.finish_read(keys)
+    old = weakref.ref(keys[1])
+    keys[1] = ObjectKey(b"missing", "model", 0)
+    assert old() is None
+    assert l1.reserve_read(keys)[keys[1]] == (L1Error.KEY_NOT_EXIST, None)
+    l1.finish_read(keys)
+    anchor = weakref.ref(keys[0])
+    del keys
+    assert anchor() is None
+
+
+@pytest.mark.parametrize("l1", [3], indirect=True)
+def test_publication_listener_gets_current_keys_and_skips_temporary(
+    l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listener = L1EvictionPolicy(LRUEvictionPolicy())
+    seen: list[ObjectKey] = []
+    monkeypatch.setattr(listener, "on_l1_keys_write_finished", seen.extend)
+    l1.register_listener(listener)
+    keys = [ObjectKey(bytes([n]), "model", 0) for n in range(3)]
+    assert len(l1.reserve_write(keys, [False, True, False], _LAYOUT, "a")) == 3
+    current = [
+        ObjectKey(identity=k.identity, extra_attributes={"new": True})
+        for k in reversed(keys)
+    ]
+    results = l1.finish_write([*current, current[0]], "a")
+    assert list(results) == current and all(
+        v == L1Error.SUCCESS for v in results.values()
+    )
+    assert all(a is b for a, b in zip(results, current, strict=True))
+    assert len(seen) == 2 and seen[0] is current[0] and seen[1] is current[2]
+    assert not l1._staging
+
+
+def test_unowned_public_commit_distinguishes_transfer_writer(
+    l1: RustDramL1Manager,
+) -> None:
+    key = ObjectKey(b"transfer", "model", 0)
+    assert l1.finish_write([key, key]) == {key: L1Error.KEY_NOT_EXIST}
+    batch = l1.batch_from_keys([key])
+    writers = l1.reserve_write_batch(batch, _LAYOUT, "store")
+    assert l1.finish_write([key], "store") == {key: L1Error.KEY_IN_WRONG_STATE}
+    assert l1.finish_write([key]) == {key: L1Error.KEY_NOT_EXIST}
+    l1.finish_write_batch(batch, writers, "store", False, None)
+    assert l1.finish_write([key], "store") == {key: L1Error.KEY_NOT_EXIST}
+
+
+@pytest.mark.parametrize("l1", [2], indirect=True)
+def test_rejected_writers_do_not_consume_prior_grants(l1: RustDramL1Manager) -> None:
+    a, b = [ObjectKey(k, "m", 0) for k in (b"a", b"b")]
+    first = l1.reserve_write([a, b], [False, True], _LAYOUT)
+    assert all(obj is not None for _, obj in first.values())
+    busy = l1.reserve_write([b, a, b], [False] * 3, _LAYOUT)
+    assert list(busy) == [b, a]
+    assert all(value == (L1Error.KEY_NOT_WRITABLE, None) for value in busy.values())
+    assert l1.finish_write([a, b]) == dict.fromkeys([a, b], L1Error.SUCCESS)
+
+
+@pytest.mark.parametrize("l1", [4], indirect=True)
+def test_resident_rejection_allows_explicit_and_partial_writes(
+    l1: RustDramL1Manager,
+) -> None:
+    a, b, c = [ObjectKey(k, "m", 0) for k in (b"a", b"b", b"c")]
+    l1.reserve_write([a, b], [False] * 2, _LAYOUT)
+    assert l1.finish_write([a, b]) == dict.fromkeys([a, b], L1Error.SUCCESS)
+    blocked = l1.reserve_write([b, a], [False] * 2, _LAYOUT)
+    assert list(blocked.values()) == [(L1Error.KEY_NOT_WRITABLE, None)] * 2
+    mixed = l1.reserve_write([b, c], [False] * 2, _LAYOUT)
+    assert mixed[b] == (L1Error.KEY_NOT_WRITABLE, None)
+    assert mixed[c][0] is L1Error.SUCCESS
+    retry = l1.reserve_write([a], [False], _LAYOUT, allow_resident=True)
+    assert retry[a][0] is L1Error.SUCCESS
+    assert l1.finish_write([a, c]) == dict.fromkeys([a, c], L1Error.SUCCESS)
+
+
+def test_policy_keys_preserve_tags_and_private_snapshots(l1: RustDramL1Manager) -> None:
+    # First Party
+    from lmcache.v1.distributed.l1_manager.rust_dram import _policy_key
+
+    empty = ObjectKey(b"a", "m", 3, 7, "tenant")
+    tagged = ObjectKey(b"a", "m", 3, 7, "tenant", tags={"zone": "us"})
+    batch = l1.batch_from_keys([empty, tagged])
+    assert not batch[0].has_tags and batch[1].has_tags
+    assert _policy_key(batch[0]) == empty
+    assert (
+        _policy_key(batch[0]).identity.tags is not _policy_key(batch[0]).identity.tags
+    )
+    assert _policy_key(batch[1]) == tagged
+    assert _policy_key(tagged.identity) == tagged
+
+
+def test_eviction_releases_public_writer_superseded_by_transfer() -> None:
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
+    config = DRAML1ManagerConfig.from_dict(
+        _settings(
+            implementation="rust",
+            eviction_implementation="rust",
+            size_gb=8192 / (1 << 30),
+        ),
+        EvictionConfig("LRU"),
+        write_ttl=1,
+    )
+    manager = create_l1_manager(config)
+    assert isinstance(manager, RustDramL1Manager)
+    key = ObjectKey(b"transfer", "model", 0)
+    try:
+        _, writer = manager.reserve_write([key], [False], _LAYOUT, "store")[key]
+        assert writer is not None
+        previous = weakref.ref(writer)
+        del writer
+        deadline = time.monotonic() + 3
+        while not manager.is_key_evictable(key) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert manager.is_key_evictable(key)
+        batch = manager.batch_from_keys([key])
+        transfer = manager.reserve_write_batch(batch, _LAYOUT, "store")
+        assert manager.finish_write_batch(batch, transfer, "store", True, None) == [
+            L1Error.SUCCESS.value
+        ]
+        manager.evict_lru(1.0)
+        assert previous() is None
+    finally:
+        manager.close()

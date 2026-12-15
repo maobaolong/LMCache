@@ -164,6 +164,7 @@ fn decode_string<'py>(py: Python<'py>, value: &[u8]) -> PyResult<Bound<'py, PySt
     PyBytes::new(py, value)
         .call_method1("decode", ("utf-8", "surrogatepass"))?
         .extract()
+        .map_err(Into::into)
 }
 
 impl ObjectKeyContext {
@@ -320,6 +321,11 @@ impl ObjectKeyIdentity {
     #[getter]
     fn cache_salt<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
         decode_string(py, &self.data.context.fields.cache_salt)
+    }
+
+    #[getter]
+    fn has_tags(&self) -> bool {
+        !self.data.context.fields.tags.is_empty()
     }
 
     #[getter]

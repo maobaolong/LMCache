@@ -6,7 +6,6 @@ from collections import OrderedDict
 from collections.abc import Iterable
 from functools import cached_property, lru_cache
 from itertools import repeat
-from operator import is_
 from threading import Lock, RLock
 from typing import TYPE_CHECKING, overload
 import ctypes
@@ -96,7 +95,9 @@ def _policy_key(
         kv_rank=identity.kv_rank,
         object_group_id=identity.object_group_id,
         cache_salt=identity.cache_salt,
-        tags=identity.tags,
+        # The native tags getter imports FrozenDict and builds a snapshot.
+        # Let the public constructor create the private empty map once.
+        tags=identity.tags if getattr(identity, "has_tags", True) else None,
         extra_attributes=extra_attributes,
     )
 
@@ -333,6 +334,7 @@ class RustDramL1Manager(
         self._lock = RLock()
         self._listeners: list[L1ManagerListener] = []
         self._event_bus = get_event_bus()
+        self._shared_writer_tag = False
         self._staging: dict[str, dict[ObjectKey, _RustLeasedMemoryObj]] = {}
         self._quarantine: list[_RustLeasedMemoryObj] = []
         BaseL1Manager.register_gauges(self)
@@ -365,6 +367,13 @@ class RustDramL1Manager(
         return self._batch(keys)
 
     def _batch(self, keys: Iterable[ObjectKey]) -> "ObjectKeyBatch":
+        if type(keys) is list and keys and type(keys[0]) is ObjectKey:
+            token = id(keys[0].identity)
+            with self._batch_lock:
+                plan = self._batches.get(token)
+                if plan is not None and plan[2]._matches_read_keys(keys):
+                    self._batches.move_to_end(token)
+                    return plan[2]
         identities = [key.identity for key in keys]
         # Cache immutable encoding only. Never retain request attributes,
         # live grants or lookup results. A caller can reorder its list.
@@ -377,11 +386,7 @@ class RustDramL1Manager(
                 # Keep the anchor alive during comparison so the weakref
                 # callback cannot clear a matching prefix mid-iteration.
                 live = anchor()
-                if (
-                    live is not None
-                    and len(previous) == len(identities)
-                    and all(map(is_, previous, identities))
-                ):
+                if live is not None and batch._same_identities(previous, identities):
                     self._batches.move_to_end(token)
                     return batch
         if identities and self._can_pack(identities):
@@ -623,16 +628,16 @@ class RustDramL1Manager(
     def _read_leases(
         self, keys: list[ObjectKey], count: int | None
     ) -> dict[ObjectKey, L1OperationResult]:
-        batch = self._batch(keys)
+        # Keep the original key objects in position while native lookup
+        # releases the GIL. Callers may mutate their input list.
+        snapshot = list(keys)
+        batch = self._batch(snapshot)
         pool = self._pool
         if pool is None:
-            return dict.fromkeys(keys, (L1Error.KEY_NOT_EXIST, None))
-        codes, leases = self._core.read_lease_arrays(batch, pool, pool.ptr, count)
-        # The native all-hit case omits the redundant vector of success codes.
-        if not codes:
-            return dict(zip(keys, zip(repeat(L1Error.SUCCESS), leases), strict=True))
-        results = zip(map(_ERRORS.__getitem__, codes), leases, strict=True)
-        return dict(zip(keys, results, strict=True))
+            return dict.fromkeys(snapshot, (L1Error.KEY_NOT_EXIST, None))
+        return self._core.read_results(
+            batch, snapshot, ObjectKey, _ERRORS, pool, pool.ptr, count
+        )
 
     @l1_mgr_synchronized
     def reserve_read(
@@ -664,15 +669,18 @@ class RustDramL1Manager(
     def finish_read(
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1Error]:
-        codes, removed = self._core.finish_read_arrays(
-            self._batch(keys), validate_read_locks(read_locks)
+        keys = list(keys)
+        batch = self._batch(keys)
+        codes, removed = self._core._release_public(
+            batch, validate_read_locks(read_locks)
         )
         all_released = codes.count(_SUCCESS) == len(keys)
-        results = (
-            dict.fromkeys(keys, L1Error.SUCCESS)
-            if all_released
-            else dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
-        )
+        if all_released:
+            results = batch._success_rows(keys, L1Error.SUCCESS, ObjectKey)
+            if results is None:
+                results = dict.fromkeys(keys, L1Error.SUCCESS)
+        else:
+            results = dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
         if self._listeners or self._event_bus.enabled:
             successful = (
                 list(results)
@@ -744,9 +752,15 @@ class RustDramL1Manager(
             for key in keys:
                 self._prune_staging(key, tag)
         flags = list(temporary.values())
-        codes, handles = self._core.reserve_writer_arrays(
-            batch, size, flags, tag, allow_resident, layout
+        codes, objects = self._core.reserve_writer_leases(
+            batch, size, flags, tag, allow_resident, layout, self._pool, self._pool.ptr
         )
+        if not objects:
+            # The native bridge encodes uniform rejection as one status.
+            if retry:
+                for key in keys:
+                    self._prune_staging(key, tag)
+            return dict.fromkeys(temporary, (_ERRORS[codes[0]], None))
         results: dict[ObjectKey, L1OperationResult] = {}
         successful = []
         try:
@@ -754,8 +768,6 @@ class RustDramL1Manager(
                 for key in keys:
                     self._prune_staging(key, tag)
             if codes.count(_SUCCESS) == len(keys) and not any(flags):
-                pool, owner = self._pool, self._l1_manager_id
-                objects = [_RustLeasedMemoryObj(pool, h, owner) for h in handles]
                 results = dict(
                     zip(keys, zip(repeat(L1Error.SUCCESS), objects), strict=True)
                 )
@@ -763,21 +775,20 @@ class RustDramL1Manager(
                 self._staging.setdefault(tag, {}).update(
                     zip(keys, objects, strict=True)
                 )
-            elif codes.count(codes[0]) == len(keys) and codes[0] != _SUCCESS:
-                results = dict.fromkeys(temporary, (_ERRORS[codes[0]], None))
             else:
-                for key, code, handle, flag in zip(
-                    keys, codes, handles, flags, strict=True
+                for key, code, obj, flag in zip(
+                    keys, codes, objects, flags, strict=True
                 ):
-                    if handle is None:
+                    if obj is None:
                         results[key] = (_ERRORS[code], None)
                         continue
-                    obj = self._memory_obj(handle)
-                    obj.is_temporary = flag
+                    if flag:
+                        obj.is_temporary = True
                     successful.append(key)
                     self._staging.setdefault(tag, {})[key] = obj
                     results[key] = (L1Error.SUCCESS, obj)
         except Exception:
+            handles = [obj.handle if obj is not None else None for obj in objects]
             self._core.finish_write_and_delete(batch, handles, tag)
             for key in successful:
                 self._prune_staging(key, tag)
@@ -809,6 +820,10 @@ class RustDramL1Manager(
             shape.numel() * dtype.itemsize
             for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
         )
+        # A transfer can supersede an expired public grant without updating
+        # the Python table. Keep full victim reconciliation until it drains.
+        if tag in self._staging:
+            self._shared_writer_tag = True
         _, handles = self._core.reserve_writer_arrays(
             batch, size, [False] * len(batch), tag, False, layout_desc
         )
@@ -894,27 +909,52 @@ class RustDramL1Manager(
         self, keys: list[ObjectKey], tag: str = ""
     ) -> dict[ObjectKey, L1Error]:
         writers = self._staging.get(tag)
+        if writers is None and type(tag) is str and tag.isascii():
+            # A rejected reservation is commonly followed by finish_write.
+            # Validate the deduplicated input as usual. A packed transfer
+            # can own a native grant even when Python has no writer.
+            missing = dict.fromkeys(keys, L1Error.KEY_NOT_EXIST)
+            keys = list(missing)
+            batch = self._batch(keys)
+            if self._core._staging_empty():
+                return missing
+            codes, _ = self._core.publish_writer_leases(batch, [None] * len(keys), tag)
+            return dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
         whole = (
             writers is not None
             and len(keys) == len(writers)
-            and all(map(is_, keys, writers))
+            and self._batch_type._same_identities(list(keys), list(writers))
         )
+        leases: list[_RustLeasedMemoryObj | None]
         if whole and writers is not None:
-            handles = [obj.handle for obj in writers.values()]
+            leases = list(writers.values())
         else:
             keys = list(dict.fromkeys(keys))
-            handles = self._writers(keys, tag)
-        codes, conflicts = self._core.publish_writers(self._batch(keys), handles, tag)
-        observe = self._listeners or self._event_bus.enabled
+            leases = list(map((writers or {}).get, keys))
+        codes, conflicts = self._core.publish_writer_leases(
+            self._batch(keys), leases, tag
+        )
+        # Matching every distinct key to a successful writer consumes this
+        # entire tag, even if the caller rebuilt or reordered the input.
+        # Listeners need current keys, while event subscribers also need sizes.
         if (
-            whole
-            and writers is not None
+            writers is not None
+            and len(keys) == len(writers)
             and not conflicts
             and codes.count(_SUCCESS) == len(keys)
-            and not observe
+            and not self._event_bus.enabled
         ):
             del self._staging[tag]
-            return dict.fromkeys(writers, L1Error.SUCCESS)
+            results = dict.fromkeys(writers if whole else keys, L1Error.SUCCESS)
+            if self._listeners:
+                stored_keys = [
+                    key
+                    for key, obj in zip(keys, leases, strict=True)
+                    if obj is not None and not obj.is_temporary
+                ]
+                self._notify("on_l1_keys_write_finished", None, stored_keys)
+            return results
+        observe = self._listeners or self._event_bus.enabled
         results = dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
         stored = {}
         lost = set(conflicts)
@@ -1034,10 +1074,14 @@ class RustDramL1Manager(
     @l1_mgr_synchronized
     def evict_lru(self, ratio: float) -> None:
         """Run native LRU and notify existing L1 observers of its deletions."""
-        if not self._staging and not self._listeners and not self._event_bus.enabled:
-            self._core.evict_lru(ratio, report=False)
-            return
-        self._report_policy_evictions(self._core.evict_lru(ratio))
+        if not self._staging:
+            self._shared_writer_tag = False
+        report = (
+            self._shared_writer_tag or bool(self._listeners) or self._event_bus.enabled
+        )
+        victims = self._core.evict_lru(ratio, report=report)
+        if victims:
+            self._report_policy_evictions(victims)
 
     def _report_policy_evictions(
         self, evicted: list[tuple[ObjectKeyIdentity, bool, int | None]]

@@ -7,9 +7,9 @@ use num_bigint::BigInt;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::types::{PyBytes, PyMapping, PySlice, PyString};
+use pyo3::types::{PyBytes, PyDict, PyList, PyMapping, PySlice, PyString};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 enum ObjectKeyBatchData {
     Grid {
@@ -52,9 +52,15 @@ impl HashRanges {
 /// A batch for one group, ordered by chunk hash then by KV rank.
 // PyO3 provides sequence indexing by default. With the sequence flag, CPython
 // adjusts negative indices before our __getitem__ normalizes them again.
-#[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
+#[pyclass(from_py_object, frozen, module = "lmcache.v1.distributed._rust_core")]
 #[derive(Clone)]
 pub(super) struct ObjectKeyBatch {
+    // Hints are positional. Slices and gathered batches start with no hints.
+    // Only repeated public reservations need the weak order check. A single
+    // escaped view or batch must never hold any of the caller's keys alive.
+    pub(super) requests: Arc<OnceLock<Vec<crate::result_rows::Request>>>,
+    pub(super) recency: Arc<OnceLock<crate::eviction::TouchSlots>>,
+    pub(super) slots: Arc<OnceLock<Vec<crate::dram_l1::ReadSlot>>>,
     data: Arc<ObjectKeyBatchData>,
     selection: Option<Arc<Vec<usize>>>,
     start: isize,
@@ -78,6 +84,9 @@ impl ObjectKeyBatch {
             hash_offsets.push(hashes.len());
         }
         Some(Self {
+            requests: Default::default(),
+            recency: Default::default(),
+            slots: Default::default(),
             data: Arc::new(ObjectKeyBatchData::Grid {
                 hashes: HashBytes::Owned(hashes),
                 hash_ranges: HashRanges::Offsets(hash_offsets),
@@ -149,6 +158,9 @@ impl ObjectKeyBatch {
         };
         let step = if len < 2 { 1 } else { self.step * indices.step };
         Ok(Self {
+            requests: Default::default(),
+            recency: Default::default(),
+            slots: Default::default(),
             data: Arc::clone(&self.data),
             selection: self.selection.clone(),
             start,
@@ -160,6 +172,57 @@ impl ObjectKeyBatch {
 
 #[pymethods]
 impl ObjectKeyBatch {
+    #[pyo3(signature = (keys, value, key_type=None))]
+    fn _success_rows<'py>(
+        &self,
+        keys: &Bound<'py, PyList>,
+        value: &Bound<'py, PyAny>,
+        key_type: Option<&Bound<'py, pyo3::types::PyType>>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        if self.requests.get().is_none() {
+            return match key_type {
+                Some(ty) => crate::result_rows::Rows::success(keys, value, ty),
+                None => Ok(None),
+            };
+        }
+        let rows = crate::result_rows::Rows::new(keys.py(), self.requests.get(), keys.len())?;
+        for (pos, key) in keys.iter().enumerate() {
+            rows.add(pos, &key, value)?;
+        }
+        Ok(Some(rows.dict))
+    }
+
+    // Compare snapshots by identity. Equal values can belong to distinct
+    // requests and identity comparison never invokes user-defined __eq__.
+    #[staticmethod]
+    fn _same_identities(previous: &Bound<'_, PyList>, current: &Bound<'_, PyList>) -> bool {
+        let len = previous.len();
+        if len != current.len() {
+            return false;
+        }
+        #[cfg(not(Py_GIL_DISABLED))]
+        {
+            // SAFETY: Both lists stay alive under the GIL. The indices are
+            // in bounds, and no Python callback can mutate either list here.
+            // Only compare the borrowed pointers, never retain them.
+            (0..len as isize).all(|i| unsafe {
+                pyo3::ffi::PyList_GetItem(previous.as_ptr(), i)
+                    == pyo3::ffi::PyList_GetItem(current.as_ptr(), i)
+            })
+        }
+        #[cfg(Py_GIL_DISABLED)]
+        {
+            previous.iter().zip(current.iter()).all(|(a, b)| a.is(&b))
+        }
+    }
+
+    fn _matches_read_keys(&self, keys: &Bound<'_, PyList>) -> bool {
+        let Some(requests) = self.requests.get() else {
+            return false;
+        };
+        crate::result_rows::matches(requests, keys)
+    }
+
     /// Snapshot heterogeneous Python ObjectKeyIdentity values in input order.
     #[staticmethod]
     fn from_identities(identities: Vec<Bound<'_, PyAny>>) -> PyResult<Self> {
@@ -189,6 +252,9 @@ impl ObjectKeyBatch {
             })
             .collect::<PyResult<Vec<_>>>()?;
         Ok(Self {
+            requests: Default::default(),
+            recency: Default::default(),
+            slots: Default::default(),
             data: Arc::new(ObjectKeyBatchData::Keys(keys)),
             selection: None,
             start: 0,
@@ -243,6 +309,9 @@ impl ObjectKeyBatch {
         let context =
             ObjectKeyContext::new(model_name, object_group_id, Some(cache_salt), Some(tags))?;
         Ok(Self {
+            requests: Default::default(),
+            recency: Default::default(),
+            slots: Default::default(),
             data: Arc::new(ObjectKeyBatchData::Grid {
                 // A view must keep immutable storage alive across detached reads.
                 // Copy subranges to avoid pinning an entire request, and subclasses
@@ -278,6 +347,9 @@ impl ObjectKeyBatch {
             .map(|pos| self.position(pos))
             .collect();
         Ok(Self {
+            requests: Default::default(),
+            recency: Default::default(),
+            slots: Default::default(),
             data: Arc::clone(&self.data),
             selection: Some(Arc::new(indices)),
             start: 0,
