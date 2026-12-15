@@ -83,6 +83,8 @@ pub(super) fn matches(requests: &[Request], keys: &Bound<'_, PyList>) -> bool {
     })
 }
 
+pub(super) type WriterRows<'py> = (Bound<'py, PyDict>, Bound<'py, PyDict>);
+
 pub(super) struct Rows<'py, 'a> {
     pub(super) dict: Bound<'py, PyDict>,
     plan: Option<(Insert, &'a [Request])>,
@@ -111,6 +113,88 @@ impl<'py, 'a> Rows<'py, 'a> {
         })
     }
 
+    /// Try the snapshot for one position. Borrow only during the GIL
+    /// protected comparison and dictionary insertion. This helper never
+    /// calls an arbitrary hash implementation with a borrowed list item.
+    #[inline(always)]
+    pub(super) fn try_planned(
+        &self,
+        keys: &Bound<'py, PyList>,
+        pos: usize,
+        value: &Bound<'py, PyAny>,
+    ) -> PyResult<bool> {
+        #[cfg(not(Py_GIL_DISABLED))]
+        if let Some((insert, plan)) = self.plan {
+            if let Some((saved, hash)) = plan.get(pos) {
+                // SAFETY: the interpreter-specific API is only populated
+                // on CPython 3.12 with the GIL. PyList_GetItem checks the
+                // bounds. The private list owns the key and CPython's
+                // known-hash insert takes its own reference before equality.
+                unsafe {
+                    let key = pyo3::ffi::PyList_GetItem(keys.as_ptr(), pos as isize);
+                    if key.is_null() {
+                        return Err(PyErr::fetch(keys.py()));
+                    }
+                    if pyo3::ffi::PyWeakref_GetObject(saved.as_ptr()) == key
+                        && key != pyo3::ffi::Py_None()
+                    {
+                        if insert(self.dict.as_ptr(), key, value.as_ptr(), *hash) != 0 {
+                            return Err(PyErr::fetch(keys.py()));
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        #[cfg(Py_GIL_DISABLED)]
+        let _ = (keys, pos, value);
+        Ok(false)
+    }
+
+    pub(super) fn matched(
+        keys: &Bound<'py, PyList>,
+        requests: &'a Vec<Request>,
+        value: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let rows = Self::new(keys.py(), Some(requests), requests.len())?;
+        for pos in 0..requests.len() {
+            if !rows.try_planned(keys, pos, value)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(rows.dict))
+    }
+
+    /// Build both private staging and public rows from deduplicated keys.
+    /// Only reuse a hash within the same iteration and for exact ObjectKeys.
+    pub(super) fn writers(
+        keys: &Bound<'py, PyList>,
+        objects: &Bound<'py, PyList>,
+        success: &Bound<'py, PyAny>,
+        ty: &Bound<'py, pyo3::types::PyType>,
+    ) -> PyResult<Option<WriterRows<'py>>> {
+        let py = keys.py();
+        let Some(api) = insert_api(py) else {
+            return Ok(None);
+        };
+        if keys.len() != objects.len() {
+            return Ok(None);
+        }
+        let results = Self::new(py, None, keys.len())?;
+        let staged = Self::new(py, None, keys.len())?;
+        for pos in 0..keys.len() {
+            let key = keys.get_item(pos)?;
+            if key.get_type_ptr() != ty.as_type_ptr() {
+                return Ok(None);
+            }
+            let lease = objects.get_item(pos)?;
+            let hash = key.hash()?;
+            staged.insert(api.insert, &key, &lease, hash)?;
+            let row = pair(success, lease)?;
+            results.insert(api.insert, &key, &row, hash)?;
+        }
+        Ok(Some((results.dict, staged.dict)))
+    }
     /// A one-shot read has no request plan. On release reuse the hash
     /// already memoized by ObjectKey.__hash__ rather than allocating weak
     /// references for the entire batch. Never inspect a subclass's cache.
@@ -119,28 +203,10 @@ impl<'py, 'a> Rows<'py, 'a> {
         value: &Bound<'py, PyAny>,
         key_type: &Bound<'py, pyo3::types::PyType>,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let py = keys.py();
-        let Some(api) = insert_api(py) else {
-            return Ok(None);
-        };
-        let rows = Self::new(py, None, keys.len())?;
-        let attr = pyo3::intern!(py, "_hash_value");
-        for key in keys.iter() {
-            if key.get_type().is(key_type) {
-                let cached = key.getattr(attr)?;
-                if !cached.is_none() {
-                    let hash = cached.extract::<isize>()?;
-                    if hash != -1 {
-                        rows.insert(api.insert, &key, value, hash)?;
-                        continue;
-                    }
-                }
-            }
-            rows.dict.set_item(key, value)?;
-        }
-        Ok(Some(rows.dict))
+        ReadOrder::new(0).success(keys, key_type, value)
     }
 
+    #[inline(always)]
     fn insert(
         &self,
         insert: Insert,
@@ -158,31 +224,128 @@ impl<'py, 'a> Rows<'py, 'a> {
             Err(PyErr::fetch(key.py()))
         }
     }
+}
 
-    pub(super) fn add(
+/// A one-shot batch is already validated by the manager against its
+/// immutable identity list. Store only the hashes of a contiguous prefix
+/// of exact successful keys, up to the manager's 2048-position limit.
+/// These are valid only after matching the same ObjectKeyBatch.
+#[pyclass(module = "lmcache.v1.distributed._rust_core")]
+pub(super) struct ReadOrder {
+    hashes: Vec<isize>,
+}
+
+#[pymethods]
+impl ReadOrder {
+    #[new]
+    fn new(len: usize) -> Self {
+        Self {
+            hashes: Vec::with_capacity(len.min(2048)),
+        }
+    }
+
+    fn success<'py>(
         &self,
-        pos: usize,
-        key: &Bound<'py, PyAny>,
-        row: &Bound<'py, PyAny>,
-    ) -> PyResult<()> {
-        if let Some((insert, plan)) = self.plan {
-            if let Some((saved, hash)) = plan.get(pos) {
-                // SAFETY: insert_api is available only under the CPython
-                // 3.12 GIL. No borrowed pointer escapes the identity test.
-                #[cfg(not(Py_GIL_DISABLED))]
-                let same = unsafe {
-                    pyo3::ffi::PyWeakref_GetObject(saved.as_ptr()) == key.as_ptr() && !key.is_none()
-                };
-                #[cfg(Py_GIL_DISABLED)]
-                let same = saved
-                    .bind(key.py())
-                    .upgrade()
-                    .is_some_and(|current| current.is(key));
-                if same {
-                    return self.insert(insert, key, row, *hash);
+        keys: &Bound<'py, PyList>,
+        ty: &Bound<'py, pyo3::types::PyType>,
+        value: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let py = keys.py();
+        let Some(api) = insert_api(py) else {
+            return Ok(None);
+        };
+        let rows = Rows::new(py, None, keys.len())?;
+        let attr = pyo3::intern!(py, "_hash_value");
+        for pos in 0..keys.len() {
+            let key = keys.get_item(pos)?;
+            if key.get_type_ptr() == ty.as_type_ptr() {
+                if let Some(&hash) = self.hashes.get(pos) {
+                    rows.insert(api.insert, &key, value, hash)?;
+                    continue;
+                }
+                let cached = key.getattr(attr)?;
+                if !cached.is_none() {
+                    // SAFETY: a live Python object and the hash-width API.
+                    let hash = unsafe { pyo3::ffi::PyLong_AsSsize_t(cached.as_ptr()) };
+                    if hash != -1 {
+                        rows.insert(api.insert, &key, value, hash)?;
+                        continue;
+                    }
+                    if PyErr::occurred(py) {
+                        return Err(PyErr::fetch(py));
+                    }
                 }
             }
+            rows.dict.set_item(key, value)?;
         }
-        self.dict.set_item(key, row)
+        Ok(Some(rows.dict))
+    }
+}
+
+impl ReadOrder {
+    pub(super) fn insert<'py>(
+        &self,
+        pos: usize,
+        rows: &Rows<'py, '_>,
+        key: &Bound<'py, PyAny>,
+        value: &Bound<'py, PyAny>,
+    ) -> PyResult<bool> {
+        // Materializing many GC-tracked pairs in a single extension call
+        // can defer pending interpreter work until the entire batch is live.
+        // Use the regular Python hash path once per small group. Release
+        // only builds status rows and can reuse every recorded hash.
+        const GROUP: usize = 16;
+        if pos % GROUP == 0 {
+            return Ok(false);
+        }
+        if let Some(&hash) = self.hashes.get(pos) {
+            if let Some(api) = insert_api(key.py()) {
+                rows.insert(api.insert, key, value, hash)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    pub(super) fn capture<'py>(
+        &mut self,
+        pos: usize,
+        rows: &Rows<'py, '_>,
+        key: &Bound<'py, PyAny>,
+        value: &Bound<'py, PyAny>,
+        ty: &Bound<'py, pyo3::types::PyType>,
+    ) -> PyResult<()> {
+        if pos == self.hashes.len()
+            && self.hashes.len() < 2048
+            && key.get_type_ptr() == ty.as_type_ptr()
+        {
+            if let Some(api) = insert_api(key.py()) {
+                let hash = key.hash()?;
+                self.hashes.push(hash);
+                return rows.insert(api.insert, key, value, hash);
+            }
+        }
+        rows.dict.set_item(key, value)
+    }
+}
+
+/// Transfer the lease directly to the tuple. The tuple owns both
+/// references before it can escape to the result dictionary.
+#[inline(always)]
+pub(super) fn pair<'py>(
+    status: &Bound<'py, PyAny>,
+    lease: Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    use pyo3::ffi;
+    let py = status.py();
+    // SAFETY: tuple is freshly allocated with two empty slots. The
+    // stable ABI steals each new reference even if the setter fails.
+    unsafe {
+        let row = Bound::from_owned_ptr_or_err(py, ffi::PyTuple_New(2))?;
+        if ffi::PyTuple_SetItem(row.as_ptr(), 0, status.clone().into_ptr()) != 0
+            || ffi::PyTuple_SetItem(row.as_ptr(), 1, lease.into_ptr()) != 0
+        {
+            return Err(PyErr::fetch(py));
+        }
+        Ok(row)
     }
 }

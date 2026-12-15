@@ -105,6 +105,26 @@ impl ReadLease {
             .ok_or_else(|| pyo3::exceptions::PyOverflowError::new_err("invalid pool address"))
     }
 
+    #[getter]
+    fn tensor(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        // Only a pristine external read can construct a fresh view from
+        // the immutable layout. A writer or an exposed compatibility
+        // object must use its own mutable metadata and live byte count.
+        if self.view.get().is_none() && self.handle.is_external_reader() {
+            let tensor = self.pool.call_method1(
+                py,
+                pyo3::intern!(py, "_read_tensor"),
+                (self.handle.clone(),),
+            )?;
+            if !tensor.is_none(py) && self.view.get().is_none() {
+                return Ok(tensor);
+            }
+        }
+        self.view(py)?
+            .getattr(pyo3::intern!(py, "tensor"))
+            .map(Bound::unbind)
+    }
+
     fn __getattr__(&self, py: Python<'_>, name: &Bound<'_, PyString>) -> PyResult<Py<PyAny>> {
         // A pin or a temporary flag always goes through the private view.
         // Observers and release checks can read the defaults without
