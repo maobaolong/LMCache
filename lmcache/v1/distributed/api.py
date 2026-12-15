@@ -9,7 +9,7 @@ Could be implemented by native code in the future
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal, get_args
+from typing import TYPE_CHECKING, Literal, cast, get_args
 import enum
 
 # First Party
@@ -426,6 +426,10 @@ class ObjectKey:
             dict(extra_attributes) if extra_attributes is not None else {},
         )
 
+    # A class default keeps decoded keys lazy and permits a direct attribute
+    # load on repeated dictionary insertions. It is not a dataclass field.
+    _hash_value = cast(int | None, None)
+
     def __hash__(self) -> int:
         """Hash the identity, computing it at most once per object.
 
@@ -440,7 +444,7 @@ class ObjectKey:
         """
         # Reading __dict__ eagerly materializes a mapping for every new key
         # on CPython. Keep the cached value in the normal instance storage.
-        value = getattr(self, _OBJECT_KEY_HASH_ATTR, None)
+        value = self._hash_value
         if value is None:
             value = hash(self.identity)
             object.__setattr__(self, _OBJECT_KEY_HASH_ATTR, value)
