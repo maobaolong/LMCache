@@ -1109,6 +1109,13 @@ impl RustDramL1 {
             allow_resident,
             Some(layout),
         )?;
+        // No grants or admission callbacks on a uniform rejection. Keep
+        // the full positional arrays for every mixed or successful batch.
+        if let Some((code, None)) = outcomes.first() {
+            if outcomes.iter().all(|(c, _)| c == code) {
+                return Ok((vec![*code], Vec::new()));
+            }
+        }
         let (codes, handles): (Vec<_>, Vec<_>) = outcomes.into_iter().unzip();
         let mut leases = Vec::with_capacity(handles.len());
         for handle in &handles {

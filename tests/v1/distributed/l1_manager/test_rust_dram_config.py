@@ -814,3 +814,14 @@ def test_unowned_public_commit_distinguishes_transfer_writer(
     assert l1.finish_write([key]) == {key: L1Error.KEY_NOT_EXIST}
     l1.finish_write_batch(batch, writers, "store", False, None)
     assert l1.finish_write([key], "store") == {key: L1Error.KEY_NOT_EXIST}
+
+
+@pytest.mark.parametrize("l1", [2], indirect=True)
+def test_rejected_writers_do_not_consume_prior_grants(l1: RustDramL1Manager) -> None:
+    a, b = [ObjectKey(k, "m", 0) for k in (b"a", b"b")]
+    first = l1.reserve_write([a, b], [False, True], _LAYOUT)
+    assert all(obj is not None for _, obj in first.values())
+    busy = l1.reserve_write([b, a, b], [False] * 3, _LAYOUT)
+    assert list(busy) == [b, a]
+    assert all(value == (L1Error.KEY_NOT_WRITABLE, None) for value in busy.values())
+    assert l1.finish_write([a, b]) == dict.fromkeys([a, b], L1Error.SUCCESS)

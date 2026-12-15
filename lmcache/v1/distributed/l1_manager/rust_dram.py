@@ -757,6 +757,12 @@ class RustDramL1Manager(
         codes, objects = self._core.reserve_writer_leases(
             batch, size, flags, tag, allow_resident, layout, self._pool, self._pool.ptr
         )
+        if not objects:
+            # The native bridge encodes uniform rejection as one status.
+            if retry:
+                for key in keys:
+                    self._prune_staging(key, tag)
+            return dict.fromkeys(temporary, (_ERRORS[codes[0]], None))
         results: dict[ObjectKey, L1OperationResult] = {}
         successful = []
         try:
@@ -771,8 +777,6 @@ class RustDramL1Manager(
                 self._staging.setdefault(tag, {}).update(
                     zip(keys, objects, strict=True)
                 )
-            elif codes.count(codes[0]) == len(keys) and codes[0] != _SUCCESS:
-                results = dict.fromkeys(temporary, (_ERRORS[codes[0]], None))
             else:
                 for key, code, obj, flag in zip(
                     keys, codes, objects, flags, strict=True
