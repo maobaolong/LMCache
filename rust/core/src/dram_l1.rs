@@ -284,6 +284,9 @@ impl MemoryHandle {
 }
 
 struct Staged {
+    // Stable for the lifetime of this index. Still compare the complete
+    // identity when the writer publishes after a competing admission.
+    location: (usize, u64),
     recency: usize,
     block: Arc<Block>,
     grant: Arc<WriteGrant>,
@@ -458,7 +461,10 @@ impl ResidentIndex {
     }
 
     fn contains_key(&self, key: &ObjectKeyRef<'_>) -> bool {
-        let (shard, hash) = self.locate(*key);
+        self.contains_at(key, self.locate(*key))
+    }
+
+    fn contains_at(&self, key: &ObjectKeyRef<'_>, (shard, hash): (usize, u64)) -> bool {
         self.shards[shard]
             .read()
             .unwrap()
@@ -516,6 +522,7 @@ impl ResidentIndex {
         source: Option<Py<PyAny>>,
     ) {
         self.admit_if_absent(
+            staged.location,
             key,
             Resident {
                 serial: NEXT_RESIDENT
@@ -533,8 +540,12 @@ impl ResidentIndex {
         );
     }
 
-    fn admit_if_absent(&mut self, key: ObjectKeyData, value: Resident) {
-        let (shard, hash) = self.locate(key.as_key());
+    fn admit_if_absent(
+        &mut self,
+        (shard, hash): (usize, u64),
+        key: ObjectKeyData,
+        value: Resident,
+    ) {
         match self.shards[shard]
             .get_mut()
             .unwrap()
@@ -972,13 +983,14 @@ impl RustDramL1 {
                 HashSet::with_capacity_and_hasher(temporary.len(), RandomState::default());
             let mut results = vec![outcome(Code::NotWritable); temporary.len()];
             for (position, key) in batch.keys().enumerate() {
+                let location = state.resident.locate(key);
                 if !seen.insert(key)
-                    || (!allow_resident && state.resident.contains_key(&key))
+                    || (!allow_resident && state.resident.contains_at(&key, location))
                     || !state.discard_expired_writer(key, tag, now)
                 {
                     continue;
                 }
-                eligible.push((position, key, usize::MAX));
+                eligible.push((position, key, location, usize::MAX));
             }
             let blocks =
                 Arena::allocate_batch(&self.arena, eligible.len(), size, self.alignment, layout);
@@ -993,11 +1005,12 @@ impl RustDramL1 {
                     .filter(|p| !p.queues_events())
                 {
                     // Preserve the same reverse order as the queued policy.
-                    for (_, key, recency) in eligible.iter_mut().rev() {
+                    for (_, key, _, recency) in eligible.iter_mut().rev() {
                         *recency = policy.reserve_position(*key);
                     }
                 }
-                for ((position, key, recency), block) in eligible.into_iter().zip(blocks) {
+                for ((position, key, location, recency), block) in eligible.into_iter().zip(blocks)
+                {
                     let writers = state.staging.entry(key.into_owned()).or_default();
                     let grant = Arc::new(WriteGrant {
                         deadline,
@@ -1009,6 +1022,7 @@ impl RustDramL1 {
                     writers.insert(
                         tag,
                         Staged {
+                            location,
                             block: Arc::clone(&block),
                             grant: Arc::clone(&grant),
                             temporary: temporary[position],
@@ -1024,7 +1038,7 @@ impl RustDramL1 {
                     );
                 }
             } else {
-                for (position, _, _) in eligible {
+                for (position, _, _, _) in eligible {
                     results[position] = outcome(Code::OutOfMemory);
                 }
             }
