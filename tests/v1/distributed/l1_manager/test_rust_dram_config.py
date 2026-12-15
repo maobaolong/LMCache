@@ -744,8 +744,10 @@ def test_writer_leases_defer_views_and_keep_cycles_collectible(
         return original(*args)
 
     monkeypatch.setattr(rust_dram, "_RustLeasedMemoryObj", new_view)
+    l1.register_listener(L1EvictionPolicy(LRUEvictionPolicy()))
     writer = l1.reserve_write([key], [False], _LAYOUT)[key][1]
     assert writer is not None and writer.get_size() == 8
+    assert not writer.is_temporary and not writer.is_pinned
     assert l1.finish_write([key])[key] == L1Error.SUCCESS
     assert not views
     vars(writer)["extra"] = writer

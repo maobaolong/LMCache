@@ -364,3 +364,20 @@ def test_interleaved_touch_prevents_tail_refresh() -> None:
     l1.touch_policy_keys(batch[:1])
     l1.finish_write(batch[1:], [h for _, h in rest])
     assert [k.chunk_hash for k, _, _ in l1.evict_lru(1.0)] == [b"a", b"c", b"b"]
+
+
+def test_array_bridge_keeps_original_grant_contract() -> None:
+    l1 = native.RustDramL1(256, alignment=8, external=True)
+    keys = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    ok = L1Error.SUCCESS.value
+    codes, writers = l1.reserve_writer_arrays(
+        keys, 1, [False, False], "id", False, object()
+    )
+    assert codes == [ok, ok]
+    assert l1.publish_writers(keys, writers, "id") == (codes, [])
+    status, leases = l1.read_lease_arrays(keys, object(), 0, 1)
+    assert not status and len(leases) == 2
+    assert leases[0].get_size() == 1
+    status, more = l1.read_lease_arrays(keys, object(), 0)
+    assert not status and more[0] is not leases[0]
+    assert l1.finish_read_arrays(keys, 1) == (codes, [])

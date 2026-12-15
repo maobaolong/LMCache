@@ -914,7 +914,9 @@ class RustDramL1Manager(
         else:
             keys = list(dict.fromkeys(keys))
             leases = list(map((writers or {}).get, keys))
-        codes, conflicts = self._core.publish_writers(self._batch(keys), leases, tag)
+        codes, conflicts = self._core.publish_writer_leases(
+            self._batch(keys), leases, tag
+        )
         observe = self._listeners or self._event_bus.enabled
         if (
             whole

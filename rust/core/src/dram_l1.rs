@@ -34,7 +34,7 @@ enum Code {
 
 type Outcome = (u32, Option<MemoryHandle>);
 type PublicReleases<'py> = (Bound<'py, PyBytes>, Vec<(usize, usize)>);
-type WriterLeases = (Vec<u32>, Vec<Option<Py<ReadLease>>>);
+type ObjectLeases = (Vec<u32>, Vec<Option<Py<ReadLease>>>);
 type ReleasedReads = (Vec<u32>, Vec<(usize, usize)>);
 
 fn outcome(code: Code) -> Outcome {
@@ -1099,7 +1099,7 @@ impl RustDramL1 {
         layout: Py<PyAny>,
         pool: &Bound<'_, PyAny>,
         base: usize,
-    ) -> PyResult<WriterLeases> {
+    ) -> PyResult<ObjectLeases> {
         let outcomes = self.reserve_write(
             py,
             batch,
@@ -1129,6 +1129,17 @@ impl RustDramL1 {
 
     /// Return the positions where another writer already won admission.
     fn publish_writers(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        handles: Vec<Option<PyRef<'_, MemoryHandle>>>,
+        tag: &str,
+    ) -> PyResult<(Vec<u32>, Vec<usize>)> {
+        self.complete_write(py, batch, owned_handles(batch, handles)?, tag, true)
+    }
+
+    /// Return the positions where another writer already won admission.
+    fn publish_writer_leases(
         &self,
         py: Python<'_>,
         batch: &ObjectKeyBatch,
@@ -1328,6 +1339,39 @@ impl RustDramL1 {
     ) -> (Vec<u32>, Vec<Option<MemoryHandle>>) {
         let count = read_locks.map(|count| count.clamp(1, 128));
         self.read_outcomes(py, batch, count).into_iter().unzip()
+    }
+
+    /// Move the grants directly into the public read objects. No Python
+    /// MemoryHandle is created and cloned for every successful position.
+    #[pyo3(signature = (batch, pool, base, read_locks=None))]
+    fn read_lease_arrays(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        pool: &Bound<'_, PyAny>,
+        base: usize,
+        read_locks: Option<usize>,
+    ) -> PyResult<ObjectLeases> {
+        let count = read_locks.map(|count| count.clamp(1, 128));
+        let outcomes = self.read_outcomes(py, batch, count);
+        // A nonempty code array is required only for mixed or failed reads.
+        let codes = if outcomes
+            .iter()
+            .all(|(code, _)| *code == Code::Success as u32)
+        {
+            Vec::new()
+        } else {
+            outcomes.iter().map(|(code, _)| *code).collect()
+        };
+        let leases = outcomes
+            .into_iter()
+            .map(|(_, handle)| {
+                handle
+                    .map(|h| ReadLease::from_handle(py, h, pool.clone().unbind(), base))
+                    .transpose()
+            })
+            .collect::<PyResult<_>>()?;
+        Ok((codes, leases))
     }
 
     /// Consume each grant once, directly in its public result tuple. Build

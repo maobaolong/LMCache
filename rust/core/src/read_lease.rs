@@ -106,6 +106,15 @@ impl ReadLease {
     }
 
     fn __getattr__(&self, py: Python<'_>, name: &Bound<'_, PyString>) -> PyResult<Py<PyAny>> {
+        // A pin or a temporary flag always goes through the private view.
+        // Observers and release checks can read the defaults without
+        // creating that view. Once exposed, always read its live state.
+        if self.view.get().is_none()
+            && (name.is(pyo3::intern!(py, "is_temporary"))
+                || name.is(pyo3::intern!(py, "is_pinned")))
+        {
+            return Ok(false.into_pyobject(py)?.to_owned().into_any().unbind());
+        }
         self.view(py)?.getattr(name).map(Bound::unbind)
     }
 
