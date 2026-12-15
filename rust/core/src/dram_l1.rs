@@ -501,7 +501,10 @@ impl Default for ResidentIndex {
 
 impl ResidentIndex {
     fn locate(&self, key: ObjectKeyRef<'_>) -> (usize, u64) {
-        let hash = self.hash.hash_one(key);
+        Self::location(self.hash.hash_one(key))
+    }
+
+    fn location(hash: u64) -> (usize, u64) {
         // Leave the low bucket bits and high SwissTable tag bits available.
         ((hash >> 32) as usize & (RESIDENT_SHARDS - 1), hash)
     }
@@ -645,8 +648,9 @@ impl ResidentIndex {
         key: ObjectKeyRef<'_>,
         now: Instant,
         force: bool,
+        location: (usize, u64),
     ) -> Result<Option<usize>, Code> {
-        let (index, hash) = self.locate(key);
+        let (index, hash) = location;
         let shard = self.shards[index].get_mut().unwrap();
         let RawEntryMut::Occupied(row) = shard
             .entries
@@ -877,7 +881,10 @@ impl Index {
                 return (Code::Locked, None);
             }
         }
-        let size = match self.resident.remove_unlocked(key, now, force) {
+        let size = match self
+            .resident
+            .remove_unlocked(key, now, force, self.resident.locate(key))
+        {
             Ok(size) => size,
             Err(code) => return (code, None),
         };
@@ -921,10 +928,11 @@ impl RustDramL1 {
         segment: Option<usize>,
         eviction: &str,
     ) -> PyResult<Self> {
+        let mut state = Index::default();
         let eviction = match eviction {
             "python" => None,
-            "rust" => Some(EvictionState::new(false)),
-            "queued" => Some(EvictionState::new(true)),
+            "rust" => Some(EvictionState::new(false, state.resident.hash)),
+            "queued" => Some(EvictionState::new(true, state.resident.hash)),
             _ => return Err(PyValueError::new_err("unknown eviction implementation")),
         };
         if capacity == 0 || !alignment.is_power_of_two() {
@@ -955,7 +963,6 @@ impl RustDramL1 {
             bytes.resize(capacity, 0);
             Some(bytes)
         };
-        let mut state = Index::default();
         state.eviction = Mutex::new(eviction);
         Ok(Self {
             state: RwLock::new(state),
@@ -1716,8 +1723,11 @@ impl RustDramL1 {
             let now = Instant::now();
             let target = ((policy.len() as f64 * ratio) as usize).max(1);
             if staging.is_empty() {
-                return policy.evict_residents(target, report, |key| {
-                    resident.remove_unlocked(key, now, false).ok().flatten()
+                return policy.evict_residents(target, report, |key, hash| {
+                    resident
+                        .remove_unlocked(key, now, false, ResidentIndex::location(hash))
+                        .ok()
+                        .flatten()
                 });
             }
             // An expired or concurrent writer needs full reconciliation.
@@ -1889,8 +1899,9 @@ impl RustDramL1 {
             let mut state = self.state.write().unwrap();
             let mut previous = std::mem::take(&mut *state);
             *state.eviction.get_mut().unwrap() = previous.eviction.get_mut().unwrap().take();
+            let hash = state.resident.hash;
             if let Some(policy) = state.eviction.get_mut().unwrap().as_mut() {
-                policy.reset();
+                policy.reset(hash);
             }
             drop(previous);
         });

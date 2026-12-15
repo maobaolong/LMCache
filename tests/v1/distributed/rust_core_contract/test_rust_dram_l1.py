@@ -211,6 +211,17 @@ def test_publication_retains_unmatched_writer_after_partial_success() -> None:
     assert l1.residents(batch) == [8, 8]
 
 
+def test_native_eviction_uses_current_resident_index_after_reset() -> None:
+    l1 = native.RustDramL1(64, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    for _ in range(3):
+        l1.reset()
+        rows = l1.reserve_write(batch, 8, [False, False], layout=object())
+        l1.finish_write(batch, [handle for _, handle in rows])
+        assert [key.chunk_hash for key, _, _ in l1.evict_lru(0.5)] == [b"b"]
+        assert l1.residents(batch) == [8, None]
+
+
 def test_native_lookup_retains_and_touches_only_the_prefix() -> None:
     l1 = native.RustDramL1(64, alignment=8, external=True, eviction="rust")
     resident = native.ObjectKeyBatch([b"a", b"b", b"d", b"e"], [0], "model")

@@ -12,6 +12,9 @@ pub(super) type PolicyEvent = (&'static str, Vec<(ObjectKeyIdentity, u64)>);
 pub(super) type PolicyRelease = (ObjectKeyIdentity, bool, Option<usize>);
 
 struct RecencyEntry {
+    // The owner index and policy use the same hash seed until the next reset.
+    // A hit still requires a full key comparison in the resident table.
+    hash: u64,
     key: ObjectKeyData,
     version: u64,
     previous: Option<usize>,
@@ -42,11 +45,11 @@ pub(super) struct EvictionState {
 }
 
 impl EvictionState {
-    pub(super) fn new(queued: bool) -> Self {
+    pub(super) fn new(queued: bool, hash: RandomState) -> Self {
         Self {
             generation: Arc::new(()),
             positions: HashTable::new(),
-            hash: RandomState::default(),
+            hash,
             entries: Vec::new(),
             available: Vec::new(),
             first: None,
@@ -85,7 +88,7 @@ impl EvictionState {
         &mut self,
         target: usize,
         report: bool,
-        mut remove: impl FnMut(ObjectKeyRef<'_>) -> Option<usize>,
+        mut remove: impl FnMut(ObjectKeyRef<'_>, u64) -> Option<usize>,
     ) -> Vec<PolicyRelease> {
         debug_assert!(!self.queued);
         let mut victims = Vec::new();
@@ -94,9 +97,10 @@ impl EvictionState {
         while let Some(position) = cursor {
             let entry = self.entries[position].as_ref().unwrap();
             cursor = entry.next;
-            let key = entry.key.as_key();
-            let Some(size) = remove(key) else { continue };
-            let hash = self.hash.hash_one(key);
+            let hash = entry.hash;
+            let Some(size) = remove(entry.key.as_key(), hash) else {
+                continue;
+            };
             self.positions
                 .find_entry(hash, |&(_, index)| index == position)
                 .expect("linked LRU slot has a mapping")
@@ -246,7 +250,8 @@ impl EvictionState {
         }
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(super) fn reset(&mut self, hash: RandomState) {
+        self.hash = hash;
         self.invalidate_positions();
         self.positions.clear();
         self.entries.clear();
@@ -301,7 +306,7 @@ impl EvictionState {
         });
         self.positions
             .insert_unique(hash, (hash, position), |&(stored, _)| stored);
-        self.append(position, key.into_owned(), version);
+        self.append(position, key.into_owned(), hash, version);
     }
 
     fn move_to_end(&mut self, position: usize, version: u64) {
@@ -320,8 +325,9 @@ impl EvictionState {
         self.last = Some(position);
     }
 
-    fn append(&mut self, position: usize, key: ObjectKeyData, version: u64) {
+    fn append(&mut self, position: usize, key: ObjectKeyData, hash: u64, version: u64) {
         self.entries[position] = Some(RecencyEntry {
+            hash,
             key,
             version,
             previous: self.last,
