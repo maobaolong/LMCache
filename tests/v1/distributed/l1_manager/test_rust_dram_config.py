@@ -4,6 +4,7 @@
 # Standard
 from collections.abc import Iterator
 from threading import Event
+import gc
 import json
 import sys
 import time
@@ -569,6 +570,34 @@ def test_batch_results_keep_order_grants_and_independent_lifetimes(
     l1.delete([first])
     assert l1.get_memory_usage()[0] == 4096
     del other
+    assert l1.get_memory_usage()[0] == 0
+
+
+def test_recycled_read_allocations_still_collect_view_cycles(
+    l1: RustDramL1Manager,
+) -> None:
+    key = ObjectKey(b"recycle", "model", 0)
+    l1.reserve_write([key], [False], _LAYOUT)
+    l1.finish_write([key])
+    l1.reserve_read([key])
+    for _ in range(3):
+        lease = l1.unsafe_read([key])[key][1]
+        assert lease is not None and gc.is_tracked(lease)
+        ref = weakref.ref(lease)
+        assert lease.is_valid()
+        lease.invalidate()
+        del lease
+        assert ref() is None
+    for _ in range(2):
+        lease = l1.unsafe_read([key])[key][1]
+        assert lease is not None and gc.is_tracked(lease)
+        ref = weakref.ref(lease)
+        lease.back_reference = lease
+        del lease
+        gc.collect()
+        assert ref() is None
+    l1.finish_read([key])
+    l1.delete([key])
     assert l1.get_memory_usage()[0] == 0
 
 

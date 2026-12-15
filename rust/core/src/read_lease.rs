@@ -9,7 +9,16 @@ use std::sync::OnceLock;
 
 /// Each read owns an independent allocation lease. Only a consumer of tensor
 /// or mutable MemoryObj state needs a Python compatibility view.
-#[pyclass(weakref, module = "lmcache.v1.distributed._rust_core")]
+// Cache only the empty allocation after PyO3 has dropped the entire lease,
+// including the pool, view, native grant and weak references.
+#[cfg_attr(
+    not(Py_GIL_DISABLED),
+    pyclass(weakref, freelist = 2048, module = "lmcache.v1.distributed._rust_core")
+)]
+#[cfg_attr(
+    Py_GIL_DISABLED,
+    pyclass(weakref, module = "lmcache.v1.distributed._rust_core")
+)]
 pub(super) struct ReadLease {
     handle: MemoryHandle,
     pool: Py<PyAny>,
@@ -18,13 +27,32 @@ pub(super) struct ReadLease {
 }
 
 impl ReadLease {
-    pub(super) fn from_handle(handle: MemoryHandle, pool: Py<PyAny>, base: usize) -> Self {
-        Self {
-            handle,
-            pool,
-            base,
-            view: OnceLock::new(),
+    pub(super) fn from_handle(
+        py: Python<'_>,
+        handle: MemoryHandle,
+        pool: Py<PyAny>,
+        base: usize,
+    ) -> PyResult<Py<Self>> {
+        let lease = Py::new(
+            py,
+            Self {
+                handle,
+                pool,
+                base,
+                view: OnceLock::new(),
+            },
+        )?;
+        // PyO3 0.29 removes the instance from cyclic GC on destruction.
+        // A fresh allocation is tracked, but a freelist hit uses PyObject_Init.
+        // SAFETY: this is a fully initialized, GC-capable object owned solely
+        // by this function. The GIL prevents a race before publication.
+        #[cfg(not(Py_GIL_DISABLED))]
+        unsafe {
+            if pyo3::ffi::PyObject_GC_IsTracked(lease.as_ptr()) == 0 {
+                pyo3::ffi::PyObject_GC_Track(lease.as_ptr().cast());
+            }
         }
+        Ok(lease)
     }
 
     fn view<'py>(&self, py: Python<'py>) -> PyResult<&Bound<'py, PyAny>> {
@@ -43,8 +71,13 @@ impl ReadLease {
 #[pymethods]
 impl ReadLease {
     #[new]
-    fn new(handle: &MemoryHandle, pool: Py<PyAny>, base: usize) -> Self {
-        Self::from_handle(handle.clone(), pool, base)
+    fn new(
+        py: Python<'_>,
+        handle: &MemoryHandle,
+        pool: Py<PyAny>,
+        base: usize,
+    ) -> PyResult<Py<Self>> {
+        Self::from_handle(py, handle.clone(), pool, base)
     }
 
     fn get_size(&self) -> usize {

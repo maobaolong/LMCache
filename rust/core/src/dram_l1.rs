@@ -1269,7 +1269,7 @@ impl RustDramL1 {
         let results = PyDict::new(py);
         for (key, (code, handle)) in keys.iter().zip(outcomes) {
             if let Some(handle) = handle {
-                let lease = ReadLease::from_handle(handle, pool.clone().unbind(), base);
+                let lease = ReadLease::from_handle(py, handle, pool.clone().unbind(), base)?;
                 results.set_item(key, (&success, lease))?;
             } else {
                 results.set_item(key, (error(code)?, py.None()))?;
