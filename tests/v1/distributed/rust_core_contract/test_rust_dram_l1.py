@@ -298,3 +298,27 @@ def test_unobserved_eviction_respects_quota_and_locked_rows() -> None:
     assert l1.evict_lru(0.5, report=False) == []
     assert l1.residents(batch) == [8, None, 8]
     assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)] == [b"a"]
+
+
+def test_read_positions_survive_replacement_slicing_and_cross_manager_use() -> None:
+    keys = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    first = native.RustDramL1(128, alignment=8, external=True, eviction="rust")
+    other = native.RustDramL1(128, alignment=8, external=True, eviction="rust")
+
+    def publish(manager, batch, size):
+        writes = manager.reserve_write(
+            batch, size, [False] * len(batch), layout=object()
+        )
+        manager.finish_write(batch, [handle for _, handle in writes])
+
+    publish(first, keys, 2)
+    reads = first.reserve_read(keys)
+    first.finish_read_by_key(keys, 1)
+    assert len(first.evict_lru(1.0)) == 2
+    publish(first, keys[::-1], 3)
+    publish(other, keys[1:], 4)
+    for manager, expected in ((first, [3, 3]), (other, [None, 4])):
+        rows = manager.reserve_read(keys)
+        assert [h.used_size if h else None for _, h in rows] == expected
+        manager.finish_read_by_key(keys, 1)
+    assert [h.used_size for _, h in reads] == [2, 2]

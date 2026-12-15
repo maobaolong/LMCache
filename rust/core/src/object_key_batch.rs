@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyMapping, PySlice, PyString};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 enum ObjectKeyBatchData {
     Grid {
@@ -55,6 +55,8 @@ impl HashRanges {
 #[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
 #[derive(Clone)]
 pub(super) struct ObjectKeyBatch {
+    // Hints are positional. Slices and gathered batches start with no hints.
+    pub(super) slots: Arc<OnceLock<Vec<crate::dram_l1::ReadSlot>>>,
     data: Arc<ObjectKeyBatchData>,
     selection: Option<Arc<Vec<usize>>>,
     start: isize,
@@ -78,6 +80,7 @@ impl ObjectKeyBatch {
             hash_offsets.push(hashes.len());
         }
         Some(Self {
+            slots: Default::default(),
             data: Arc::new(ObjectKeyBatchData::Grid {
                 hashes: HashBytes::Owned(hashes),
                 hash_ranges: HashRanges::Offsets(hash_offsets),
@@ -149,6 +152,7 @@ impl ObjectKeyBatch {
         };
         let step = if len < 2 { 1 } else { self.step * indices.step };
         Ok(Self {
+            slots: Default::default(),
             data: Arc::clone(&self.data),
             selection: self.selection.clone(),
             start,
@@ -189,6 +193,7 @@ impl ObjectKeyBatch {
             })
             .collect::<PyResult<Vec<_>>>()?;
         Ok(Self {
+            slots: Default::default(),
             data: Arc::new(ObjectKeyBatchData::Keys(keys)),
             selection: None,
             start: 0,
@@ -243,6 +248,7 @@ impl ObjectKeyBatch {
         let context =
             ObjectKeyContext::new(model_name, object_group_id, Some(cache_salt), Some(tags))?;
         Ok(Self {
+            slots: Default::default(),
             data: Arc::new(ObjectKeyBatchData::Grid {
                 // A view must keep immutable storage alive across detached reads.
                 // Copy subranges to avoid pinning an entire request, and subclasses
@@ -278,6 +284,7 @@ impl ObjectKeyBatch {
             .map(|pos| self.position(pos))
             .collect();
         Ok(Self {
+            slots: Default::default(),
             data: Arc::clone(&self.data),
             selection: Some(Arc::new(indices)),
             start: 0,
