@@ -917,16 +917,27 @@ class RustDramL1Manager(
         codes, conflicts = self._core.publish_writer_leases(
             self._batch(keys), leases, tag
         )
-        observe = self._listeners or self._event_bus.enabled
+        # Matching every distinct key to a successful writer consumes this
+        # entire tag, even if the caller rebuilt or reordered the input.
+        # Listeners need current keys, while event subscribers also need sizes.
         if (
-            whole
-            and writers is not None
+            writers is not None
+            and len(keys) == len(writers)
             and not conflicts
             and codes.count(_SUCCESS) == len(keys)
-            and not observe
+            and not self._event_bus.enabled
         ):
             del self._staging[tag]
-            return dict.fromkeys(writers, L1Error.SUCCESS)
+            results = dict.fromkeys(writers if whole else keys, L1Error.SUCCESS)
+            if self._listeners:
+                stored_keys = [
+                    key
+                    for key, obj in zip(keys, leases, strict=True)
+                    if obj is not None and not obj.is_temporary
+                ]
+                self._notify("on_l1_keys_write_finished", None, stored_keys)
+            return results
+        observe = self._listeners or self._event_bus.enabled
         results = dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
         stored = {}
         lost = set(conflicts)

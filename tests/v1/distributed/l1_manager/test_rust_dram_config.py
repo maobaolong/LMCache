@@ -778,3 +778,26 @@ def test_hot_reads_revalidate_order_and_never_own_requests(
     anchor = weakref.ref(keys[0])
     del keys
     assert anchor() is None
+
+
+@pytest.mark.parametrize("l1", [3], indirect=True)
+def test_publication_listener_gets_current_keys_and_skips_temporary(
+    l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listener = L1EvictionPolicy(LRUEvictionPolicy())
+    seen: list[ObjectKey] = []
+    monkeypatch.setattr(listener, "on_l1_keys_write_finished", seen.extend)
+    l1.register_listener(listener)
+    keys = [ObjectKey(bytes([n]), "model", 0) for n in range(3)]
+    assert len(l1.reserve_write(keys, [False, True, False], _LAYOUT, "a")) == 3
+    current = [
+        ObjectKey(identity=k.identity, extra_attributes={"new": True})
+        for k in reversed(keys)
+    ]
+    results = l1.finish_write([*current, current[0]], "a")
+    assert list(results) == current and all(
+        v == L1Error.SUCCESS for v in results.values()
+    )
+    assert all(a is b for a, b in zip(results, current, strict=True))
+    assert len(seen) == 2 and seen[0] is current[0] and seen[1] is current[2]
+    assert not l1._staging
