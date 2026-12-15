@@ -305,12 +305,19 @@ impl EvictionState {
     }
 
     fn move_to_end(&mut self, position: usize, version: u64) {
+        let entry = self.entries[position].as_mut().unwrap();
+        entry.version = version;
         if self.last == Some(position) {
-            self.entries[position].as_mut().unwrap().version = version;
-        } else {
-            let entry = self.unlink(position);
-            self.append(position, entry.key, version);
+            return;
         }
+        // Relink in place. A touch never needs to move the owned digest
+        // and matching context out of their slot and back again.
+        let (previous, next) = (entry.previous, entry.next);
+        entry.previous = self.last;
+        entry.next = None;
+        self.detach(previous, next);
+        self.entries[self.last.unwrap()].as_mut().unwrap().next = Some(position);
+        self.last = Some(position);
     }
 
     fn append(&mut self, position: usize, key: ObjectKeyData, version: u64) {
@@ -330,17 +337,21 @@ impl EvictionState {
 
     fn unlink(&mut self, position: usize) -> RecencyEntry {
         let entry = self.entries[position].take().unwrap();
-        if let Some(previous) = entry.previous {
-            self.entries[previous].as_mut().unwrap().next = entry.next;
-        } else {
-            self.first = entry.next;
-        }
-        if let Some(next) = entry.next {
-            self.entries[next].as_mut().unwrap().previous = entry.previous;
-        } else {
-            self.last = entry.previous;
-        }
+        self.detach(entry.previous, entry.next);
         entry
+    }
+
+    fn detach(&mut self, previous: Option<usize>, next: Option<usize>) {
+        if let Some(previous) = previous {
+            self.entries[previous].as_mut().unwrap().next = next;
+        } else {
+            self.first = next;
+        }
+        if let Some(next) = next {
+            self.entries[next].as_mut().unwrap().previous = previous;
+        } else {
+            self.last = previous;
+        }
     }
 
     fn push(&mut self, kind: &'static str, event: Vec<(ObjectKeyIdentity, u64)>) {
