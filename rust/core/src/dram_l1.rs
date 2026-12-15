@@ -1485,6 +1485,25 @@ impl RustDramL1 {
             .map(PackedReads)
     }
 
+    /// Keep the ordered transaction identical to packed_reads. Move the
+    /// validated grants into individual leases after releasing every shard.
+    fn _ordered_views(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        pool: &Bound<'_, PyAny>,
+        base: usize,
+    ) -> PyResult<Option<Vec<Py<ReadLease>>>> {
+        self.read_locked_leases(py, batch, None)
+            .map(|handles| {
+                handles
+                    .into_iter()
+                    .map(|h| ReadLease::from_handle(py, h, pool.clone().unbind(), base))
+                    .collect()
+            })
+            .transpose()
+    }
+
     /// Export ordered leases only when the entire batch is read locked.
     #[pyo3(signature = (batch, deadline=None))]
     fn read_locked_leases(

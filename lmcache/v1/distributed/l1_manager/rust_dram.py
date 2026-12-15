@@ -670,10 +670,7 @@ class RustDramL1Manager(
         pool = self._pool
         if pool is None:
             return None
-        leases = self._core.read_locked_leases(self._batch(keys))
-        if leases is None:
-            return None
-        return [self._read_lease(handle, pool, pool.ptr) for handle in leases]
+        return self._core._ordered_views(self._batch(keys), pool, pool.ptr)
 
     @l1_mgr_synchronized
     def finish_read(

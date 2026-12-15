@@ -874,3 +874,29 @@ def test_batch_with_digest_subclass_does_not_retain_tail_identity(
     assert identity() is None
     assert batch[0].chunk_hash == anchor.chunk_hash
     assert batch[1].chunk_hash == b"second"
+
+
+@pytest.mark.parametrize("l1", [2], indirect=True)
+def test_ordered_views_require_every_lock_and_preserve_duplicates(
+    l1: RustDramL1Manager,
+) -> None:
+    a, b = keys = [ObjectKey(h, "model", 0) for h in (b"a", b"b")]
+    writers = l1.reserve_write(keys, [False, False], _LAYOUT)
+    l1.finish_write(keys)
+    assert l1.read_locked_views([]) == []
+    assert l1.reserve_prefetch_hits([a], 1) == [0]
+    assert l1.read_locked_views(keys) is None
+    assert l1.reserve_prefetch_hits([b], 1) == [0]
+    views = l1.read_locked_views([b, a, b])
+    assert views is not None
+    left, middle, right = views
+    assert left is not right and left.data_ptr == right.data_ptr
+    assert middle.data_ptr != left.data_ptr
+    assert left.pin() and not right.is_pinned and left.unpin()
+    assert l1.finish_read(keys) == dict.fromkeys(keys, L1Error.SUCCESS)
+    assert l1.read_locked_views(keys) is None
+    del writers, views, left, middle
+    l1.delete(keys)
+    assert l1.get_memory_usage()[0] == 4096
+    del right
+    assert l1.get_memory_usage()[0] == 0
