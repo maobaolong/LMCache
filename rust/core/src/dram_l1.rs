@@ -234,6 +234,16 @@ pub(super) struct WriterBatch(Vec<Option<MemoryHandle>>);
 
 #[pymethods]
 impl WriterBatch {
+    #[staticmethod]
+    fn _writer_rows<'py>(
+        keys: &Bound<'py, PyList>,
+        objects: &Bound<'py, PyList>,
+        success: &Bound<'py, PyAny>,
+        ty: &Bound<'py, PyType>,
+    ) -> PyResult<Option<crate::result_rows::WriterRows<'py>>> {
+        crate::result_rows::Rows::writers(keys, objects, success, ty)
+    }
+
     #[new]
     fn new() -> Self {
         Self::default()

@@ -869,13 +869,23 @@ class RustDramL1Manager(
                 for key in keys:
                     self._prune_staging(key, tag)
             if codes.count(_SUCCESS) == len(keys) and not any(flags):
-                results = dict(
-                    zip(keys, zip(repeat(L1Error.SUCCESS), objects), strict=True)
+                rows = self._writer_batch._writer_rows(
+                    keys, objects, L1Error.SUCCESS, ObjectKey
                 )
-                successful = keys
-                self._staging.setdefault(tag, {}).update(
-                    zip(keys, objects, strict=True)
-                )
+                if rows is None:
+                    results = dict(
+                        zip(keys, zip(repeat(L1Error.SUCCESS), objects), strict=True)
+                    )
+                    successful = keys
+                    self._staging.setdefault(tag, {}).update(
+                        zip(keys, objects, strict=True)
+                    )
+                else:
+                    results, staged = rows
+                    successful = keys
+                    writers = self._staging.setdefault(tag, staged)
+                    if writers is not staged:
+                        writers.update(staged)
                 if snapshot is not None:
                     self._pending = (tag, keys.copy(), snapshot, batch)
             else:

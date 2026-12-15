@@ -83,6 +83,8 @@ pub(super) fn matches(requests: &[Request], keys: &Bound<'_, PyList>) -> bool {
     })
 }
 
+pub(super) type WriterRows<'py> = (Bound<'py, PyDict>, Bound<'py, PyDict>);
+
 pub(super) struct Rows<'py, 'a> {
     pub(super) dict: Bound<'py, PyDict>,
     plan: Option<(Insert, &'a [Request])>,
@@ -163,6 +165,36 @@ impl<'py, 'a> Rows<'py, 'a> {
         Ok(Some(rows.dict))
     }
 
+    /// Build both private staging and public rows from deduplicated keys.
+    /// Only reuse a hash within the same iteration and for exact ObjectKeys.
+    pub(super) fn writers(
+        keys: &Bound<'py, PyList>,
+        objects: &Bound<'py, PyList>,
+        success: &Bound<'py, PyAny>,
+        ty: &Bound<'py, pyo3::types::PyType>,
+    ) -> PyResult<Option<WriterRows<'py>>> {
+        let py = keys.py();
+        let Some(api) = insert_api(py) else {
+            return Ok(None);
+        };
+        if keys.len() != objects.len() {
+            return Ok(None);
+        }
+        let results = Self::new(py, None, keys.len())?;
+        let staged = Self::new(py, None, keys.len())?;
+        for pos in 0..keys.len() {
+            let key = keys.get_item(pos)?;
+            if key.get_type_ptr() != ty.as_type_ptr() {
+                return Ok(None);
+            }
+            let lease = objects.get_item(pos)?;
+            let hash = key.hash()?;
+            staged.insert(api.insert, &key, &lease, hash)?;
+            let row = pair(success, lease)?;
+            results.insert(api.insert, &key, &row, hash)?;
+        }
+        Ok(Some((results.dict, staged.dict)))
+    }
     /// A one-shot read has no request plan. On release reuse the hash
     /// already memoized by ObjectKey.__hash__ rather than allocating weak
     /// references for the entire batch. Never inspect a subclass's cache.
