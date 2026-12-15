@@ -192,6 +192,30 @@ impl ObjectKeyBatch {
         Ok(Some(rows.dict))
     }
 
+    // Compare snapshots by identity. Equal values can belong to distinct
+    // requests and identity comparison never invokes user-defined __eq__.
+    #[staticmethod]
+    fn _same_identities(previous: &Bound<'_, PyList>, current: &Bound<'_, PyList>) -> bool {
+        let len = previous.len();
+        if len != current.len() {
+            return false;
+        }
+        #[cfg(not(Py_GIL_DISABLED))]
+        {
+            // SAFETY: Both lists stay alive under the GIL. The indices are
+            // in bounds, and no Python callback can mutate either list here.
+            // Only compare the borrowed pointers, never retain them.
+            (0..len as isize).all(|i| unsafe {
+                pyo3::ffi::PyList_GetItem(previous.as_ptr(), i)
+                    == pyo3::ffi::PyList_GetItem(current.as_ptr(), i)
+            })
+        }
+        #[cfg(Py_GIL_DISABLED)]
+        {
+            previous.iter().zip(current.iter()).all(|(a, b)| a.is(&b))
+        }
+    }
+
     fn _matches_read_keys(&self, keys: &Bound<'_, PyList>) -> bool {
         let Some(requests) = self.requests.get() else {
             return false;

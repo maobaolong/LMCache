@@ -194,6 +194,23 @@ def test_policy_reaps_expired_staging_without_deleting_a_live_read(mode: str) ->
     assert l1.residents(key) == [1]
 
 
+def test_publication_retains_unmatched_writer_after_partial_success() -> None:
+    l1 = native.RustDramL1(64, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    _, leases = l1.reserve_writer_leases(
+        batch, 8, [False, False], "store", False, object(), object(), 0
+    )
+    success = L1Error.SUCCESS.value
+    wrong = L1Error.KEY_IN_WRONG_STATE.value
+    assert l1.publish_writer_leases(batch, [leases[0]] * 2, "store") == (
+        [success, wrong],
+        [],
+    )
+    assert l1.residents(batch) == [8, None]
+    assert l1.publish_writer_leases(batch[1:], leases[1:], "store") == ([success], [])
+    assert l1.residents(batch) == [8, 8]
+
+
 def test_native_lookup_retains_and_touches_only_the_prefix() -> None:
     l1 = native.RustDramL1(64, alignment=8, external=True, eviction="rust")
     resident = native.ObjectKeyBatch([b"a", b"b", b"d", b"e"], [0], "model")

@@ -386,11 +386,7 @@ class RustDramL1Manager(
                 # Keep the anchor alive during comparison so the weakref
                 # callback cannot clear a matching prefix mid-iteration.
                 live = anchor()
-                if (
-                    live is not None
-                    and len(previous) == len(identities)
-                    and all(map(is_, previous, identities))
-                ):
+                if live is not None and batch._same_identities(previous, identities):
                     self._batches.move_to_end(token)
                     return batch
         if identities and self._can_pack(identities):
