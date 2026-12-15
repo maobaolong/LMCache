@@ -3,7 +3,8 @@
 
 # Standard
 from collections.abc import Iterator
-from threading import Event
+from concurrent.futures import ThreadPoolExecutor
+from threading import Condition, Event
 import gc
 import json
 import sys
@@ -1111,3 +1112,78 @@ def test_interleaved_writers_keep_other_grants_on_the_same_tag(
     _, saved = l1.reserve_read([c])[c]
     assert saved is not None and saved.data_ptr == writer.data_ptr
     l1.finish_read([c])
+
+
+def test_read_listener_can_reenter_and_raise(
+    l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = ObjectKey(b"nested", "model", 0)
+    l1.reserve_write([key], [False], _LAYOUT)
+    l1.finish_write([key])
+    listener = L1EvictionPolicy(LRUEvictionPolicy())
+
+    def nested(keys: list[ObjectKey]) -> None:
+        assert l1.unsafe_read(keys)[key][0] == L1Error.SUCCESS
+        raise ValueError("listener failed")
+
+    monkeypatch.setattr(listener, "on_l1_keys_reserved_read", nested)
+    l1.register_listener(listener)
+    with pytest.raises(ValueError, match="listener failed"):
+        l1.reserve_read([key])
+    l1.unregister_listener(listener)
+    assert l1._read_turns.owner is None
+    assert l1.finish_read([key]) == {key: L1Error.SUCCESS}
+
+
+def test_writer_reentry_does_not_wait_for_blocked_reader(
+    l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if l1._owns_lock():
+        pytest.skip("No lock ownership probe")
+    key = ObjectKey(b"pending", "model", 0)
+    listener = L1EvictionPolicy(LRUEvictionPolicy())
+    admitted = Event()
+    turns = type(l1._read_turns)
+    enter = turns.__enter__
+
+    def signal(turn) -> None:
+        enter(turn)
+        admitted.set()
+
+    monkeypatch.setattr(turns, "__enter__", signal)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with l1._lock:
+            reader = pool.submit(l1.reserve_read, [key])
+            assert admitted.wait(timeout=5)
+
+            # The admitted reader is waiting for the writer's RLock.
+            # Fail immediately if the callback tries to join its queue.
+            def unexpected(turn) -> None:
+                pytest.fail("nested read queued behind its own manager lock")
+
+            monkeypatch.setattr(turns, "__enter__", unexpected)
+            monkeypatch.setattr(listener, "on_l1_keys_write_finished", l1.touch_keys)
+            l1.register_listener(listener)
+            l1.reserve_write([key], [False], _LAYOUT)
+            assert l1.finish_write([key]) == {key: L1Error.SUCCESS}
+            l1.unregister_listener(listener)
+        assert reader.result(timeout=5)[key][0] == L1Error.SUCCESS
+    monkeypatch.setattr(turns, "__enter__", enter)
+    assert l1.finish_read([key]) == {key: L1Error.SUCCESS}
+
+
+def test_interrupted_read_leaves_no_waiter(
+    l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    turns = l1._read_turns
+
+    def interrupt(condition) -> None:
+        raise InterruptedError
+
+    with turns:
+        with monkeypatch.context() as patch:
+            patch.setattr(Condition, "wait", interrupt)
+            with pytest.raises(InterruptedError):
+                with turns:
+                    pytest.fail("admitted a second reader")
+        assert not turns._waiting

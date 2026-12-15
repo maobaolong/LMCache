@@ -2,12 +2,12 @@
 """Bridge the distributed storage manager to an opt-in Rust DRAM index."""
 
 # Standard
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Iterable
-from functools import cached_property, lru_cache
+from functools import cached_property, lru_cache, wraps
 from itertools import repeat
 from operator import is_
-from threading import Lock, RLock
+from threading import Condition, Lock, RLock, get_ident
 from typing import TYPE_CHECKING, overload
 import ctypes
 import time
@@ -299,6 +299,62 @@ class RustTransferBatch(HostMemoryBatch):
         return self._objects.values()
 
 
+class _ReadTurns:
+    """Limit lock handoffs between readers without queuing writers here.
+
+    Short calls can run back to back while the next reader wakes. When
+    the time budget runs out, only the first waiter can start a turn.
+    The manager's RLock still protects every operation, including callbacks.
+    """
+
+    def __init__(self) -> None:
+        self._gate = RLock()
+        self._waiting: deque[Condition] = deque()
+        self.owner: int | None = None
+        self._until = 0
+
+    def __enter__(self) -> None:
+        with self._gate:
+            if self.owner is not None or (
+                self._waiting and time.monotonic_ns() >= self._until
+            ):
+                turn = Condition(self._gate)
+                self._waiting.append(turn)
+                try:
+                    while self.owner is not None or self._waiting[0] is not turn:
+                        turn.wait()
+                    # Spend at most 1 ms on bypasses. Shorten the window
+                    # for a deep queue to limit cumulative head-of-line delay.
+                    budget = min(1_000_000, 4_000_000 // len(self._waiting))
+                    self._until = time.monotonic_ns() + budget
+                    self.owner = get_ident()
+                finally:
+                    self._waiting.remove(turn)
+                    if self.owner is None and self._waiting:
+                        self._waiting[0].notify()
+            else:
+                self.owner = get_ident()
+
+    def __exit__(self, *exc: object) -> None:
+        with self._gate:
+            self.owner = None
+            if self._waiting:
+                self._waiting[0].notify()
+
+
+def _queue_read(func):
+    @wraps(func)
+    def wrapper(self: "RustDramL1Manager", *args, **kwargs):
+        # A listener might own the manager lock while an admitted reader
+        # waits for it. Never queue a nested call behind that reader.
+        if self._owns_lock() or self._read_turns.owner == get_ident():
+            return func(self, *args, **kwargs)
+        with self._read_turns:
+            return func(self, *args, **kwargs)
+
+    return wrapper
+
+
 class RustDramL1Manager(
     L1ManagerInterface, L1PrefetchProbe, L1OrderedReadViews, L1PolicyBoundary
 ):
@@ -366,6 +422,9 @@ class RustDramL1Manager(
             MixedMemoryAllocator(size, align_bytes=alignment), self._l1_manager_id
         )
         self._lock = RLock()
+        # Fall back to plain synchronization without an ownership probe.
+        self._owns_lock = getattr(self._lock, "_is_owned", lambda: True)
+        self._read_turns = _ReadTurns()
         self._listeners: list[L1ManagerListener] = []
         self._event_bus = get_event_bus()
         self._staging: dict[str, dict[ObjectKey, _RustLeasedMemoryObj]] = {}
@@ -699,6 +758,7 @@ class RustDramL1Manager(
             batch, snapshot, ObjectKey, _ERRORS, pool, pool.ptr, count, order
         )
 
+    @_queue_read
     @l1_mgr_synchronized
     def reserve_read(
         self, keys: list[ObjectKey], read_locks: int = 1
@@ -710,6 +770,7 @@ class RustDramL1Manager(
             )
         return results
 
+    @_queue_read
     @l1_mgr_synchronized
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
         return self._read_leases(keys, None)
@@ -722,6 +783,7 @@ class RustDramL1Manager(
             return None
         return self._core._ordered_views(self._batch(keys), pool, pool.ptr)
 
+    @_queue_read
     @l1_mgr_synchronized
     def finish_read(
         self, keys: list[ObjectKey], read_locks: int = 1
@@ -1262,6 +1324,7 @@ class RustDramL1Manager(
         self._report_deleted(removed)
         self._notify("on_l1_keys_deleted_by_manager", None, expired)
 
+    @_queue_read
     @l1_mgr_synchronized
     def touch_keys(self, keys: list[ObjectKey]) -> None:
         if self.eviction_implementation != "python":
