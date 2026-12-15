@@ -312,6 +312,7 @@ class _ReadTurns:
         self._waiting: deque[Condition] = deque()
         self.owner: int | None = None
         self._until = 0
+        self.hot = False
 
     def __enter__(self) -> None:
         with self._gate:
@@ -347,9 +348,10 @@ def _queue_read(func):
     def wrapper(self: "RustDramL1Manager", *args, **kwargs):
         # A listener might own the manager lock while an admitted reader
         # waits for it. Never queue a nested call behind that reader.
-        if self._owns_lock() or self._read_turns.owner == get_ident():
+        turns = self._read_turns
+        if not turns.hot or self._owns_lock() or turns.owner == get_ident():
             return func(self, *args, **kwargs)
-        with self._read_turns:
+        with turns:
             return func(self, *args, **kwargs)
 
     return wrapper
@@ -741,11 +743,16 @@ class RustDramL1Manager(
         # order, a dead anchor or an ineligible identity gets a new batch.
         order = None
         if count is not None:
+            # A planned reservation predicts short calls. Cold lookups can
+            # release the GIL for longer, where a second queue only adds
+            # delay. This hint never selects keys or skips the manager lock.
+            planned = batch._has_read_plan()
+            self._read_turns.hot = planned
             if (
                 snapshot
                 and len(snapshot) <= 2048
                 and type(snapshot[0]) is ObjectKey
-                and not batch._has_read_plan()
+                and not planned
             ):
                 with self._batch_lock:
                     cached = self._batches.get(id(snapshot[0].identity))

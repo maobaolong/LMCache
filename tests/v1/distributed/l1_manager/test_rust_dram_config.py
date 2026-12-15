@@ -1120,6 +1120,10 @@ def test_read_listener_can_reenter_and_raise(
     key = ObjectKey(b"nested", "model", 0)
     l1.reserve_write([key], [False], _LAYOUT)
     l1.finish_write([key])
+    for _ in range(3):
+        l1.reserve_read([key])
+        l1.finish_read([key])
+    assert l1._read_turns.hot
     listener = L1EvictionPolicy(LRUEvictionPolicy())
 
     def nested(keys: list[ObjectKey]) -> None:
@@ -1140,6 +1144,7 @@ def test_writer_reentry_does_not_wait_for_blocked_reader(
 ) -> None:
     if l1._owns_lock():
         pytest.skip("No lock ownership probe")
+    l1._read_turns.hot = True
     key = ObjectKey(b"pending", "model", 0)
     listener = L1EvictionPolicy(LRUEvictionPolicy())
     admitted = Event()
