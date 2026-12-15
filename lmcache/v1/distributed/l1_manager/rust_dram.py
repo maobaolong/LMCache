@@ -671,15 +671,18 @@ class RustDramL1Manager(
     def finish_read(
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1Error]:
+        keys = list(keys)
+        batch = self._batch(keys)
         codes, removed = self._core._release_public(
-            self._batch(keys), validate_read_locks(read_locks)
+            batch, validate_read_locks(read_locks)
         )
         all_released = codes.count(_SUCCESS) == len(keys)
-        results = (
-            dict.fromkeys(keys, L1Error.SUCCESS)
-            if all_released
-            else dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
-        )
+        if all_released:
+            results = batch._success_rows(keys, L1Error.SUCCESS)
+            if results is None:
+                results = dict.fromkeys(keys, L1Error.SUCCESS)
+        else:
+            results = dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
         if self._listeners or self._event_bus.enabled:
             successful = (
                 list(results)

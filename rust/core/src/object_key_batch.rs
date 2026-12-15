@@ -7,7 +7,7 @@ use num_bigint::BigInt;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::types::{PyBytes, PyList, PyMapping, PySlice, PyString, PyWeakrefReference};
+use pyo3::types::{PyBytes, PyDict, PyList, PyMapping, PySlice, PyString};
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
@@ -58,7 +58,7 @@ pub(super) struct ObjectKeyBatch {
     // Hints are positional. Slices and gathered batches start with no hints.
     // Only repeated public reservations need the weak order check. A single
     // escaped view or batch must never hold any of the caller's keys alive.
-    pub(super) requests: Arc<OnceLock<Vec<Py<PyWeakrefReference>>>>,
+    pub(super) requests: Arc<OnceLock<Vec<crate::result_rows::Request>>>,
     pub(super) recency: Arc<OnceLock<crate::eviction::TouchSlots>>,
     pub(super) slots: Arc<OnceLock<Vec<crate::dram_l1::ReadSlot>>>,
     data: Arc<ObjectKeyBatchData>,
@@ -172,12 +172,27 @@ impl ObjectKeyBatch {
 
 #[pymethods]
 impl ObjectKeyBatch {
+    fn _success_rows<'py>(
+        &self,
+        keys: &Bound<'py, PyList>,
+        value: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        if self.requests.get().is_none() {
+            return Ok(None);
+        }
+        let rows = crate::result_rows::Rows::new(keys.py(), self.requests.get());
+        for (pos, key) in keys.iter().enumerate() {
+            rows.add(pos, &key, value)?;
+        }
+        Ok(Some(rows.dict))
+    }
+
     fn _matches_read_keys(&self, keys: &Bound<'_, PyList>) -> bool {
         let Some(requests) = self.requests.get() else {
             return false;
         };
         requests.len() == keys.len()
-            && requests.iter().zip(keys.iter()).all(|(saved, key)| {
+            && requests.iter().zip(keys.iter()).all(|((saved, _), key)| {
                 saved
                     .bind(keys.py())
                     .upgrade()

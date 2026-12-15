@@ -7,6 +7,7 @@ mod eviction;
 mod object_key_batch;
 mod object_key_identity;
 mod read_lease;
+mod result_rows;
 mod storage_planner;
 
 use controller_loop::ControllerPoller;

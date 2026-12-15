@@ -1326,13 +1326,13 @@ impl RustDramL1 {
         {
             let refs = keys
                 .iter()
-                .map(|k| PyWeakrefReference::new(&k).map(Bound::unbind))
+                .map(|k| Ok((PyWeakrefReference::new(&k)?.unbind(), k.hash()?)))
                 .collect::<PyResult<Vec<_>>>()?;
             let _ = batch.requests.set(refs);
         }
         let outcomes = self.read_outcomes(py, batch, count);
-        let results = PyDict::new(py);
-        for (key, (code, handle)) in keys.iter().zip(outcomes) {
+        let results = crate::result_rows::Rows::new(py, batch.requests.get());
+        for (pos, (key, (code, handle))) in keys.iter().zip(outcomes).enumerate() {
             if let Some(handle) = handle {
                 let lease = ReadLease::from_handle(py, handle, pool.clone().unbind(), base)?;
                 // Pack both borrowed references in one stable-ABI call.
@@ -1344,12 +1344,12 @@ impl RustDramL1 {
                         pyo3::ffi::PyTuple_Pack(2, success.as_ptr(), lease.as_ptr()),
                     )?
                 };
-                results.set_item(key, row)?;
+                results.add(pos, &key, &row)?;
             } else {
-                results.set_item(key, (error(code)?, py.None()))?;
+                results.dict.set_item(key, (error(code)?, py.None()))?;
             }
         }
-        Ok(results)
+        Ok(results.dict)
     }
 
     #[pyo3(signature = (batch, deadline=None))]
