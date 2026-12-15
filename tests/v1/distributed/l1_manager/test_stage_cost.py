@@ -636,3 +636,29 @@ def test_duplicate_write_replaces_expired_generation(mgr):
         assert m.finish_write([A])[A] is E.KEY_IN_WRONG_STATE
     finally:
         m.close()
+
+
+def test_default_batch_late_mismatch_keeps_other_grants(mgr):
+    batch = mgr.batch_from_keys([A, B])
+    grants = mgr.reserve_write_batch(batch, L, "")
+    first, second = grants.handles
+    assert first is not None and second is not None
+    # The first entry matches. The second belongs to the wrong key.
+    assert mgr._core.finish_write(batch, [first, first], "") == [
+        E.SUCCESS.value,
+        E.KEY_IN_WRONG_STATE.value,
+    ]
+    assert not first.writer_is_active() and second.writer_is_active()
+    assert mgr.get_staging_memory_usage() == 64
+    assert mgr.finish_write_batch(batch, grants, "", True, None) == [
+        E.KEY_NOT_EXIST.value,
+        E.SUCCESS.value,
+    ]
+    assert mgr.get_staging_memory_usage() == 0
+    assert mgr.memcheck()
+
+
+def test_default_batch_preserves_reordered_completion_and_lru(mgr):
+    mgr.reserve_write([A, B], [False, False], L)
+    assert mgr.finish_write([B, A]) == {B: E.SUCCESS, A: E.SUCCESS}
+    assert mgr.evict(2) == [A, B]
