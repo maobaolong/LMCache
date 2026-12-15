@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 // including the pool, view, native grant and weak references.
 #[cfg_attr(
     not(Py_GIL_DISABLED),
-    pyclass(weakref, freelist = 2048, module = "lmcache.v1.distributed._rust_core")
+    pyclass(weakref, freelist = 4096, module = "lmcache.v1.distributed._rust_core")
 )]
 #[cfg_attr(
     Py_GIL_DISABLED,
