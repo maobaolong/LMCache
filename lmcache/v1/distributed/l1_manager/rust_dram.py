@@ -1023,6 +1023,7 @@ class RustDramL1Manager(
         # Compare every key against the private, deduplicated reservation
         # order. Never use the snapshot for a reordered or partial commit.
         pending, self._pending = self._pending, None
+        distinct = None
         leases: list[_RustLeasedMemoryObj | None]
         if (
             pending is not None
@@ -1049,7 +1050,8 @@ class RustDramL1Manager(
             if whole and writers is not None:
                 leases = list(writers.values())
             else:
-                keys = list(dict.fromkeys(keys))
+                distinct = dict.fromkeys(keys, L1Error.SUCCESS)
+                keys = list(distinct)
                 leases = list(map((writers or {}).get, keys))
             codes, conflicts = self._core.publish_writer_leases(
                 self._batch(keys), leases, tag
@@ -1075,6 +1077,24 @@ class RustDramL1Manager(
                 self._notify("on_l1_keys_write_finished", None, stored_keys)
             return results
         observe = self._listeners or self._event_bus.enabled
+        # Concurrent reservations can share a tag but own disjoint keys.
+        # The native publication checked every generation and performed
+        # admission and LRU updates. If every row won, reuse the private
+        # deduplication map and retire just these keys. Other writers stay
+        # live. Mixed outcomes and observable writes take the usual path.
+        if (
+            not observe
+            and distinct is not None
+            and writers is not None
+            and len(keys) < len(writers)
+            and not conflicts
+            and codes.count(_SUCCESS) == len(keys)
+            and type(tag) is str
+            and self._batch_type._same_identities(keys, keys, ObjectKey)
+        ):
+            for key in keys:
+                del writers[key]
+            return distinct
         results = dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
         stored = {}
         lost = set(conflicts)

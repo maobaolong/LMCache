@@ -1089,3 +1089,25 @@ def test_inline_narrowed_read_uses_byte_view(l1: RustDramL1Manager) -> None:
     assert tensor is not None and tensor.dtype == torch.uint8
     assert tensor.tolist() == [97, 98, 99]
     assert l1.finish_read([key])[key] == L1Error.SUCCESS
+
+
+@pytest.mark.parametrize("l1", [3], indirect=True)
+def test_interleaved_writers_keep_other_grants_on_the_same_tag(
+    l1: RustDramL1Manager,
+) -> None:
+    a, b, c = (ObjectKey(name, "model", 0) for name in (b"a", b"b", b"c"))
+    first = l1.reserve_write([a, b], [False, False], _LAYOUT, tag="tag")
+    second = l1.reserve_write([c], [False], _LAYOUT, tag="tag")
+    writer = second[c][1]
+    assert first[a][1] is not None and first[b][1] is not None
+    assert writer is not None
+    alias = ObjectKey(b"a", "model", 0, extra_attributes={"alias": True})
+    result = l1.finish_write([b, alias, a], tag="tag")
+    assert list(result) == [b, a] and list(result)[1] is alias
+    assert list(result.values()) == [L1Error.SUCCESS, L1Error.SUCCESS]
+    assert l1.get_staging_memory_usage() == 8
+    assert l1.finish_write([c], tag="tag") == {c: L1Error.SUCCESS}
+    assert l1.get_staging_memory_usage() == 0
+    _, saved = l1.reserve_read([c])[c]
+    assert saved is not None and saved.data_ptr == writer.data_ptr
+    l1.finish_read([c])
