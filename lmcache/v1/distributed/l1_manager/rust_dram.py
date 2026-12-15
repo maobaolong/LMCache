@@ -398,9 +398,11 @@ class RustDramL1Manager(
         self._recent: tuple[ObjectKeyBatch, ReadOrder] | None = None
         self._lease_layout = LeaseLayout
         self._writer_batch = WriterBatch
-        self._pending: (
-            tuple[str, list[ObjectKey], WriterBatch, ObjectKeyBatch] | None
-        ) = None
+        # Keep independent snapshots for interleaved reservations. Each
+        # key is already held by staging. The token only selects a candidate.
+        self._pending: dict[
+            int, tuple[str, list[ObjectKey], WriterBatch, ObjectKeyBatch]
+        ] = {}
         self._batch_type = ObjectKeyBatch
         self._batch_lock = Lock()
         self._batches: OrderedDict[
@@ -859,7 +861,7 @@ class RustDramL1Manager(
                 continue
             obj = writers.get(key)
             if obj is not None and not obj.handle.writer_is_active():
-                self._pending = None
+                self._pending.clear()
                 self._discard(writers.pop(key))
             if not writers:
                 del self._staging[name]
@@ -912,15 +914,15 @@ class RustDramL1Manager(
         prior = self._staging.get(tag)
         retry = prior is not None and any(key in prior for key in keys)
         if retry:
+            self._pending.clear()
             # Release the adapter's own reference before retrying allocation.
             # Exposed views and quarantined writers still retain their leases.
             self._core.reap_expired_writers(batch, tag)
             self._prune_retries(keys, tag)
         flags = list(temporary.values())
-        self._pending = None
         snapshot = None
         if (
-            prior is None
+            not retry
             and type(tag) is str
             and len(keys) <= 2048
             and type(keys[0]) is ObjectKey
@@ -969,7 +971,9 @@ class RustDramL1Manager(
                     if writers is not staged:
                         writers.update(staged)
                 if snapshot is not None:
-                    self._pending = (tag, keys.copy(), snapshot, batch)
+                    if len(self._pending) >= 16:
+                        self._pending.pop(next(iter(self._pending)))
+                    self._pending[id(keys[0])] = (tag, keys.copy(), snapshot, batch)
             else:
                 for key, code, obj, flag in zip(
                     keys, codes, objects, flags, strict=True
@@ -1088,7 +1092,7 @@ class RustDramL1Manager(
         self, key: ObjectKey, tag: str, admitted: bool
     ) -> _RustLeasedMemoryObj:
         writers = self._staging[tag]
-        self._pending = None
+        self._pending.clear()
         obj = writers.pop(key)
         if not writers:
             del self._staging[tag]
@@ -1114,7 +1118,11 @@ class RustDramL1Manager(
             return dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
         # Compare every key against the private, deduplicated reservation
         # order. Never use the snapshot for a reordered or partial commit.
-        pending, self._pending = self._pending, None
+        pending = (
+            self._pending.pop(id(keys[0]), None)
+            if type(keys) is list and keys
+            else None
+        )
         distinct = None
         leases: list[_RustLeasedMemoryObj | None]
         if (
@@ -1122,14 +1130,19 @@ class RustDramL1Manager(
             and type(tag) is str
             and tag == pending[0]
             and writers is not None
-            and len(writers) == len(keys)
-            and type(keys) is list
+            and len(writers) >= len(keys)
             and self._batch_type._same_identities(keys, pending[1], ObjectKey)
         ):
-            whole = True
-            leases = list(writers.values()) if self._listeners else []
+            keys = pending[1]
+            whole = len(writers) == len(keys)
+            if not whole:
+                distinct = dict.fromkeys(keys, L1Error.SUCCESS)
+            leases = list(writers.values()) if whole and self._listeners else []
             codes, conflicts = self._core._publish_batch(pending[3], pending[2], tag)
         else:
+            # A partial, reordered or rebuilt request can consume rows
+            # from several snapshots. Retire them before publishing.
+            self._pending.clear()
             whole = (
                 writers is not None
                 and len(keys) == len(writers)
@@ -1405,7 +1418,7 @@ class RustDramL1Manager(
             with self._batch_lock:
                 self._batches.clear()
                 self._pool = None
-            self._pending = None
+            self._pending.clear()
             self._recent = None
             self._staging.clear()
             self._quarantine.clear()

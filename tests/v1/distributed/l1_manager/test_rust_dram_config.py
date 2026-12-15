@@ -1114,6 +1114,23 @@ def test_interleaved_writers_keep_other_grants_on_the_same_tag(
     l1.finish_read([c])
 
 
+@pytest.mark.parametrize("l1", [4], indirect=True)
+def test_concurrent_batches_retire_only_their_own_snapshot(
+    l1: RustDramL1Manager,
+) -> None:
+    a, b, c, d = [ObjectKey(bytes([n]), "m", 0) for n in range(4)]
+    for keys in ([a, b], [c, d]):
+        l1.reserve_write(keys, [False, False], _LAYOUT)
+    assert len(l1._pending) == 2
+    assert l1.finish_write([c, d]) == dict.fromkeys([c, d], L1Error.SUCCESS)
+    assert list(l1._pending) == [id(a)]
+    assert l1.finish_write_and_delete([b]) == {b: L1Error.SUCCESS}
+    assert not l1._pending
+    assert l1.finish_write([a]) == {a: L1Error.SUCCESS}
+    assert l1.get_staging_memory_usage() == 0
+    assert l1.get_memory_usage()[0] == 3 * 4096
+
+
 def test_read_listener_can_reenter_and_raise(
     l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
 ) -> None:
