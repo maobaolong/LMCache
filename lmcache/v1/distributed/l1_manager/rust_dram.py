@@ -678,7 +678,7 @@ class RustDramL1Manager(
         )
         all_released = codes.count(_SUCCESS) == len(keys)
         if all_released:
-            results = batch._success_rows(keys, L1Error.SUCCESS)
+            results = batch._success_rows(keys, L1Error.SUCCESS, ObjectKey)
             if results is None:
                 results = dict.fromkeys(keys, L1Error.SUCCESS)
         else:

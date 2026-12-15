@@ -111,6 +111,54 @@ impl<'py, 'a> Rows<'py, 'a> {
         })
     }
 
+    /// A one-shot read has no request plan. On release reuse the hash
+    /// already memoized by ObjectKey.__hash__ rather than allocating weak
+    /// references for the entire batch. Never inspect a subclass's cache.
+    pub(super) fn success(
+        keys: &Bound<'py, PyList>,
+        value: &Bound<'py, PyAny>,
+        key_type: &Bound<'py, pyo3::types::PyType>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let py = keys.py();
+        let Some(api) = insert_api(py) else {
+            return Ok(None);
+        };
+        let rows = Self::new(py, None, keys.len())?;
+        let attr = pyo3::intern!(py, "_hash_value");
+        for key in keys.iter() {
+            if key.get_type().is(key_type) {
+                let cached = key.getattr(attr)?;
+                if !cached.is_none() {
+                    let hash = cached.extract::<isize>()?;
+                    if hash != -1 {
+                        rows.insert(api.insert, &key, value, hash)?;
+                        continue;
+                    }
+                }
+            }
+            rows.dict.set_item(key, value)?;
+        }
+        Ok(Some(rows.dict))
+    }
+
+    fn insert(
+        &self,
+        insert: Insert,
+        key: &Bound<'py, PyAny>,
+        row: &Bound<'py, PyAny>,
+        hash: isize,
+    ) -> PyResult<()> {
+        // SAFETY: this hash came from the same live frozen key. All three
+        // inputs are strong references held across the call. CPython still
+        // checks equality and resolves collisions normally.
+        let rc = unsafe { insert(self.dict.as_ptr(), key.as_ptr(), row.as_ptr(), hash) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(PyErr::fetch(key.py()))
+        }
+    }
+
     pub(super) fn add(
         &self,
         pos: usize,
@@ -131,16 +179,7 @@ impl<'py, 'a> Rows<'py, 'a> {
                     .upgrade()
                     .is_some_and(|current| current.is(key));
                 if same {
-                    // SAFETY: the hash came from this exact live frozen object.
-                    // All three inputs are strong references held across the call.
-                    // CPython still checks equality and handles collisions normally.
-                    let rc =
-                        unsafe { insert(self.dict.as_ptr(), key.as_ptr(), row.as_ptr(), *hash) };
-                    return if rc == 0 {
-                        Ok(())
-                    } else {
-                        Err(PyErr::fetch(key.py()))
-                    };
+                    return self.insert(insert, key, row, *hash);
                 }
             }
         }

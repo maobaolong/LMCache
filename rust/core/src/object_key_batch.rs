@@ -172,13 +172,18 @@ impl ObjectKeyBatch {
 
 #[pymethods]
 impl ObjectKeyBatch {
+    #[pyo3(signature = (keys, value, key_type=None))]
     fn _success_rows<'py>(
         &self,
         keys: &Bound<'py, PyList>,
         value: &Bound<'py, PyAny>,
+        key_type: Option<&Bound<'py, pyo3::types::PyType>>,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
         if self.requests.get().is_none() {
-            return Ok(None);
+            return match key_type {
+                Some(ty) => crate::result_rows::Rows::success(keys, value, ty),
+                None => Ok(None),
+            };
         }
         let rows = crate::result_rows::Rows::new(keys.py(), self.requests.get(), keys.len())?;
         for (pos, key) in keys.iter().enumerate() {
