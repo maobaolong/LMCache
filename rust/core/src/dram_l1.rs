@@ -526,6 +526,46 @@ impl ResidentIndex {
             .is_some()
     }
 
+    /// Validate the complete batch before consuming any lock. If an entry
+    /// expires during validation, the normal per-row deadline checks decide.
+    /// The registry stays exclusive through both passes. No Python objects
+    /// are dropped and duplicate rows see the preceding release.
+    fn release_planned(&mut self, slots: &[ReadSlot], count: usize) -> Option<Vec<u8>> {
+        let mut earliest = None;
+        for slot in slots {
+            let shard = self.shards[slot.shard].get_mut().unwrap();
+            if !shard.prefetched.is_empty() {
+                return None;
+            }
+            let (_, entry) = shard.entries.get_index(slot.row)?;
+            if entry.serial != slot.serial || entry.temporary {
+                return None;
+            }
+            earliest = Some(earliest.map_or(entry.deadline, |d: Instant| d.min(entry.deadline)));
+        }
+        if Instant::now() >= earliest? {
+            return None;
+        }
+        Some(
+            slots
+                .iter()
+                .map(|slot| {
+                    let (_, entry) = self.shards[slot.shard]
+                        .get_mut()
+                        .unwrap()
+                        .entries
+                        .get_index_mut(slot.row)
+                        .unwrap();
+                    if entry.readers == 0 {
+                        return Code::WrongState as u8;
+                    }
+                    entry.readers = entry.readers.saturating_sub(count);
+                    Code::Success as u8
+                })
+                .collect(),
+        )
+    }
+
     fn slot_mut(&mut self, slot: &ReadSlot) -> Option<&mut Resident> {
         let entries = &mut self.shards[slot.shard].get_mut().unwrap().entries;
         let (_, entry) = entries.get_index_mut(slot.row)?;
@@ -1420,33 +1460,21 @@ impl RustDramL1 {
             ));
         }
         let count = read_locks.clamp(1, 128);
+        if let Some(slots) = batch.slots.get() {
+            let codes = self
+                .state
+                .try_write()
+                .ok()
+                .and_then(|mut state| state.resident.release_planned(slots, count));
+            if let Some(codes) = codes {
+                return Ok((PyBytes::new(py, &codes), Vec::new()));
+            }
+        }
         let (codes, removed) = py.detach(|| {
             let mut state = self.state.write().unwrap();
             let mut codes = Vec::with_capacity(batch.len());
             let mut removed = Vec::new();
-            let slots = batch.slots.get();
             for (pos, key) in batch.keys().enumerate() {
-                if let Some(slot) = slots.map(|s| &s[pos]) {
-                    // Keep the full release path for prefetched and temporary
-                    // entries, including removal and observer notifications.
-                    if state.resident.shards[slot.shard]
-                        .get_mut()
-                        .unwrap()
-                        .prefetched
-                        .is_empty()
-                    {
-                        if let Some(entry) = state.resident.slot_mut(slot) {
-                            let code = if entry.is_locked(Instant::now()) {
-                                entry.readers = entry.readers.saturating_sub(count);
-                                Code::Success
-                            } else {
-                                Code::WrongState
-                            };
-                            codes.push(code as u8);
-                            continue;
-                        }
-                    }
-                }
                 let (shard, hash) = state.resident.locate(key);
                 let (code, size) = state.resident.shards[shard]
                     .get_mut()

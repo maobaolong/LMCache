@@ -335,3 +335,21 @@ def test_cached_touches_do_not_promote_a_reused_slot() -> None:
         l1.touch_policy_keys(touched)
         victims = [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)]
         assert victims == ([b"b", b"a", b"c"] if keys is batch else [b"z", b"y", b"x"])
+
+
+def test_planned_release_handles_overlapping_expiration_and_duplicates() -> None:
+    l1 = native.RustDramL1(128, alignment=8, external=True, read_ttl_ms=100)
+    keys = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    writes = l1.reserve_write(keys, 1, [False] * 2, layout=object())
+    l1.finish_write(keys, [h for _, h in writes])
+    ok = L1Error.SUCCESS.value
+    expired = L1Error.KEY_IN_WRONG_STATE.value
+    l1.reserve_read(keys)
+    time.sleep(0.12)
+    l1.reserve_read(keys[:1])
+    codes, deleted = l1._release_public(keys, 1)
+    assert list(codes) == [ok, expired] and not deleted
+    duplicates = keys.select([0, 0, 1])
+    l1.reserve_read(duplicates)
+    codes, deleted = l1._release_public(duplicates, 2)
+    assert list(codes) == [ok, expired, ok] and not deleted
