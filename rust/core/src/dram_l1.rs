@@ -151,9 +151,35 @@ struct Block {
     used_size: AtomicUsize,
 }
 
+impl Block {
+    /// Retire at most one contiguous run at a time. A retained lease
+    /// prevents extraction, leaving its allocation completely untouched.
+    /// Only the final owner can transfer a physical extent into this run.
+    fn retire(block: Arc<Self>, pending: &mut Option<Self>, segment: usize) {
+        let Some(mut block) = Arc::into_inner(block) else {
+            return;
+        };
+        if let Some(run) = pending {
+            if Arc::ptr_eq(&run.arena, &block.arena)
+                && run.offset / segment == block.offset / segment
+                && (run.offset + run.extent == block.offset
+                    || block.offset + block.extent == run.offset)
+            {
+                run.offset = run.offset.min(block.offset);
+                run.extent += std::mem::take(&mut block.extent);
+                return;
+            }
+        }
+        // Dropping the previous run returns its extent under one arena lock.
+        *pending = Some(block);
+    }
+}
+
 impl Drop for Block {
     fn drop(&mut self) {
-        self.arena.lock().unwrap().release(self.offset, self.extent);
+        if self.extent != 0 {
+            self.arena.lock().unwrap().release(self.offset, self.extent);
+        }
     }
 }
 
@@ -694,7 +720,7 @@ impl ResidentIndex {
         now: Instant,
         force: bool,
         location: (usize, u64),
-    ) -> Result<Option<usize>, Code> {
+    ) -> Result<Option<Arc<Block>>, Code> {
         let (index, hash) = location;
         let shard = self.shards[index].get_mut().unwrap();
         let RawEntryMut::Occupied(row) = shard
@@ -707,11 +733,11 @@ impl ResidentIndex {
         if !force && row.get().is_locked(now) {
             return Err(Code::Locked);
         }
-        let size = row.swap_remove().block.used_size.load(Ordering::Relaxed);
+        let block = row.swap_remove().block;
         if !shard.prefetched.is_empty() {
             shard.prefetched.remove(&key);
         }
-        Ok(Some(size))
+        Ok(Some(block))
     }
 
     fn remove(&mut self, key: &ObjectKeyRef<'_>) {
@@ -961,7 +987,7 @@ impl Index {
             .resident
             .remove_unlocked(key, now, force, self.resident.locate(key))
         {
-            Ok(size) => size,
+            Ok(block) => block.map(|b| b.used_size.load(Ordering::Relaxed)),
             Err(code) => return (code, None),
         };
         if removed || size.is_some() {
@@ -1875,11 +1901,15 @@ impl RustDramL1 {
             let now = Instant::now();
             let target = ((policy.len() as f64 * ratio) as usize).max(1);
             if staging.is_empty() {
+                let segment = self.arena.lock().unwrap().segment;
+                let mut pending = None;
                 return policy.evict_residents(target, report, |key, hash| {
-                    resident
+                    let block = resident
                         .remove_unlocked(key, now, false, ResidentIndex::location(hash))
-                        .ok()
-                        .flatten()
+                        .ok()??;
+                    let size = block.used_size.load(Ordering::Relaxed);
+                    Block::retire(block, &mut pending, segment);
+                    Some(size)
                 });
             }
             // An expired or concurrent writer needs full reconciliation.
@@ -2238,6 +2268,40 @@ fn owned_handles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retirement_keeps_escaped_blocks_and_segment_boundaries() {
+        for reverse in [false, true] {
+            let arena = Arc::new(Mutex::new(Arena {
+                bytes: None,
+                capacity: 64,
+                segment: 32,
+                free: BTreeMap::from([(0, 32), (32, 32)]),
+                used: 0,
+            }));
+            let mut slots = Arena::allocate_batch(&arena, 8, 5, 8, None).unwrap();
+            let escaped = slots[1].clone();
+            if reverse {
+                slots.reverse();
+            }
+            let mut pending = None;
+            for slot in slots {
+                Block::retire(slot, &mut pending, 32);
+            }
+            drop(pending);
+            assert_eq!(arena.lock().unwrap().used, 8);
+            assert_eq!(
+                arena.lock().unwrap().free,
+                BTreeMap::from([(0, 8), (16, 16), (32, 32)])
+            );
+            drop(escaped);
+            assert_eq!(arena.lock().unwrap().used, 0);
+            assert_eq!(
+                arena.lock().unwrap().free,
+                BTreeMap::from([(0, 32), (32, 32)])
+            );
+        }
+    }
 
     #[test]
     fn allocation_and_coalescing_respect_registration_boundaries() {
