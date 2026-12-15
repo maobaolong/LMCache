@@ -310,6 +310,7 @@ class _ReadTurns:
     def __init__(self) -> None:
         self._gate = RLock()
         self._waiting: deque[Condition] = deque()
+        self._spare: Condition | None = None
         self.owner: int | None = None
         self._until = 0
         self.hot = False
@@ -319,7 +320,9 @@ class _ReadTurns:
             if self.owner is not None or (
                 self._waiting and time.monotonic_ns() >= self._until
             ):
-                turn = Condition(self._gate)
+                # The last successful waiter has left its condition empty.
+                # Reuse one under the gate without retaining worker threads.
+                turn, self._spare = self._spare or Condition(self._gate), None
                 self._waiting.append(turn)
                 try:
                     while self.owner is not None or self._waiting[0] is not turn:
@@ -329,6 +332,7 @@ class _ReadTurns:
                     budget = min(500_000, 4_000_000 // len(self._waiting))
                     self._until = time.monotonic_ns() + budget
                     self.owner = get_ident()
+                    self._spare = turn
                 finally:
                     self._waiting.remove(turn)
                     if self.owner is None and self._waiting:
