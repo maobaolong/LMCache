@@ -12,7 +12,7 @@ use indexmap::{
 };
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList, PyType, PyWeakrefReference};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1292,11 +1292,13 @@ impl RustDramL1 {
 
     /// Consume each grant once, directly in its public result tuple. Build
     /// Python objects only after read_outcomes has released the index lock.
-    #[pyo3(signature = (batch, keys, errors, pool, base, read_locks=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (batch, keys, key_type, errors, pool, base, read_locks=None))]
     fn read_results<'py>(
         &self,
         batch: &ObjectKeyBatch,
         keys: &Bound<'py, PyList>,
+        key_type: &Bound<'py, PyType>,
         errors: &Bound<'py, PyDict>,
         pool: &Bound<'py, PyAny>,
         base: usize,
@@ -1315,6 +1317,19 @@ impl RustDramL1 {
         };
         let success = error(Code::Success as u32)?;
         let count = read_locks.map(|count| count.clamp(1, 128));
+        // Only exact, frozen ObjectKey instances can take the shortcut.
+        // Subclasses may compute their identity dynamically.
+        if count.is_some()
+            && batch.slots.get().is_some()
+            && batch.requests.get().is_none()
+            && keys.iter().all(|key| key.get_type().is(key_type))
+        {
+            let refs = keys
+                .iter()
+                .map(|k| PyWeakrefReference::new(&k).map(Bound::unbind))
+                .collect::<PyResult<Vec<_>>>()?;
+            let _ = batch.requests.set(refs);
+        }
         let outcomes = self.read_outcomes(py, batch, count);
         let results = PyDict::new(py);
         for (key, (code, handle)) in keys.iter().zip(outcomes) {

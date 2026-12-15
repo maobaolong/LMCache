@@ -7,7 +7,7 @@ use num_bigint::BigInt;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::types::{PyBytes, PyMapping, PySlice, PyString};
+use pyo3::types::{PyBytes, PyList, PyMapping, PySlice, PyString, PyWeakrefReference};
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
@@ -56,6 +56,9 @@ impl HashRanges {
 #[derive(Clone)]
 pub(super) struct ObjectKeyBatch {
     // Hints are positional. Slices and gathered batches start with no hints.
+    // Only repeated public reservations need the weak order check. A single
+    // escaped view or batch must never hold any of the caller's keys alive.
+    pub(super) requests: Arc<OnceLock<Vec<Py<PyWeakrefReference>>>>,
     pub(super) recency: Arc<OnceLock<crate::eviction::TouchSlots>>,
     pub(super) slots: Arc<OnceLock<Vec<crate::dram_l1::ReadSlot>>>,
     data: Arc<ObjectKeyBatchData>,
@@ -81,6 +84,7 @@ impl ObjectKeyBatch {
             hash_offsets.push(hashes.len());
         }
         Some(Self {
+            requests: Default::default(),
             recency: Default::default(),
             slots: Default::default(),
             data: Arc::new(ObjectKeyBatchData::Grid {
@@ -154,6 +158,7 @@ impl ObjectKeyBatch {
         };
         let step = if len < 2 { 1 } else { self.step * indices.step };
         Ok(Self {
+            requests: Default::default(),
             recency: Default::default(),
             slots: Default::default(),
             data: Arc::clone(&self.data),
@@ -167,6 +172,19 @@ impl ObjectKeyBatch {
 
 #[pymethods]
 impl ObjectKeyBatch {
+    fn _matches_read_keys(&self, keys: &Bound<'_, PyList>) -> bool {
+        let Some(requests) = self.requests.get() else {
+            return false;
+        };
+        requests.len() == keys.len()
+            && requests.iter().zip(keys.iter()).all(|(saved, key)| {
+                saved
+                    .bind(keys.py())
+                    .upgrade()
+                    .is_some_and(|current| current.is(&key))
+            })
+    }
+
     /// Snapshot heterogeneous Python ObjectKeyIdentity values in input order.
     #[staticmethod]
     fn from_identities(identities: Vec<Bound<'_, PyAny>>) -> PyResult<Self> {
@@ -196,6 +214,7 @@ impl ObjectKeyBatch {
             })
             .collect::<PyResult<Vec<_>>>()?;
         Ok(Self {
+            requests: Default::default(),
             recency: Default::default(),
             slots: Default::default(),
             data: Arc::new(ObjectKeyBatchData::Keys(keys)),
@@ -252,6 +271,7 @@ impl ObjectKeyBatch {
         let context =
             ObjectKeyContext::new(model_name, object_group_id, Some(cache_salt), Some(tags))?;
         Ok(Self {
+            requests: Default::default(),
             recency: Default::default(),
             slots: Default::default(),
             data: Arc::new(ObjectKeyBatchData::Grid {
@@ -289,6 +309,7 @@ impl ObjectKeyBatch {
             .map(|pos| self.position(pos))
             .collect();
         Ok(Self {
+            requests: Default::default(),
             recency: Default::default(),
             slots: Default::default(),
             data: Arc::clone(&self.data),

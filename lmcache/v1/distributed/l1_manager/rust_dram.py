@@ -365,6 +365,13 @@ class RustDramL1Manager(
         return self._batch(keys)
 
     def _batch(self, keys: Iterable[ObjectKey]) -> "ObjectKeyBatch":
+        if type(keys) is list and keys and type(keys[0]) is ObjectKey:
+            token = id(keys[0].identity)
+            with self._batch_lock:
+                plan = self._batches.get(token)
+                if plan is not None and plan[2]._matches_read_keys(keys):
+                    self._batches.move_to_end(token)
+                    return plan[2]
         identities = [key.identity for key in keys]
         # Cache immutable encoding only. Never retain request attributes,
         # live grants or lookup results. A caller can reorder its list.
@@ -630,7 +637,9 @@ class RustDramL1Manager(
         pool = self._pool
         if pool is None:
             return dict.fromkeys(snapshot, (L1Error.KEY_NOT_EXIST, None))
-        return self._core.read_results(batch, snapshot, _ERRORS, pool, pool.ptr, count)
+        return self._core.read_results(
+            batch, snapshot, ObjectKey, _ERRORS, pool, pool.ptr, count
+        )
 
     @l1_mgr_synchronized
     def reserve_read(

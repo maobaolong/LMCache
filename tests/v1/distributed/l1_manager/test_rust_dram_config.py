@@ -756,3 +756,23 @@ def test_writer_leases_defer_views_and_keep_cycles_collectible(
     del writer
     gc.collect()
     assert ref() is None and l1.get_memory_usage()[0] == 0
+
+
+@pytest.mark.parametrize("l1", [2], indirect=True)
+def test_hot_reads_revalidate_order_and_never_own_requests(
+    l1: RustDramL1Manager,
+) -> None:
+    keys = [ObjectKey(h, "model", 0) for h in (b"one", b"two")]
+    l1.reserve_write(keys, [False] * 2, _LAYOUT)
+    l1.finish_write(keys)
+    for _ in range(3):
+        l1.reserve_read(keys)
+        l1.finish_read(keys)
+    old = weakref.ref(keys[1])
+    keys[1] = ObjectKey(b"missing", "model", 0)
+    assert old() is None
+    assert l1.reserve_read(keys)[keys[1]] == (L1Error.KEY_NOT_EXIST, None)
+    l1.finish_read(keys)
+    anchor = weakref.ref(keys[0])
+    del keys
+    assert anchor() is None
