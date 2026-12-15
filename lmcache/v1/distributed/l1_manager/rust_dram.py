@@ -662,7 +662,7 @@ class RustDramL1Manager(
     def finish_read(
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1Error]:
-        codes, removed = self._core.finish_read_arrays(
+        codes, removed = self._core._release_public(
             self._batch(keys), validate_read_locks(read_locks)
         )
         all_released = codes.count(_SUCCESS) == len(keys)

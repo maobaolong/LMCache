@@ -33,6 +33,7 @@ enum Code {
 }
 
 type Outcome = (u32, Option<MemoryHandle>);
+type PublicReleases<'py> = (Bound<'py, PyBytes>, Vec<(usize, usize)>);
 type ReleasedReads = (Vec<u32>, Vec<(usize, usize)>);
 
 fn outcome(code: Code) -> Outcome {
@@ -616,6 +617,49 @@ impl ResidentIndex {
 }
 
 impl ResidentShard {
+    fn release(
+        &mut self,
+        key: ObjectKeyRef<'_>,
+        hash: u64,
+        count: usize,
+        deadline: Option<Instant>,
+    ) -> (u32, Option<usize>) {
+        let shard = self;
+        let now = Instant::now();
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            return (Code::WrongState as u32, None);
+        }
+        let RawEntryMut::Occupied(mut row) = shard
+            .entries
+            .raw_entry_mut_v1()
+            .from_key_hashed_nocheck(hash, &key)
+        else {
+            return (Code::Missing as u32, None);
+        };
+        let entry = row.get_mut();
+        if !entry.is_locked(now) {
+            return (Code::WrongState as u32, None);
+        }
+        entry.readers = entry.readers.saturating_sub(count);
+        let unlocked = entry.readers == 0;
+        let removed =
+            (unlocked && entry.temporary).then(|| entry.block.used_size.load(Ordering::Relaxed));
+        if removed.is_some() {
+            row.swap_remove();
+        }
+        if unlocked && !shard.prefetched.is_empty() {
+            if let hashbrown::hash_map::RawEntryMut::Occupied(slot) = shard
+                .prefetched
+                .raw_entry_mut()
+                .from_key_hashed_nocheck(hash, &key)
+            {
+                slot.remove();
+            }
+        }
+
+        (Code::Success as u32, removed)
+    }
+
     fn track_prefetched(&mut self, key: ObjectKeyRef<'_>, now: Instant) {
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.prefetched = entry.is_locked(now);
@@ -1287,6 +1331,64 @@ impl RustDramL1 {
         self.release_reads(py, batch, read_locks, None)
     }
 
+    /// Public ObjectKey calls already serialize on the manager. Borrow the
+    /// shards once per transaction. Deadline-sensitive packed requests keep
+    /// the concurrent, per-shard path below. Both use the same release logic.
+    fn _release_public<'py>(
+        &self,
+        py: Python<'py>,
+        batch: &ObjectKeyBatch,
+        read_locks: usize,
+    ) -> PyResult<PublicReleases<'py>> {
+        if !self.external {
+            return Err(PyRuntimeError::new_err(
+                "aggregate locks require an external arena",
+            ));
+        }
+        let count = read_locks.clamp(1, 128);
+        let (codes, removed) = py.detach(|| {
+            let mut state = self.state.write().unwrap();
+            let mut codes = Vec::with_capacity(batch.len());
+            let mut removed = Vec::new();
+            let slots = batch.slots.get();
+            for (pos, key) in batch.keys().enumerate() {
+                if let Some(slot) = slots.map(|s| &s[pos]) {
+                    // Keep the full release path for prefetched and temporary
+                    // entries, including removal and observer notifications.
+                    if state.resident.shards[slot.shard]
+                        .get_mut()
+                        .unwrap()
+                        .prefetched
+                        .is_empty()
+                    {
+                        if let Some(entry) = state.resident.slot_mut(slot) {
+                            let code = if entry.is_locked(Instant::now()) {
+                                entry.readers = entry.readers.saturating_sub(count);
+                                Code::Success
+                            } else {
+                                Code::WrongState
+                            };
+                            codes.push(code as u8);
+                            continue;
+                        }
+                    }
+                }
+                let (shard, hash) = state.resident.locate(key);
+                let (code, size) = state.resident.shards[shard]
+                    .get_mut()
+                    .unwrap()
+                    .release(key, hash, count, None);
+                if let Some(size) = size {
+                    removed.push((pos, size));
+                    state.forget_absent_key(key);
+                }
+                codes.push(code as u8);
+            }
+            (codes, removed)
+        });
+        Ok((PyBytes::new(py, &codes), removed))
+    }
+
     /// Return dense status codes and the positions and sizes of deleted objects.
     #[pyo3(signature = (batch, read_locks, deadline=None))]
     fn finish_read_arrays(
@@ -1640,44 +1742,14 @@ impl RustDramL1 {
                 .map(|key| {
                     let (shard, hash) = resident.locate(key);
                     let mut shard = resident.shards[shard].write().unwrap();
-                    let now = Instant::now();
-                    if deadline.is_some_and(|deadline| now >= deadline) {
-                        return (Code::WrongState as u32, None);
-                    }
-                    let RawEntryMut::Occupied(mut row) = shard
-                        .entries
-                        .raw_entry_mut_v1()
-                        .from_key_hashed_nocheck(hash, &key)
-                    else {
-                        return (Code::Missing as u32, None);
-                    };
-                    let entry = row.get_mut();
-                    if !entry.is_locked(now) {
-                        return (Code::WrongState as u32, None);
-                    }
-                    entry.readers = entry.readers.saturating_sub(count);
-                    let unlocked = entry.readers == 0;
-                    let removed = (unlocked && entry.temporary)
-                        .then(|| entry.block.used_size.load(Ordering::Relaxed));
-                    if removed.is_some() {
-                        row.swap_remove();
-                    }
-                    if unlocked && !shard.prefetched.is_empty() {
-                        if let hashbrown::hash_map::RawEntryMut::Occupied(slot) = shard
-                            .prefetched
-                            .raw_entry_mut()
-                            .from_key_hashed_nocheck(hash, &key)
-                        {
-                            slot.remove();
-                        }
-                    }
+                    let (code, removed) = shard.release(key, hash, count, deadline);
                     drop(shard);
                     if removed.is_some() && !state.staging.contains_key(&key) {
                         if let Some(policy) = state.eviction.lock().unwrap().as_mut() {
                             policy.remove(key);
                         }
                     }
-                    (Code::Success as u32, removed)
+                    (code, removed)
                 })
                 .collect()
         }))
