@@ -801,3 +801,16 @@ def test_publication_listener_gets_current_keys_and_skips_temporary(
     assert all(a is b for a, b in zip(results, current, strict=True))
     assert len(seen) == 2 and seen[0] is current[0] and seen[1] is current[2]
     assert not l1._staging
+
+
+def test_unowned_public_commit_distinguishes_transfer_writer(
+    l1: RustDramL1Manager,
+) -> None:
+    key = ObjectKey(b"transfer", "model", 0)
+    assert l1.finish_write([key, key]) == {key: L1Error.KEY_NOT_EXIST}
+    batch = l1.batch_from_keys([key])
+    writers = l1.reserve_write_batch(batch, _LAYOUT, "store")
+    assert l1.finish_write([key], "store") == {key: L1Error.KEY_IN_WRONG_STATE}
+    assert l1.finish_write([key]) == {key: L1Error.KEY_NOT_EXIST}
+    l1.finish_write_batch(batch, writers, "store", False, None)
+    assert l1.finish_write([key], "store") == {key: L1Error.KEY_NOT_EXIST}

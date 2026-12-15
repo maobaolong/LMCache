@@ -1841,6 +1841,14 @@ impl RustDramL1 {
         (arena.used, arena.capacity)
     }
 
+    /// A contended check is inconclusive. Let complete_write detach and
+    /// revalidate in that case, including grants owned by transfer batches.
+    fn _staging_empty(&self) -> bool {
+        self.state
+            .try_read()
+            .is_ok_and(|state| state.staging.is_empty())
+    }
+
     fn staging_bytes(&self) -> usize {
         self.state.write().unwrap().staging_bytes
     }

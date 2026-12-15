@@ -903,6 +903,17 @@ class RustDramL1Manager(
         self, keys: list[ObjectKey], tag: str = ""
     ) -> dict[ObjectKey, L1Error]:
         writers = self._staging.get(tag)
+        if writers is None and type(tag) is str and tag.isascii():
+            # A rejected reservation is commonly followed by finish_write.
+            # Validate the deduplicated input as usual. A packed transfer
+            # can own a native grant even when Python has no writer.
+            missing = dict.fromkeys(keys, L1Error.KEY_NOT_EXIST)
+            keys = list(missing)
+            batch = self._batch(keys)
+            if self._core._staging_empty():
+                return missing
+            codes, _ = self._core.publish_writer_leases(batch, [None] * len(keys), tag)
+            return dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
         whole = (
             writers is not None
             and len(keys) == len(writers)
