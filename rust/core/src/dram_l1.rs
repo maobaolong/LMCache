@@ -284,6 +284,9 @@ impl MemoryHandle {
 }
 
 struct Staged {
+    // Stable for the lifetime of this index. Still compare the complete
+    // identity when the writer publishes after a competing admission.
+    location: (usize, u64),
     recency: usize,
     block: Arc<Block>,
     grant: Arc<WriteGrant>,
@@ -458,7 +461,10 @@ impl ResidentIndex {
     }
 
     fn contains_key(&self, key: &ObjectKeyRef<'_>) -> bool {
-        let (shard, hash) = self.locate(*key);
+        self.contains_at(key, self.locate(*key))
+    }
+
+    fn contains_at(&self, key: &ObjectKeyRef<'_>, (shard, hash): (usize, u64)) -> bool {
         self.shards[shard]
             .read()
             .unwrap()
@@ -508,8 +514,38 @@ impl ResidentIndex {
         }
     }
 
-    fn admit_if_absent(&mut self, key: ObjectKeyData, value: Resident) {
-        let (shard, hash) = self.locate(key.as_key());
+    fn publish(
+        &mut self,
+        key: ObjectKeyData,
+        staged: Staged,
+        now: Instant,
+        source: Option<Py<PyAny>>,
+    ) {
+        self.admit_if_absent(
+            staged.location,
+            key,
+            Resident {
+                serial: NEXT_RESIDENT
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    .expect("resident ID exhausted"),
+                source,
+                block: staged.block,
+                temporary: staged.temporary,
+                recency: staged.recency,
+                readers: 0,
+                deadline: now,
+                epoch: 0,
+                prefetched: false,
+            },
+        );
+    }
+
+    fn admit_if_absent(
+        &mut self,
+        (shard, hash): (usize, u64),
+        key: ObjectKeyData,
+        value: Resident,
+    ) {
         match self.shards[shard]
             .get_mut()
             .unwrap()
@@ -617,7 +653,7 @@ pub(super) struct NativeReadDeadline(Instant);
 #[derive(Default)]
 struct Index {
     resident: ResidentIndex,
-    staging: NativeIndex<ObjectKeyData, Writers, RandomState>,
+    staging: IndexMap<ObjectKeyData, Writers, RandomState>,
     staging_bytes: usize,
     eviction: Mutex<Option<EvictionState>>,
 }
@@ -633,6 +669,52 @@ impl Drop for Index {
 }
 
 impl Index {
+    /// An uncontested default reservation populates the staging index in
+    /// request order. Validate the entire plan before removing any entries.
+    /// A reordered, partial, expired or competing reservation must instead
+    /// produce the original per-key statuses.
+    fn publish_default(
+        &mut self,
+        batch: &ObjectKeyBatch,
+        handles: &[Option<MemoryHandle>],
+        now: Instant,
+        sources: &mut impl Iterator<Item = Py<PyAny>>,
+    ) -> bool {
+        if self.staging.len() != batch.len() || handles.len() != batch.len() {
+            return false;
+        }
+        for (((owned, writers), key), handle) in self.staging.iter().zip(batch.keys()).zip(handles)
+        {
+            let Some(staged) = &writers.default else {
+                return false;
+            };
+            let Some(MemoryHandle {
+                access: Access::Write(grant),
+                ..
+            }) = handle
+            else {
+                return false;
+            };
+            if !writers.named.is_empty()
+                || owned.as_key() != key
+                || !Arc::ptr_eq(grant, &staged.grant)
+                || now >= grant.deadline
+            {
+                return false;
+            }
+        }
+        // The registry write lock excludes expiry, deletion and other
+        // completions. External grants start initialized. Revocation still
+        // synchronizes with users of an exported write handle.
+        for (key, writers) in self.staging.drain(..) {
+            let staged = writers.default.unwrap();
+            staged.grant.revoke();
+            self.staging_bytes -= staged.block.size;
+            self.resident.publish(key, staged, now, sources.next());
+        }
+        true
+    }
+
     fn forget_absent_key(&mut self, key: ObjectKeyRef<'_>) {
         if let Some(policy) = self.eviction.get_mut().unwrap().as_mut() {
             if !self.resident.contains_key(&key) && !self.staging.contains_key(&key) {
@@ -685,7 +767,7 @@ impl Index {
                 writers.remove(tag);
             }
             if writers.is_empty() {
-                self.staging.remove(&key);
+                self.staging.swap_remove(&key);
                 self.forget_absent_key(key);
             }
         }
@@ -701,9 +783,7 @@ impl Index {
         admit: bool,
         source: Option<Py<PyAny>>,
     ) -> Code {
-        let hashbrown::hash_map::RawEntryMut::Occupied(mut row) =
-            self.staging.raw_entry_mut().from_key(&key)
-        else {
+        let RawEntryMut::Occupied(mut row) = self.staging.raw_entry_mut_v1().from_key(&key) else {
             return Code::Missing;
         };
         let writers = row.get_mut();
@@ -730,26 +810,16 @@ impl Index {
         let staged = writers.remove(tag).unwrap();
         self.staging_bytes -= staged.block.size;
         let released_key = if writers.is_empty() {
-            Some(row.remove_entry().0)
+            Some(row.swap_remove_entry().0)
         } else {
             None
         };
         if admit {
-            self.resident.admit_if_absent(
+            self.resident.publish(
                 released_key.unwrap_or_else(|| key.into_owned()),
-                Resident {
-                    serial: NEXT_RESIDENT
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                        .expect("resident ID exhausted"),
-                    source,
-                    block: staged.block,
-                    temporary: staged.temporary,
-                    recency: staged.recency,
-                    readers: 0,
-                    deadline: now,
-                    epoch: 0,
-                    prefetched: false,
-                },
+                staged,
+                now,
+                source,
             );
         }
         if !admit {
@@ -777,7 +847,7 @@ impl Index {
                 false
             });
             if writers.is_empty() {
-                self.staging.remove(&key);
+                self.staging.swap_remove(&key);
             } else if !clear {
                 return (Code::Locked, None);
             }
@@ -913,13 +983,14 @@ impl RustDramL1 {
                 HashSet::with_capacity_and_hasher(temporary.len(), RandomState::default());
             let mut results = vec![outcome(Code::NotWritable); temporary.len()];
             for (position, key) in batch.keys().enumerate() {
+                let location = state.resident.locate(key);
                 if !seen.insert(key)
-                    || (!allow_resident && state.resident.contains_key(&key))
+                    || (!allow_resident && state.resident.contains_at(&key, location))
                     || !state.discard_expired_writer(key, tag, now)
                 {
                     continue;
                 }
-                eligible.push((position, key, usize::MAX));
+                eligible.push((position, key, location, usize::MAX));
             }
             let blocks =
                 Arena::allocate_batch(&self.arena, eligible.len(), size, self.alignment, layout);
@@ -934,11 +1005,12 @@ impl RustDramL1 {
                     .filter(|p| !p.queues_events())
                 {
                     // Preserve the same reverse order as the queued policy.
-                    for (_, key, recency) in eligible.iter_mut().rev() {
+                    for (_, key, _, recency) in eligible.iter_mut().rev() {
                         *recency = policy.reserve_position(*key);
                     }
                 }
-                for ((position, key, recency), block) in eligible.into_iter().zip(blocks) {
+                for ((position, key, location, recency), block) in eligible.into_iter().zip(blocks)
+                {
                     let writers = state.staging.entry(key.into_owned()).or_default();
                     let grant = Arc::new(WriteGrant {
                         deadline,
@@ -950,6 +1022,7 @@ impl RustDramL1 {
                     writers.insert(
                         tag,
                         Staged {
+                            location,
                             block: Arc::clone(&block),
                             grant: Arc::clone(&grant),
                             temporary: temporary[position],
@@ -965,7 +1038,7 @@ impl RustDramL1 {
                     );
                 }
             } else {
-                for (position, _, _) in eligible {
+                for (position, _, _, _) in eligible {
                     results[position] = outcome(Code::OutOfMemory);
                 }
             }
@@ -1024,8 +1097,8 @@ impl RustDramL1 {
             .iter()
             .any(|(_, handle)| handle.is_some())
             .then(|| WriteBatch(outcomes.iter().map(|(_, h)| h.clone()).collect()));
-        match crate::read_view::assemble(keys, outcomes, errors, make_view, pool, owner) {
-            Ok(rows) => Ok((Some(rows), grants)),
+        match crate::read_view::assemble(keys, outcomes, errors, make_view, pool, owner, false) {
+            Ok((rows, _)) => Ok((Some(rows), grants)),
             Err(error) => {
                 if let Some(grants) = grants {
                     self.complete_grants(py, batch, &grants.0, "", false, vec![]);
@@ -1270,13 +1343,7 @@ impl RustDramL1 {
         } else {
             self.read_outcomes(py, batch, count)
         };
-        let rows = crate::read_view::assemble(&captured, outcomes, errors, make_view, pool, owner)?;
-        if hot {
-            if let Some(frame) = crate::read_view::ReadFrame::capture(&rows, captured.len()) {
-                return Ok((rows.copy()?, Some(Py::new(py, frame)?)));
-            }
-        }
-        Ok((rows, None))
+        crate::read_view::assemble(&captured, outcomes, errors, make_view, pool, owner, hot)
     }
 
     /// Export read results as two arrays to avoid a Python tuple per key.
@@ -1889,14 +1956,22 @@ impl RustDramL1 {
         py.detach(|| {
             let mut state = self.state.write().unwrap();
             let now = Instant::now();
-            let results: Vec<_> = batch
-                .keys()
-                .zip(handles)
-                .map(|(key, handle)| {
-                    state.finish_write(key, handle.as_ref(), tag, now, admit, identities.next())
-                        as u32
-                })
-                .collect();
+            let results = if self.external
+                && admit
+                && tag.is_empty()
+                && state.publish_default(batch, handles, now, &mut identities)
+            {
+                vec![Code::Success as u32; batch.len()]
+            } else {
+                batch
+                    .keys()
+                    .zip(handles)
+                    .map(|(key, handle)| {
+                        state.finish_write(key, handle.as_ref(), tag, now, admit, identities.next())
+                            as u32
+                    })
+                    .collect()
+            };
             if let Some(policy) = state.eviction.get_mut().unwrap().as_mut().filter(|_| admit) {
                 if results.iter().all(|&code| code == Code::Success as u32)
                     && policy.refresh_tail(batch)
