@@ -105,6 +105,46 @@ impl ReadFrame {
     }
 }
 
+// A missing symbol or a different interpreter keeps the ordinary
+// dictionary builder. All keys still use CPython hashing and equality.
+fn result_dict(py: Python<'_>, n: usize) -> PyResult<Bound<'_, PyDict>> {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        not(Py_GIL_DISABLED),
+        not(PyPy),
+        not(GraalPy)
+    ))]
+    {
+        type Presize = unsafe extern "C" fn(isize) -> *mut pyo3::ffi::PyObject;
+        static NEW: OnceLock<Option<Presize>> = OnceLock::new();
+        let make = NEW.get_or_init(|| {
+            let version = py.version_info();
+            if version.major != 3 || version.minor != 12 {
+                return None;
+            }
+            // SAFETY: the CPython 3.12 interpreter exports this signature
+            // and remains loaded while the extension is running.
+            unsafe {
+                let addr = libc::dlsym(libc::RTLD_DEFAULT, c"_PyDict_NewPresized".as_ptr());
+                if addr.is_null() {
+                    return None;
+                }
+                Some(std::mem::transmute::<*mut libc::c_void, Presize>(addr))
+            }
+        });
+        if let Some(make) = make {
+            // SAFETY: n comes from a Python list length. CPython returns
+            // an owned dictionary or sets an exception on failure.
+            return Ok(
+                unsafe { Bound::from_owned_ptr_or_err(py, make(n as isize))? }
+                    .cast_into::<PyDict>()?,
+            );
+        }
+    }
+    let _ = n;
+    Ok(PyDict::new(py))
+}
+
 pub(super) type Results<'py> = (Bound<'py, PyDict>, Option<Py<ReadFrame>>);
 
 pub(super) fn assemble<'py>(
@@ -117,7 +157,7 @@ pub(super) fn assemble<'py>(
     capture: bool,
 ) -> PyResult<Results<'py>> {
     let py = keys.py();
-    let result = PyDict::new(py);
+    let result = result_dict(py, keys.len())?;
     // Retain typed anchors as the rows are built. A missing handle or a
     // duplicate dictionary key makes this frame ineligible for reuse.
     let mut items = capture.then(|| Vec::with_capacity(keys.len()));
@@ -136,13 +176,23 @@ pub(super) fn assemble<'py>(
                 factory: factory.clone(),
                 materialized: OnceLock::new(),
             };
+            let value = Bound::new(py, view)?;
+            // PyTuple_Pack creates the two-item result in one stable ABI call.
+            // SAFETY: both arguments are live borrowed references. The
+            // returned reference is owned and its null case raises PyErr.
+            let row = unsafe {
+                Bound::<PyAny>::from_owned_ptr_or_err(
+                    py,
+                    pyo3::ffi::PyTuple_Pack(2, success.as_ptr(), value.as_ptr()),
+                )?
+            };
+            result.set_item(&key, &row)?;
             if let Some(items) = &mut items {
-                let value = Bound::new(py, view)?;
-                let row = (&success, &value).into_pyobject(py)?;
-                result.set_item(&key, &row)?;
-                items.push((key.unbind(), row.unbind(), value.unbind()));
-            } else {
-                result.set_item(key, (&success, view))?;
+                items.push((
+                    key.unbind(),
+                    row.cast_into::<PyTuple>()?.unbind(),
+                    value.unbind(),
+                ));
             }
         } else {
             items = None;
