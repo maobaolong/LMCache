@@ -156,6 +156,35 @@ impl EvictionState {
         self.push(kind, event);
     }
 
+    /// A full commit often immediately follows its reservation. In that case
+    /// the keys are already at the tail in reverse batch order. Validate every
+    /// identity before updating versions. An intervening touch, eviction or
+    /// competing writer must leave the normal record path available.
+    pub(super) fn refresh_tail(&mut self, batch: &ObjectKeyBatch) -> bool {
+        if self.queued || batch.len() > self.len() {
+            return false;
+        }
+        let mut tail = self.last;
+        for key in batch.keys() {
+            let Some(position) = tail else {
+                return false;
+            };
+            let entry = self.entries[position].as_ref().unwrap();
+            if entry.key.as_key() != key {
+                return false;
+            }
+            tail = entry.previous;
+        }
+        let mut tail = self.last;
+        self.next_version += batch.len() as u64;
+        for delta in 0..batch.len() {
+            let entry = self.entries[tail.unwrap()].as_mut().unwrap();
+            entry.version = self.next_version - delta as u64;
+            tail = entry.previous;
+        }
+        true
+    }
+
     pub(super) fn touch(&mut self, batch: &ObjectKeyBatch) {
         if self.queued || batch.len() > 2048 {
             self.record("touched", batch.keys());

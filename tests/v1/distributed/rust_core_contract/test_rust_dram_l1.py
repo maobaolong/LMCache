@@ -353,3 +353,14 @@ def test_planned_release_handles_overlapping_expiration_and_duplicates() -> None
     l1.reserve_read(duplicates)
     codes, deleted = l1._release_public(duplicates, 2)
     assert list(codes) == [ok, expired, ok] and not deleted
+
+
+def test_interleaved_touch_prevents_tail_refresh() -> None:
+    l1 = native.RustDramL1(128, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
+    first = l1.reserve_write(batch[:1], 1, [False], layout=object())
+    l1.finish_write(batch[:1], [first[0][1]])
+    rest = l1.reserve_write(batch[1:], 1, [False, False], layout=object())
+    l1.touch_policy_keys(batch[:1])
+    l1.finish_write(batch[1:], [h for _, h in rest])
+    assert [k.chunk_hash for k, _, _ in l1.evict_lru(1.0)] == [b"a", b"c", b"b"]
