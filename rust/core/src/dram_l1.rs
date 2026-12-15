@@ -34,6 +34,7 @@ enum Code {
 
 type Outcome = (u32, Option<MemoryHandle>);
 type PublicReleases<'py> = (Bound<'py, PyBytes>, Vec<(usize, usize)>);
+type WriterLeases = (Vec<u32>, Vec<Option<Py<ReadLease>>>);
 type ReleasedReads = (Vec<u32>, Vec<(usize, usize)>);
 
 fn outcome(code: Code) -> Outcome {
@@ -1044,14 +1045,63 @@ impl RustDramL1 {
             .unzip())
     }
 
+    /// Keep the exact writer grant inside the returned object. The Python
+    /// compatibility view is needed only for tensor/metadata access.
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_writer_leases(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        size: usize,
+        temporary: Vec<bool>,
+        tag: &str,
+        allow_resident: bool,
+        layout: Py<PyAny>,
+        pool: &Bound<'_, PyAny>,
+        base: usize,
+    ) -> PyResult<WriterLeases> {
+        let outcomes = self.reserve_write(
+            py,
+            batch,
+            size,
+            temporary,
+            tag,
+            allow_resident,
+            Some(layout),
+        )?;
+        let (codes, handles): (Vec<_>, Vec<_>) = outcomes.into_iter().unzip();
+        let mut leases = Vec::with_capacity(handles.len());
+        for handle in &handles {
+            let lease = handle
+                .as_ref()
+                .map(|h| ReadLease::from_handle(py, h.clone(), pool.clone().unbind(), base));
+            match lease.transpose() {
+                Ok(value) => leases.push(value),
+                Err(error) => {
+                    // Roll back only the generations this call acquired.
+                    self.complete_write(py, batch, handles, tag, false)?;
+                    return Err(error);
+                }
+            }
+        }
+        Ok((codes, leases))
+    }
+
     /// Return the positions where another writer already won admission.
     fn publish_writers(
         &self,
         py: Python<'_>,
         batch: &ObjectKeyBatch,
-        handles: Vec<Option<PyRef<'_, MemoryHandle>>>,
+        leases: Vec<Option<PyRef<'_, ReadLease>>>,
         tag: &str,
     ) -> PyResult<(Vec<u32>, Vec<usize>)> {
+        if leases.len() != batch.keys().len() {
+            return Err(PyValueError::new_err("one lease per key required"));
+        }
+        let handles = leases
+            .into_iter()
+            .map(|lease| lease.map(|l| l.handle.clone()))
+            .collect();
         self.complete_write(py, batch, handles, tag, true)
     }
 
@@ -1064,7 +1114,7 @@ impl RustDramL1 {
         handles: Vec<Option<PyRef<'_, MemoryHandle>>>,
         tag: &str,
     ) -> PyResult<Vec<u32>> {
-        self.complete_write(py, batch, handles, tag, true)
+        self.complete_write(py, batch, owned_handles(batch, handles)?, tag, true)
             .map(|(codes, _)| codes)
     }
 
@@ -1118,7 +1168,7 @@ impl RustDramL1 {
         handles: Vec<Option<PyRef<'_, MemoryHandle>>>,
         tag: &str,
     ) -> PyResult<Vec<u32>> {
-        self.complete_write(py, batch, handles, tag, false)
+        self.complete_write(py, batch, owned_handles(batch, handles)?, tag, false)
             .map(|(codes, _)| codes)
     }
 
@@ -1801,11 +1851,10 @@ impl RustDramL1 {
         &self,
         py: Python<'_>,
         batch: &ObjectKeyBatch,
-        handles: Vec<Option<PyRef<'_, MemoryHandle>>>,
+        handles: Vec<Option<MemoryHandle>>,
         tag: &str,
         admit: bool,
     ) -> PyResult<(Vec<u32>, Vec<usize>)> {
-        let handles = owned_handles(batch, handles)?;
         Ok(py.detach(|| {
             let mut state = self.state.write().unwrap();
             let now = Instant::now();

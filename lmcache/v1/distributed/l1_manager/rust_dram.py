@@ -742,8 +742,8 @@ class RustDramL1Manager(
             for key in keys:
                 self._prune_staging(key, tag)
         flags = list(temporary.values())
-        codes, handles = self._core.reserve_writer_arrays(
-            batch, size, flags, tag, allow_resident, layout
+        codes, objects = self._core.reserve_writer_leases(
+            batch, size, flags, tag, allow_resident, layout, self._pool, self._pool.ptr
         )
         results: dict[ObjectKey, L1OperationResult] = {}
         successful = []
@@ -752,8 +752,6 @@ class RustDramL1Manager(
                 for key in keys:
                     self._prune_staging(key, tag)
             if codes.count(_SUCCESS) == len(keys) and not any(flags):
-                pool, owner = self._pool, self._l1_manager_id
-                objects = [_RustLeasedMemoryObj(pool, h, owner) for h in handles]
                 results = dict(
                     zip(keys, zip(repeat(L1Error.SUCCESS), objects), strict=True)
                 )
@@ -764,18 +762,19 @@ class RustDramL1Manager(
             elif codes.count(codes[0]) == len(keys) and codes[0] != _SUCCESS:
                 results = dict.fromkeys(temporary, (_ERRORS[codes[0]], None))
             else:
-                for key, code, handle, flag in zip(
-                    keys, codes, handles, flags, strict=True
+                for key, code, obj, flag in zip(
+                    keys, codes, objects, flags, strict=True
                 ):
-                    if handle is None:
+                    if obj is None:
                         results[key] = (_ERRORS[code], None)
                         continue
-                    obj = self._memory_obj(handle)
-                    obj.is_temporary = flag
+                    if flag:
+                        obj.is_temporary = True
                     successful.append(key)
                     self._staging.setdefault(tag, {})[key] = obj
                     results[key] = (L1Error.SUCCESS, obj)
         except Exception:
+            handles = [obj.handle if obj is not None else None for obj in objects]
             self._core.finish_write_and_delete(batch, handles, tag)
             for key in successful:
                 self._prune_staging(key, tag)
@@ -897,12 +896,13 @@ class RustDramL1Manager(
             and len(keys) == len(writers)
             and all(map(is_, keys, writers))
         )
+        leases: list[_RustLeasedMemoryObj | None]
         if whole and writers is not None:
-            handles = [obj.handle for obj in writers.values()]
+            leases = list(writers.values())
         else:
             keys = list(dict.fromkeys(keys))
-            handles = self._writers(keys, tag)
-        codes, conflicts = self._core.publish_writers(self._batch(keys), handles, tag)
+            leases = list(map((writers or {}).get, keys))
+        codes, conflicts = self._core.publish_writers(self._batch(keys), leases, tag)
         observe = self._listeners or self._event_bus.enabled
         if (
             whole
