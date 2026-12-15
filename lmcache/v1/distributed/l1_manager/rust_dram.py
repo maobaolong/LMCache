@@ -6,7 +6,6 @@ from collections import OrderedDict
 from collections.abc import Iterable
 from functools import cached_property, lru_cache
 from itertools import repeat
-from operator import is_
 from threading import Lock, RLock
 from typing import TYPE_CHECKING, overload
 import ctypes
@@ -924,7 +923,7 @@ class RustDramL1Manager(
         whole = (
             writers is not None
             and len(keys) == len(writers)
-            and all(map(is_, keys, writers))
+            and self._batch_type._same_identities(list(keys), list(writers))
         )
         leases: list[_RustLeasedMemoryObj | None]
         if whole and writers is not None:
