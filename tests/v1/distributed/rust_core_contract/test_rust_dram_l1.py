@@ -322,3 +322,16 @@ def test_read_positions_survive_replacement_slicing_and_cross_manager_use() -> N
         assert [h.used_size if h else None for _, h in rows] == expected
         manager.finish_read_by_key(keys, 1)
     assert [h.used_size for _, h in reads] == [2, 2]
+
+
+def test_cached_touches_do_not_promote_a_reused_slot() -> None:
+    l1 = native.RustDramL1(128, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
+    touched = batch[2:]
+    for keys in (batch, native.ObjectKeyBatch([b"x", b"y", b"z"], [0], "model")):
+        writes = l1.reserve_write(keys, 1, [False] * 3, layout=object())
+        l1.finish_write(keys, [h for _, h in writes])
+        l1.touch_policy_keys(touched)
+        l1.touch_policy_keys(touched)
+        victims = [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)]
+        assert victims == ([b"b", b"a", b"c"] if keys is batch else [b"z", b"y", b"x"])

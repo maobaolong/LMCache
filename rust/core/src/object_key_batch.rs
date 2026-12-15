@@ -56,6 +56,7 @@ impl HashRanges {
 #[derive(Clone)]
 pub(super) struct ObjectKeyBatch {
     // Hints are positional. Slices and gathered batches start with no hints.
+    pub(super) recency: Arc<OnceLock<crate::eviction::TouchSlots>>,
     pub(super) slots: Arc<OnceLock<Vec<crate::dram_l1::ReadSlot>>>,
     data: Arc<ObjectKeyBatchData>,
     selection: Option<Arc<Vec<usize>>>,
@@ -80,6 +81,7 @@ impl ObjectKeyBatch {
             hash_offsets.push(hashes.len());
         }
         Some(Self {
+            recency: Default::default(),
             slots: Default::default(),
             data: Arc::new(ObjectKeyBatchData::Grid {
                 hashes: HashBytes::Owned(hashes),
@@ -152,6 +154,7 @@ impl ObjectKeyBatch {
         };
         let step = if len < 2 { 1 } else { self.step * indices.step };
         Ok(Self {
+            recency: Default::default(),
             slots: Default::default(),
             data: Arc::clone(&self.data),
             selection: self.selection.clone(),
@@ -193,6 +196,7 @@ impl ObjectKeyBatch {
             })
             .collect::<PyResult<Vec<_>>>()?;
         Ok(Self {
+            recency: Default::default(),
             slots: Default::default(),
             data: Arc::new(ObjectKeyBatchData::Keys(keys)),
             selection: None,
@@ -248,6 +252,7 @@ impl ObjectKeyBatch {
         let context =
             ObjectKeyContext::new(model_name, object_group_id, Some(cache_salt), Some(tags))?;
         Ok(Self {
+            recency: Default::default(),
             slots: Default::default(),
             data: Arc::new(ObjectKeyBatchData::Grid {
                 // A view must keep immutable storage alive across detached reads.
@@ -284,6 +289,7 @@ impl ObjectKeyBatch {
             .map(|pos| self.position(pos))
             .collect();
         Ok(Self {
+            recency: Default::default(),
             slots: Default::default(),
             data: Arc::clone(&self.data),
             selection: Some(Arc::new(indices)),

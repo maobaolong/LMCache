@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::object_key_batch::ObjectKeyBatch;
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef};
 use foldhash::fast::RandomState;
 use hashbrown::HashTable;
 use std::hash::BuildHasher;
+use std::sync::Arc;
 
 const MAX_PENDING_KEYS: usize = 16_384;
 pub(super) type PolicyEvent = (&'static str, Vec<(ObjectKeyIdentity, u64)>);
@@ -16,7 +18,15 @@ struct RecencyEntry {
     next: Option<usize>,
 }
 
+/// Positions are valid only for this specific policy and until its next
+/// removal. A plan never owns a key, a lease or the policy itself.
+pub(super) struct TouchSlots {
+    generation: Arc<()>,
+    positions: Vec<usize>,
+}
+
 pub(super) struct EvictionState {
+    generation: Arc<()>,
     // The linked slot owns the key. The table holds only its hash and
     // position, and always checks the full key before using a position.
     positions: HashTable<(u64, usize)>,
@@ -34,6 +44,7 @@ pub(super) struct EvictionState {
 impl EvictionState {
     pub(super) fn new(queued: bool) -> Self {
         Self {
+            generation: Arc::new(()),
             positions: HashTable::new(),
             hash: RandomState::default(),
             entries: Vec::new(),
@@ -100,6 +111,9 @@ impl EvictionState {
                 break;
             }
         }
+        if removed != 0 {
+            self.invalidate_positions();
+        }
         victims
     }
 
@@ -142,6 +156,44 @@ impl EvictionState {
         self.push(kind, event);
     }
 
+    pub(super) fn touch(&mut self, batch: &ObjectKeyBatch) {
+        if self.queued || batch.len() > 2048 {
+            self.record("touched", batch.keys());
+            return;
+        }
+        if let Some(plan) = batch.recency.get() {
+            if Arc::ptr_eq(&self.generation, &plan.generation) {
+                for &position in &plan.positions {
+                    self.next_version += 1;
+                    self.move_to_end(position, self.next_version);
+                }
+                return;
+            }
+            self.record("touched", batch.keys());
+            return;
+        }
+        let mut positions = Vec::with_capacity(batch.len());
+        for key in batch.keys().rev() {
+            if let Some(position) = self.position(key, self.hash.hash_one(key)) {
+                self.next_version += 1;
+                self.move_to_end(position, self.next_version);
+                positions.push(position);
+            }
+        }
+        if positions.len() == batch.len() {
+            let _ = batch.recency.set(TouchSlots {
+                generation: self.generation.clone(),
+                positions,
+            });
+        }
+    }
+
+    fn invalidate_positions(&mut self) {
+        if Arc::get_mut(&mut self.generation).is_none() {
+            self.generation = Arc::new(());
+        }
+    }
+
     pub(super) fn queues_events(&self) -> bool {
         self.queued
     }
@@ -153,6 +205,7 @@ impl EvictionState {
         }) {
             // Remove the index entry before making the slot reusable.
             let ((_, position), _) = row.remove();
+            self.invalidate_positions();
             let entry = self.unlink(position);
             self.available.push(position);
             if self.queued && self.pending.is_some() {
@@ -165,6 +218,7 @@ impl EvictionState {
     }
 
     pub(super) fn reset(&mut self) {
+        self.invalidate_positions();
         self.positions.clear();
         self.entries.clear();
         self.available.clear();

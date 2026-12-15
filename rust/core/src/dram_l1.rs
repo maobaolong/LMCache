@@ -1462,7 +1462,7 @@ impl RustDramL1 {
         py.detach(|| {
             let mut state = self.state.write().unwrap();
             if let Some(policy) = state.eviction.get_mut().unwrap().as_mut() {
-                policy.record("touched", batch.keys());
+                policy.touch(batch);
             }
         });
     }
