@@ -1335,7 +1335,16 @@ impl RustDramL1 {
         for (key, (code, handle)) in keys.iter().zip(outcomes) {
             if let Some(handle) = handle {
                 let lease = ReadLease::from_handle(py, handle, pool.clone().unbind(), base)?;
-                results.set_item(key, (&success, lease))?;
+                // Pack both borrowed references in one stable-ABI call.
+                // SAFETY: success and lease outlive the call. PyTuple_Pack
+                // returns a new reference or raises an exception.
+                let row = unsafe {
+                    Bound::from_owned_ptr_or_err(
+                        py,
+                        pyo3::ffi::PyTuple_Pack(2, success.as_ptr(), lease.as_ptr()),
+                    )?
+                };
+                results.set_item(key, row)?;
             } else {
                 results.set_item(key, (error(code)?, py.None()))?;
             }
