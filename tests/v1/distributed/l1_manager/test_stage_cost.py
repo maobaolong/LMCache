@@ -662,3 +662,18 @@ def test_default_batch_preserves_reordered_completion_and_lru(mgr):
     mgr.reserve_write([A, B], [False, False], L)
     assert mgr.finish_write([B, A]) == {B: E.SUCCESS, A: E.SUCCESS}
     assert mgr.evict(2) == [A, B]
+
+
+def test_read_frame_requires_unique_successful_rows(mgr):
+    commit(mgr, [A])
+    alias = ObjectKey(identity=A.identity)
+    keys = [A, alias]
+    held = mgr.reserve_read(keys)
+    assert list(held) == [A]
+    assert next(iter(held)) is A
+    assert mgr.unsafe_read(keys)[A][1] is not held[A][1]
+    assert mgr.finish_read(keys)[A] is E.SUCCESS
+    partial = mgr.reserve_read([A, B])
+    assert partial[B][0] is E.KEY_NOT_EXIST
+    assert mgr.unsafe_read([A, B])[B][0] is E.KEY_NOT_EXIST
+    assert mgr.finish_read([A])[A] is E.SUCCESS
