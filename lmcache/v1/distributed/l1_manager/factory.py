@@ -5,7 +5,11 @@
 from collections.abc import Sequence
 
 # First Party
-from lmcache.v1.distributed.config import L1ManagerConfig, ShadowL1ManagerConfig
+from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
+    L1ManagerConfig,
+    ShadowL1ManagerConfig,
+)
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l1_manager.devdax import DevDaxL1Manager
 from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
@@ -29,6 +33,13 @@ def create_l1_manager(config: L1ManagerConfig) -> L1ManagerInterface:
             no L1 medium backs a shadow's segment, or the medium's memory
             configuration is invalid.
     """
+    if isinstance(config, DRAML1ManagerConfig):
+        config.validate_implementation()
+        if config.implementation == "rust":
+            # First Party
+            from lmcache.v1.distributed.l1_manager.rust_dram import RustDramL1Manager
+
+            return RustDramL1Manager(config)
     if isinstance(config, ShadowL1ManagerConfig):
         return ShadowL1Manager(config)
     if config.gds_l1_config is not None:
