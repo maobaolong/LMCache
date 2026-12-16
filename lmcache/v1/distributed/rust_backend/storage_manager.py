@@ -16,11 +16,11 @@ from lmcache.v1.distributed.quota_manager import QuotaManager
 from lmcache.v1.distributed.rust_backend.config import StorageManagerConfig
 from lmcache.v1.distributed.rust_backend.eviction_controller import L1EvictionController
 from lmcache.v1.distributed.rust_backend.factory import create_l1_managers
+from lmcache.v1.distributed.rust_backend.prefetch_controller import PrefetchController
+from lmcache.v1.distributed.rust_backend.store_controller import StoreController
 from lmcache.v1.distributed.storage_controllers import (
     L2AdapterEvictionState,
     L2EvictionController,
-    PrefetchController,
-    StoreController,
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
     create_prefetch_policy,
@@ -152,7 +152,7 @@ class StorageManager(_BaseStorageManager):
             # Controllers receive the initial set as ordered lists; they key
             # their own copies by ``descriptor.index`` (== adapter_id) and learn
             # of later changes via add_adapter/request_remove_adapter.
-            self._store_controllers: dict[int, StoreController] = {}
+            self._store_controllers = {}
             for manager in self._l1_managers:
                 descriptors = [
                     d
@@ -166,6 +166,7 @@ class StorageManager(_BaseStorageManager):
                     descriptors,
                     create_store_policy(config.store_policy, self._l1_managers),
                     eviction_config=manager.config.eviction or config.eviction_config,
+                    implementation=config.controller_implementation,
                 )
                 self._store_controllers[manager.l1_manager_id] = controller
                 controller.start()
@@ -181,6 +182,7 @@ class StorageManager(_BaseStorageManager):
                 adapter_descriptors=list(self._adapter_descriptors.values()),
                 policy=create_prefetch_policy(config.prefetch_policy),
                 inflight_watermark=config.prefetch_inflight_watermark,
+                implementation=config.controller_implementation,
             )
             self._prefetch_controller.start()
             cleanup.callback(self._prefetch_controller.stop)
