@@ -249,3 +249,30 @@ def test_inline_buffer_matches_tensor_wire_format() -> None:
     for invalid in [raw[:-1], raw[::2], raw.cast("I")]:
         with pytest.raises(ValueError, match="Invalid inline tensor buffer"):
             encode_tensors([(tensor.shape, tensor.dtype, invalid)])
+
+
+def test_batch_decode_preserves_storage_and_warning_filters() -> None:
+    """A malformed final frame must not leak a warning filter or partial result."""
+    tensors = [torch.full((2, 3), i, dtype=torch.float16) for i in range(3)]
+    payload = encode_tensors(tensors)
+    envelope = msgspec.msgpack.decode(payload, type=TensorEnvelope)
+    envelope.tensors[-1].shape = (3, 2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        original = list(warnings.filters)
+        result = decode_tensors(
+            payload,
+            expected_count=3,
+            expected_shape=tensors[0].shape,
+            expected_dtype=torch.float16,
+        )
+        del payload
+        assert all(torch.equal(a, b) for a, b in zip(result, tensors, strict=True))
+        with pytest.raises(ValueError, match="shape mismatch"):
+            decode_tensors(
+                msgspec.msgpack.encode(envelope),
+                expected_count=3,
+                expected_shape=tensors[0].shape,
+                expected_dtype=torch.float16,
+            )
+        assert warnings.filters == original
