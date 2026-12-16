@@ -1005,6 +1005,35 @@ def test_cold_read_hashes_stop_at_a_hole_or_changed_identity(
     assert all(l1.is_key_evictable(k) for k in keys)
 
 
+@pytest.mark.parametrize("l1", [4], indirect=True)
+def test_repeated_writes_validate_order_and_use_current_flags(
+    l1: RustDramL1Manager,
+) -> None:
+    a, b, c = [ObjectKey(bytes([i]), "m", 0) for i in range(3)]
+    keys = [a, b, c]
+    l1.reserve_write(keys, [False] * 3, _LAYOUT)
+    l1.finish_write(keys)
+    alias = ObjectKey(identity=b.identity, extra_attributes={"request": 2})
+    current = [a, alias, c]
+    refused = l1.reserve_write(current, [False] * 3, _LAYOUT)
+    assert all(r == (L1Error.KEY_NOT_WRITABLE, None) for r in refused.values())
+    assert list(refused)[1] is alias and refused[b] == refused[alias]
+    missing = l1.finish_write(current)
+    assert list(missing)[1] is alias and missing[b] == L1Error.KEY_NOT_EXIST
+    l1.delete(keys)
+    rows = l1.reserve_write(current, [False, True, False], _LAYOUT)
+    obj = rows[b][1]
+    assert obj is not None and obj.is_temporary
+    assert all(r is L1Error.SUCCESS for r in l1.finish_write([a, c, alias]).values())
+    # A changed tail with the same first key must still be deduplicated.
+    dup = l1.finish_write([a, b, alias])
+    assert list(dup) == [a, b] and dup[b] == L1Error.KEY_NOT_EXIST
+    del obj, rows, refused, missing, current, dup, alias
+    ref = weakref.ref(a)
+    del a, keys
+    assert ref() is None
+
+
 @pytest.mark.parametrize("l1", [3], indirect=True)
 def test_write_order_preserves_identity_and_last_flag(l1: RustDramL1Manager) -> None:
     first = ObjectKey(b"one", "m", 0, extra_attributes={"request": 1})
