@@ -108,6 +108,7 @@ ControllerImplementation = Literal["python", "rust-state", "rust"]
 class StorageManagerConfig(standard.StorageManagerConfig):
     controller_implementation: ControllerImplementation = "python"
     storage_implementation: Literal["python", "rust"] = "python"
+    native_request_keys: bool = False
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -127,6 +128,7 @@ def get_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--storage-manager", choices=("python", "rust"), default="python"
     )
+    parser.add_argument("--native-request-keys", action="store_true")
 
     return parser
 
@@ -157,6 +159,7 @@ def parse_args_to_config(args: argparse.Namespace) -> StorageManagerConfig:
             "l1_manager_config": managers[0],
             "controller_implementation": args.storage_controllers,
             "storage_implementation": args.storage_manager,
+            "native_request_keys": args.native_request_keys,
         }
     )
 

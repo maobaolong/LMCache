@@ -13,7 +13,9 @@ chunk are split), ``skip_first_n_tokens`` with a batch of 4, and a Kimi-like
 """
 
 # Standard
+from collections.abc import Sequence
 import random
+import time
 
 # Third Party
 import pytest
@@ -28,13 +30,18 @@ pytest.importorskip("lmcache.cuda_ops", reason="Requires lmcache.cuda_ops")
 
 # First Party
 from lmcache.v1.common.kv_format.types import LayoutHints  # noqa: E402
+from lmcache.v1.distributed.config import EvictionConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.l1_manager.rust_dram import RustDramL1Manager  # noqa: E402
+from lmcache.v1.distributed.rust_backend.config import DRAML1ManagerConfig
 from lmcache.v1.memory_management import MemoryObj  # noqa: E402
-from lmcache.v1.multiprocess.object_group_transfer import (  # noqa: E402
+from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (  # noqa: E402
+    get_layout_desc,
+)
+from lmcache.v1.multiprocess.object_group_transfer import (
     build_dma_contexts,
     direct_transfer_supported,
     downsample_and_stage_block_ids,
     engines,
-    transfer_kv_per_object_group,
 )
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (  # noqa: E402
     GpuDmaEngine,
@@ -42,6 +49,7 @@ from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (  # noqa: E40
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (  # noqa: E402
     NvmeDmaEngine,
 )
+from lmcache.v1.multiprocess.rust_backend.dispatch import transfer_kv_per_object_group
 from lmcache.v1.platform.devices.cuda.cache_context import (  # noqa: E402
     GPUCacheContext,
 )
@@ -170,7 +178,7 @@ def _object_bytes(obj: MemoryObj) -> torch.Tensor:
 def _run(
     ctx: GPUCacheContext,
     block_ids: list[list[int]],
-    objs: list[MemoryObj],
+    objs: Sequence[MemoryObj | None],
     direction: "lmcache_native.TransferDirection",
     mode: str,
     batch_size: int,
@@ -397,4 +405,48 @@ def test_store_mixed_engines_matches_single_engine(
         for obj in single_objs + mixed_objs:
             allocator.free(obj)
     finally:
+        ctx.close()
+
+
+def test_rust_dram_batch_uses_direct_copy(allocator: LazyMemoryAllocator) -> None:
+    """Move real Rust DRAM allocations both ways through the CUDA planner."""
+    native = pytest.importorskip("lmcache.v1.distributed._rust_core")
+    ctx, _ = _make_context("nhd_16")
+    l1 = RustDramL1Manager(
+        DRAML1ManagerConfig(
+            L1MemoryManagerConfig(size_in_bytes=128 << 20, use_lazy=False, shm_name=""),
+            implementation="rust",
+            eviction_implementation="rust",
+            eviction=EvictionConfig("LRU"),
+        )
+    )
+    count = 3
+    tokens = ctx.lmcache_tokens_per_chunk
+    blocks = ctx.calculate_num_blocks(tokens, 0) * count
+    source = [list(range(blocks))]
+    destination = [list(range(blocks, 2 * blocks))]
+    keys = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "direct-copy")
+    layout = get_layout_desc(ctx, tokens, 0)
+    expected = _allocate_objects(allocator, ctx, count, fill=False)
+    observed = _allocate_objects(allocator, ctx, count, fill=False)
+    try:
+        _run(ctx, source, expected, D2H, "kernel", 1, 0)
+        writers = l1._reserve_transfer_batch(keys, layout, "transfer")
+        _run(ctx, source, writers, D2H, "direct", 1, 0)
+        l1._finish_transfer_batch(keys, writers, "transfer", True, None)
+        deadline = time.monotonic() + l1.config.read_ttl_seconds
+        native_deadline = l1.new_native_read_deadline()
+        assert l1.lookup_native_prefix(keys, 0) == count
+        readers = l1._read_transfer_batch(keys, deadline, native_deadline)
+        assert readers is not None
+        _run(ctx, destination, readers, H2D, "direct", 1, 0)
+        l1.finish_native_read(keys, deadline, native_deadline)
+        _run(ctx, destination, observed, D2H, "kernel", 1, 0)
+        for before, after in zip(expected, observed, strict=True):
+            assert torch.equal(_object_bytes(before), _object_bytes(after))
+        assert l1.memcheck()
+    finally:
+        for obj in expected + observed:
+            allocator.free(obj)
+        l1.close()
         ctx.close()
