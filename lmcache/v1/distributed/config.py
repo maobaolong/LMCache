@@ -954,6 +954,9 @@ class StorageManagerConfig:
     storage_implementation: Literal["python", "rust"] = "python"
     """Select the StorageManager's orchestration planner."""
 
+    native_request_keys: bool = False
+    """Use native key batches for supported packed MP requests."""
+
     def __post_init__(self) -> None:
         if self.unfull_chunk_l1_size_in_bytes < 0:
             raise ValueError(
@@ -1346,6 +1349,11 @@ def add_storage_manager_args(
         "deprecated alias of 'default'.",
     )
     policy_group.add_argument(
+        "--native-request-keys",
+        action="store_true",
+        help="Use native key batches for supported packed MP requests.",
+    )
+    policy_group.add_argument(
         "--storage-manager",
         choices=("python", "rust"),
         default="python",
@@ -1516,6 +1524,7 @@ def parse_args_to_config(
             unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
             controller_implementation=args.storage_controllers,
             storage_implementation=args.storage_manager,
+            native_request_keys=args.native_request_keys,
         )
     if args.l1_size_gb is None or defaults is None:
         raise ValueError(
@@ -1610,6 +1619,7 @@ def parse_args_to_config(
         unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
         controller_implementation=args.storage_controllers,
         storage_implementation=args.storage_manager,
+        native_request_keys=args.native_request_keys,
     )
     return config
 

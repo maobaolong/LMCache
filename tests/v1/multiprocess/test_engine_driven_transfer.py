@@ -1979,9 +1979,17 @@ def test_inline_retrieve_holds_read_locks_while_encoding(fails: bool) -> None:
     """The chunks alias L1 memory, so their read locks outlive the encoding."""
     obj_key = _group_obj_key(0, 0)
     storage = MagicMock()
-    storage.read_prefetched_results.return_value.__enter__.return_value = [
-        MagicMock(tensor=torch.zeros(2, 2))
-    ]
+
+    class SingleView:
+        accesses = 0
+
+        @property
+        def tensor(self) -> torch.Tensor:
+            self.accesses += 1
+            return torch.zeros(2, 2)
+
+    view = SingleView()
+    storage.read_prefetched_results.return_value.__enter__.return_value = [view]
     strategy = server_transfer.InlineTransferStrategy(storage)
 
     def encode(_tensors: list[torch.Tensor]) -> bytes:
@@ -1996,6 +2004,7 @@ def test_inline_retrieve_holds_read_locks_while_encoding(fails: bool) -> None:
                 _default_key(), 2, lambda _key, _hasher: [obj_key], MagicMock()
             )
 
+    assert view.accesses == 1
     storage.finish_read_prefetched.assert_called_once_with([obj_key], l1_owners=None)
 
 
