@@ -84,6 +84,7 @@ pub(super) struct ObjectKeyBatch {
     // Only repeated public reservations need the weak order check. A single
     // escaped view or batch must never hold any of the caller's keys alive.
     pub(super) requests: Arc<OnceLock<Vec<crate::result_rows::Request>>>,
+    pub(super) recency: Arc<OnceLock<crate::eviction::TouchSlots>>,
     pub(super) slots: Arc<OnceLock<Vec<crate::dram_l1::ReadSlot>>>,
     data: Arc<ObjectKeyBatchData>,
     selection: Option<Arc<Vec<usize>>>,
@@ -141,6 +142,7 @@ impl ObjectKeyBatch {
     fn from_data(data: ObjectKeyBatchData, len: isize) -> Self {
         Self {
             requests: Default::default(),
+            recency: Default::default(),
             slots: Default::default(),
             data: Arc::new(data),
             selection: None,
@@ -204,6 +206,7 @@ impl ObjectKeyBatch {
         let step = if len < 2 { 1 } else { self.step * step };
         Self {
             requests: Default::default(),
+            recency: Default::default(),
             slots: Default::default(),
             data: Arc::clone(&self.data),
             selection: self.selection.clone(),
@@ -448,6 +451,7 @@ impl ObjectKeyBatch {
         }
         Ok(Self {
             requests: Default::default(),
+            recency: Default::default(),
             slots: Default::default(),
             data: Arc::clone(&self.data),
             selection: Some(Arc::new(selection)),

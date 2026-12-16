@@ -63,3 +63,9 @@ Disjoint writes sharing a tag may finish in either order. Up to 16 batch
 snapshots accelerate exact commits. A partial commit, retry or changed
 order falls back to the live staging table. Native grant checks always
 decide whether a write may publish.
+
+## Optional policies
+
+Set `"eviction_implementation":"rust"` on a Rust DRAM pool for native
+LRU. The default is Python. With `"queued"`, Python selects victims from
+queued events and Rust checks their versions before eviction.

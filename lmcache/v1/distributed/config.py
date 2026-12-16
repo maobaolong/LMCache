@@ -590,14 +590,19 @@ class EvictionConfig:
     """ Seconds between L1 memory usage log lines when extra logging is enabled. """
 
 
+L1EvictionImplementation = Literal["python", "queued", "rust"]
+
+
 @dataclass
 class DRAML1ManagerConfig(L1ManagerConfig):
     """DRAM configuration parsed from a tagged --l1-manager JSON object."""
 
     implementation: Literal["python", "rust"] = "python"
+    eviction_implementation: L1EvictionImplementation = "python"
 
     def validate_implementation(self) -> None:
         """Check that the DRAM pool and eviction implementations are compatible."""
+        self._validate_eviction_implementation()
         if self.implementation == "python":
             return
         if self.implementation != "rust":
@@ -617,6 +622,19 @@ class DRAML1ManagerConfig(L1ManagerConfig):
             raise ValueError(
                 "Rust DRAM requires a preallocated private pool without "
                 "shared memory, hugepages or mlock"
+            )
+
+    def _validate_eviction_implementation(self) -> None:
+        mode = self.eviction_implementation
+        if mode not in ("python", "queued", "rust"):
+            raise ValueError("eviction_implementation must be python, queued or rust")
+        if mode != "python" and self.implementation != "rust":
+            raise ValueError("Native eviction state requires a Rust DRAM pool")
+        if mode == "rust" and (
+            self.eviction is None or self.eviction.eviction_policy != "LRU"
+        ):
+            raise ValueError(
+                "Rust eviction implementation requires eviction_policy LRU"
             )
 
     @classmethod
@@ -656,10 +674,14 @@ class DRAML1ManagerConfig(L1ManagerConfig):
                 "use_hugepages",
                 "mlock",
                 "implementation",
+                "eviction_implementation",
             },
         )
         config.implementation = cast(
             Literal["python", "rust"], values.get("implementation", "python")
+        )
+        config.eviction_implementation = cast(
+            L1EvictionImplementation, values.get("eviction_implementation", "python")
         )
         use_lazy = _l1_bool(values, "use_lazy", config.implementation != "rust")
         hugepages = _l1_bool(values, "use_hugepages", False)

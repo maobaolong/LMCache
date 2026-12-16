@@ -52,7 +52,23 @@ handle for each reservation. Writers get a separate `DramLease`. In the
 Python manager the platform owns the mutable DRAM pool, so leases keep
 its offset reserved and expose tensor-compatible views without copying.
 See [Rust DRAM L1](../../docs/design/v1/distributed/l1_manager/rust-dram.md)
-for construction and lifetime rules. The server factory stays unchanged.
+for construction and lifetime rules. Use the parser and storage owner from
+`lmcache.v1.distributed.rust_backend`. The stock server does not select this backend.
+
+```python
+from lmcache.v1.distributed.rust_backend.config import parse_args
+from lmcache.v1.distributed.rust_backend.storage_manager import StorageManager
+
+config = parse_args([
+    "--eviction-policy", "LRU",
+    "--l1-manager", '{"type":"DRAM","tag":"test","size_gb":0.01,"implementation":"rust","eviction_implementation":"rust"}',
+])
+storage = StorageManager(config)
+try:
+    print(storage.report_status())
+finally:
+    storage.close()
+```
 
 The main Linux CUDA and Apple Silicon CPU release wheels bundle the prebuilt
 extension. A regular source install uses Python and needs no Rust toolchain.
