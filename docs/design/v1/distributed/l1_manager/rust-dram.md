@@ -1,10 +1,21 @@
 # Rust DRAM L1
 
 `RustDramL1Manager(config)` implements the existing [L1 manager contract](../l1_manager_interface.md).
-Construct it directly with an `L1ManagerConfig` for a fixed private DRAM pool
-(`use_lazy=False`, `shm_name=""`, no hugepages or mlock). The factory and
-server configuration still select the existing managers. Building the
-optional extension requires `LMCACHE_BUILD_RUST_CORE=1`.
+The standard LMCache server can select Rust for individual DRAM pools.
+Build the optional extension with `LMCACHE_BUILD_RUST_CORE=1`, then start
+the same server used for Python pools.
+
+```sh
+lmcache server --eviction-policy LRU \
+  --l1-manager '{"type":"DRAM","tag":"host","size_gb":1,"implementation":"rust"}'
+```
+
+Omitting `implementation` selects Python. The legacy `--l1-size-gb` path
+also uses Python. Repeat `--l1-manager` for multiple pools. A Rust pool
+uses preallocated, private DRAM. Lazy allocation, shared memory, hugepages
+and mlock are unsupported. An explicit Rust request fails if the extension
+is missing. Check the pool's `implementation` in the server's `/status`
+response to verify the selection.
 
 The manager snapshots each input row into an object key batch. Native
 lookups borrow keys and the index owns only stored identities. Requests
