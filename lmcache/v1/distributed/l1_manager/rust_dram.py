@@ -561,6 +561,21 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
     def _report_read_reserved(self, keys: list[ObjectKey]) -> None:
         self._notify("on_l1_keys_reserved_read", EventType.L1_READ_RESERVED, keys)
 
+    @l1_mgr_synchronized
+    def reserve_prefetch_hits(
+        self, keys: list[ObjectKey], read_locks: int
+    ) -> list[int]:
+        """Lock and track hits, returning positions without creating tensor leases."""
+        count = validate_read_locks(read_locks)
+        batch = self._batch(keys)
+
+        def notify(hits: list[int]) -> None:
+            self._report_read_reserved(
+                keys.copy() if len(hits) == len(keys) else [keys[i] for i in hits]
+            )
+
+        return self._core.reserve_prefetch_hits(batch, count, notify)
+
     def _read_leases(
         self, keys: list[ObjectKey], count: int | None
     ) -> dict[ObjectKey, L1OperationResult]:
