@@ -107,11 +107,14 @@ ControllerImplementation = Literal["python", "rust-state", "rust"]
 @dataclass
 class StorageManagerConfig(standard.StorageManagerConfig):
     controller_implementation: ControllerImplementation = "python"
+    storage_implementation: Literal["python", "rust"] = "python"
 
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.controller_implementation not in ("python", "rust-state", "rust"):
             raise ValueError("Unknown storage controller implementation")
+        if self.storage_implementation not in ("python", "rust"):
+            raise ValueError("Unknown storage manager implementation")
 
 
 def get_arg_parser() -> argparse.ArgumentParser:
@@ -120,6 +123,9 @@ def get_arg_parser() -> argparse.ArgumentParser:
         "--storage-controllers",
         choices=("python", "rust-state", "rust"),
         default="python",
+    )
+    parser.add_argument(
+        "--storage-manager", choices=("python", "rust"), default="python"
     )
 
     return parser
@@ -150,6 +156,7 @@ def parse_args_to_config(args: argparse.Namespace) -> StorageManagerConfig:
             "l1_manager_configs": managers,
             "l1_manager_config": managers[0],
             "controller_implementation": args.storage_controllers,
+            "storage_implementation": args.storage_manager,
         }
     )
 
