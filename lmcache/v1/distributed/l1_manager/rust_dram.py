@@ -2,12 +2,12 @@
 """Bridge the distributed storage manager to an opt-in Rust DRAM index."""
 
 # Standard
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Iterable, Sequence
-from functools import cached_property, lru_cache
+from functools import cached_property, lru_cache, wraps
 from itertools import repeat
 from operator import is_
-from threading import Lock, RLock
+from threading import Condition, Lock, RLock, get_ident
 from typing import TYPE_CHECKING, cast, overload
 import ctypes
 import time
@@ -143,6 +143,16 @@ class _PinnedPool:
         size = handle.used_size
         if size == 0 or size != shape.numel() * dtype.itemsize:
             return None
+        # A full, dense allocation needs no intermediate byte tensor.
+        # Keep the byte view for padded blocks and less common scalar types.
+        if size == handle.extent and dtype in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.uint8,
+        ):
+            tensor = torch.frombuffer(self.exporter(handle), dtype=dtype)
+            return tensor if tensor.shape == shape else tensor.view(shape)
         # Keep the full allocation as backing storage, including padding.
         # Reinterpret the bytes just as TensorMemoryObj.tensor does.
         raw = torch.frombuffer(self.exporter(handle), dtype=torch.uint8)
@@ -319,6 +329,68 @@ class RustTransferBatch(HostMemoryBatch):
         return self._objects.values()
 
 
+class _ReadTurns:
+    """Limit lock handoffs between readers without queuing writers here.
+
+    Short calls can run back to back while the next reader wakes. When
+    the time budget runs out, only the first waiter can start a turn.
+    The manager's RLock still protects every operation, including callbacks.
+    """
+
+    def __init__(self) -> None:
+        self._gate = RLock()
+        self._waiting: deque[Condition] = deque()
+        self._spare: Condition | None = None
+        self.owner: int | None = None
+        self._until = 0
+        self.hot = False
+
+    def __enter__(self) -> None:
+        with self._gate:
+            if self.owner is not None or (
+                self._waiting and time.monotonic_ns() >= self._until
+            ):
+                # The last successful waiter has left its condition empty.
+                # Reuse one under the gate without retaining worker threads.
+                turn, self._spare = self._spare or Condition(self._gate), None
+                self._waiting.append(turn)
+                try:
+                    while self.owner is not None or self._waiting[0] is not turn:
+                        turn.wait()
+                    # Spend at most 0.5 ms on bypasses. Shorten the window
+                    # for a deep queue to limit cumulative head-of-line delay.
+                    budget = min(500_000, 4_000_000 // len(self._waiting))
+                    self._until = time.monotonic_ns() + budget
+                    self.owner = get_ident()
+                    self._spare = turn
+                finally:
+                    self._waiting.remove(turn)
+                    if self.owner is None and self._waiting:
+                        self._waiting[0].notify()
+            else:
+                self.owner = get_ident()
+
+    def __exit__(self, *exc: object) -> None:
+        with self._gate:
+            self.owner = None
+            if self._waiting:
+                self._waiting[0].notify()
+
+
+def _queue_read(func):
+    @wraps(func)
+    def wrapper(self: "RustDramL1Manager", *args, **kwargs):
+        # A listener might own the manager lock while an admitted reader
+        # waits for it. Never queue a nested call behind that reader.
+        turns = self._read_turns
+        if not turns.hot or self._owns_lock() or turns.owner == get_ident():
+            return func(self, *args, **kwargs)
+        with turns:
+            return func(self, *args, **kwargs)
+
+    return wrapper
+
+
 class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
     """Use the Rust state machine with the existing Python L1 interface.
 
@@ -397,6 +469,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
         self._lock = RLock()
         # Fall back to plain synchronization without an ownership probe.
         self._owns_lock = getattr(self._lock, "_is_owned", lambda: True)
+        self._read_turns = _ReadTurns()
         self._listeners: list[L1ManagerListener] = []
         self._event_bus = get_event_bus()
         self._staging: dict[str, dict[ObjectKey, _RustLeasedMemoryObj]] = {}
@@ -723,6 +796,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             # release the GIL for longer, where a second queue only adds
             # delay. This hint never selects keys or skips the manager lock.
             planned = batch._has_read_plan()
+            self._read_turns.hot = planned
             if (
                 snapshot
                 and len(snapshot) <= 2048
@@ -740,6 +814,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             batch, snapshot, ObjectKey, _ERRORS, pool, pool.ptr, count, order
         )
 
+    @_queue_read
     @l1_mgr_synchronized
     def reserve_read(
         self, keys: list[ObjectKey], read_locks: int = 1
@@ -751,6 +826,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             )
         return results
 
+    @_queue_read
     @l1_mgr_synchronized
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
         return self._read_leases(keys, None)
@@ -763,6 +839,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             return None
         return self._core._ordered_views(self._batch(keys), pool, pool.ptr)
 
+    @_queue_read
     @l1_mgr_synchronized
     def finish_read(
         self, keys: list[ObjectKey], read_locks: int = 1
@@ -1366,6 +1443,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
         self._report_deleted(removed)
         self._notify("on_l1_keys_deleted_by_manager", None, expired)
 
+    @_queue_read
     @l1_mgr_synchronized
     def touch_keys(self, keys: list[ObjectKey]) -> None:
         if self.eviction_implementation != "python":

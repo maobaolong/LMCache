@@ -81,3 +81,12 @@ together. The context constructs its own storage manager. See
 `tests/v1/multiprocess/test_native_request_keys.py` for the registration,
 request server and shutdown sequence. The CPU test substitutes the device
 transfer and checks the request lifetime through gRPC.
+
+## Reader contention and tensor views
+
+On the contended path a queue limits the window during which short reads
+can bypass a waking reader. This window is at most 0.5 ms and shrinks as
+the queue grows. It does not bound request latency. The existing manager
+lock still protects state, including reentrant listener calls.
+A full dense tensor may use a typed buffer directly. Other layouts keep
+the byte view and the usual layout conversion. Both paths retain the owner.
