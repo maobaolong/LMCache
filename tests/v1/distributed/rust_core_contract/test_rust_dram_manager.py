@@ -1302,3 +1302,28 @@ def test_dense_views_reuse_layout_but_retain_distinct_blocks(
     assert torch.equal(second, torch.full(shape, 2.0))
     del first, second
     assert l1.get_memory_usage()[0] == 0
+
+
+@pytest.mark.parametrize("l1", [512], indirect=True)
+def test_prefetch_tracking_survives_swap_removal(l1: RustDramL1Manager) -> None:
+    keys = [ObjectKey(i.to_bytes(4, "big"), "slots", 0) for i in range(512)]
+    l1.reserve_write(keys, [False] * len(keys), _LAYOUT)
+    l1.finish_write(keys)
+    # Removing the first half moves locked tail entries into vacated rows.
+    prefix, held = keys[:256], keys[256:]
+    assert l1.reserve_prefetch_hits(held, 2) == list(range(len(held)))
+    assert all(code is L1Error.SUCCESS for code in l1.delete(prefix).values())
+    assert (
+        l1.get_prefetch_locked_bytes()
+        == len(held) * _LAYOUT.shapes[0].numel() * _LAYOUT.dtypes[0].itemsize
+    )
+    l1.finish_read(held)
+    assert (
+        l1.get_prefetch_locked_bytes()
+        == len(held) * _LAYOUT.shapes[0].numel() * _LAYOUT.dtypes[0].itemsize
+    )
+    l1.finish_read(held)
+    assert l1.get_prefetch_locked_bytes() == 0
+    assert l1.reserve_prefetch_hits(held, 1) == list(range(len(held)))
+    l1.finish_read(held)
+    assert l1.get_prefetch_locked_bytes() == 0
