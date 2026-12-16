@@ -730,6 +730,47 @@ def test_tensor_read_materializes_only_private_state(
     assert l1.get_memory_usage()[0] == 0
 
 
+def test_prefetch_tracks_only_hits_and_rolls_back_failed_callback(
+    l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = ObjectKey(b"hit", "m", 0)
+    missing = ObjectKey(b"miss", "m", 0)
+    l1.reserve_write([key], [False], _LAYOUT)
+    l1.finish_write([key])
+    assert l1.reserve_prefetch_hits([missing, key], 2) == [1]
+    assert l1.get_prefetch_locked_bytes() == 8
+    listener = L1EvictionPolicy(LRUEvictionPolicy())
+
+    def fail(keys: list[ObjectKey]) -> None:
+        assert keys == [key, key]
+        raise ValueError("listener failed")
+
+    monkeypatch.setattr(listener, "on_l1_keys_reserved_read", fail)
+    l1.register_listener(listener)
+    with pytest.raises(ValueError, match="listener failed"):
+        l1.reserve_prefetch_hits([key, key], 1)
+    l1.finish_read([key])
+    assert not l1.is_key_evictable(key)
+    l1.finish_read([key])
+    assert l1.is_key_evictable(key)
+    assert l1.get_prefetch_locked_bytes() == 0
+
+    def replace(keys: list[ObjectKey]) -> None:
+        l1.clear(force=True)
+        l1.reserve_write([key], [False], _LAYOUT)
+        l1.finish_write([key])
+        monkeypatch.setattr(listener, "on_l1_keys_reserved_read", lambda _: None)
+        l1.reserve_read([key])
+        raise ValueError("replaced")
+
+    monkeypatch.setattr(listener, "on_l1_keys_reserved_read", replace)
+    with pytest.raises(ValueError, match="replaced"):
+        l1.reserve_prefetch_hits([key], 1)
+    assert not l1.is_key_evictable(key)
+    l1.finish_read([key])
+    assert l1.is_key_evictable(key)
+
+
 def test_batch_reuse_checks_every_identity_and_never_caches_hits(
     l1: RustDramL1Manager,
 ) -> None:
@@ -1067,3 +1108,28 @@ def test_write_order_preserves_identity_and_last_flag(l1: RustDramL1Manager) -> 
     }
     assert l1.finish_write([other]) == {other: L1Error.SUCCESS}
     assert all(l1.is_key_evictable(k) for k in rows)
+
+
+@pytest.mark.parametrize("l1", [512], indirect=True)
+def test_prefetch_tracking_survives_swap_removal(l1: RustDramL1Manager) -> None:
+    keys = [ObjectKey(i.to_bytes(4, "big"), "slots", 0) for i in range(512)]
+    l1.reserve_write(keys, [False] * len(keys), _LAYOUT)
+    l1.finish_write(keys)
+    # Removing the first half moves locked tail entries into vacated rows.
+    prefix, held = keys[:256], keys[256:]
+    assert l1.reserve_prefetch_hits(held, 2) == list(range(len(held)))
+    assert all(code is L1Error.SUCCESS for code in l1.delete(prefix).values())
+    assert (
+        l1.get_prefetch_locked_bytes()
+        == len(held) * _LAYOUT.shapes[0].numel() * _LAYOUT.dtypes[0].itemsize
+    )
+    l1.finish_read(held)
+    assert (
+        l1.get_prefetch_locked_bytes()
+        == len(held) * _LAYOUT.shapes[0].numel() * _LAYOUT.dtypes[0].itemsize
+    )
+    l1.finish_read(held)
+    assert l1.get_prefetch_locked_bytes() == 0
+    assert l1.reserve_prefetch_hits(held, 1) == list(range(len(held)))
+    l1.finish_read(held)
+    assert l1.get_prefetch_locked_bytes() == 0

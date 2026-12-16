@@ -45,6 +45,7 @@ from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
+from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
 from lmcache.v1.distributed.storage_controller import StorageControllerInterface
 from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     AddAdapterOp,
@@ -639,8 +640,7 @@ class PrefetchController(StorageControllerInterface):
         }
         self._policy = policy
         self._l2_affinity = {
-            d.index: resolve_l1_affinity(d.config, self._l1_managers)
-            for d in adapter_descriptors
+            d.index: self._resolve_affinity(d.config) for d in adapter_descriptors
         }
 
         self._inflight_watermark = inflight_watermark
@@ -729,12 +729,18 @@ class PrefetchController(StorageControllerInterface):
                 ),
             )
 
-        self._admission_listener = _AdmissionWakeListener(self._wake_pending_admission)
+        self._admission_listener = self._make_admission_listener()
         self._stop_flag = threading.Event()
         self._thread = threading.Thread(
             target=self._prefetch_loop,
             daemon=True,
         )
+
+    def _make_admission_listener(self) -> _AdmissionWakeListener:
+        return _AdmissionWakeListener(self._wake_pending_admission)
+
+    def _resolve_affinity(self, config: L2AdapterConfigBase) -> int:
+        return resolve_l1_affinity(config, self._l1_managers)
 
     # =========================================================================
     # External API (thread-safe)
@@ -995,7 +1001,7 @@ class PrefetchController(StorageControllerInterface):
                 time (e.g. the loop is not running).
         """
         # Raise on the caller's thread rather than in the loop thread.
-        resolve_l1_affinity(descriptor.config, self._l1_managers)
+        self._resolve_affinity(descriptor.config)
         op = AddAdapterOp(
             adapter_id=adapter_id,
             adapter=adapter,
@@ -1144,8 +1150,8 @@ class PrefetchController(StorageControllerInterface):
             self._pending_adapter_ops = []
         for op in ops:
             if isinstance(op, AddAdapterOp):
-                self._l2_affinity[op.adapter_id] = resolve_l1_affinity(
-                    op.descriptor.config, self._l1_managers
+                self._l2_affinity[op.adapter_id] = self._resolve_affinity(
+                    op.descriptor.config
                 )
                 self._l2_adapters[op.adapter_id] = op.adapter
                 self._adapter_descriptors[op.adapter_id] = op.descriptor

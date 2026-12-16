@@ -69,3 +69,6 @@ decide whether a write may publish.
 Set `"eviction_implementation":"rust"` on a Rust DRAM pool for native
 LRU. The default is Python. With `"queued"`, Python selects victims from
 queued events and Rust checks their versions before eviction.
+
+`--storage-controllers rust-state` keeps the Python loop with native state.
+`--storage-controllers rust` enables native scheduling as well.
