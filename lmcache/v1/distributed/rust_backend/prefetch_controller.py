@@ -2,6 +2,7 @@
 """Opt-in Rust prefetch controller."""
 
 # Standard
+from collections.abc import Callable
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -14,6 +15,7 @@ from lmcache.v1.distributed.config import ControllerImplementation
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
+from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
 from lmcache.v1.distributed.rust_backend.internal_api import L1PrefetchProbe
 from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     AddAdapterOp,
@@ -50,6 +52,7 @@ from lmcache.v1.distributed.storage_controllers.utils import (
     Bitmap2D,
     L1ManagerDescriptor,
     L2AdapterDescriptor,
+    resolve_l1_affinity,
 )
 
 
@@ -77,10 +80,12 @@ class PrefetchController(_BasePrefetchController):
         inflight_watermark: float = 0.5,
         *,
         implementation: ControllerImplementation = "python",
+        resolve_affinity: Callable[[L2AdapterConfigBase], int] | None = None,
     ) -> None:
         self._implementation = implementation
         self._queue = create_prefetch_queue(implementation)
         self._loop = create_controller_loop(implementation, prefetch=True)
+        self._resolve_owner = resolve_affinity
         super().__init__(
             l1_managers,
             l1_manager_descriptors,
@@ -92,6 +97,11 @@ class PrefetchController(_BasePrefetchController):
 
     def _make_admission_listener(self) -> _AdmissionWakeListener:
         return _AdmissionWakeListener(self._wake_pending_admission)
+
+    def _resolve_affinity(self, config: L2AdapterConfigBase) -> int:
+        if self._resolve_owner is None:
+            return resolve_l1_affinity(config, self._l1_managers)
+        return self._resolve_owner(config)
 
     def submit_prefetch_request(
         self,

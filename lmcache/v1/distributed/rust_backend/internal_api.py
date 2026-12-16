@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from lmcache.v1.distributed.api import (
     ObjectKey,
 )
+from lmcache.v1.memory_management import MemoryObj
 
 if TYPE_CHECKING:
     # First Party
@@ -42,6 +43,15 @@ class L1PolicyBoundary(Protocol):
 
     def evict_lru(self, ratio: float) -> None:
         """Run the built-in native LRU policy for the given key fraction."""
+        ...
+
+
+@runtime_checkable
+class L1OrderedReadViews(Protocol):
+    """Optional ordered retrieval for callers that only need all-hit results."""
+
+    def read_locked_views(self, keys: list[ObjectKey]) -> list[MemoryObj] | None:
+        """Return a view per key, or None if any key has no live read lock."""
         ...
 
 

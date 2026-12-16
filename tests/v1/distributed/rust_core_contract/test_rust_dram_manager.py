@@ -467,13 +467,20 @@ def test_storage_manager_uses_existing_read_path(
         result = storage.query_prefetch_status(task)
         assert result is not None and result.l1_hit_count == 2
         assert result.l1_owners == owners and l1.get_prefetch_locked_bytes() == 16
+
+        def unexpected_rows(keys: list[ObjectKey]) -> None:
+            pytest.fail("a single-owner full hit built per-key result rows")
+
+        monkeypatch.setattr(l1, "unsafe_read", unexpected_rows)
         with storage.read_prefetched_results(keys, owners) as objects:
             assert objects is not None
             assert [bytes(obj.byte_array) for obj in objects] == [
                 bytes([7]) * 8,
                 bytes([8]) * 8,
             ]
+        assert l1.read_locked_views([*keys, ObjectKey(b"missing", "m", 0)]) is None
         storage.finish_read_prefetched(keys, read_locks=2, l1_owners=owners)
+        assert l1.read_locked_views(keys) is None
         assert l1.get_prefetch_locked_bytes() == 0
         assert all(l1.is_key_evictable(key) for key in keys)
     finally:
@@ -1010,6 +1017,32 @@ def test_batch_with_digest_subclass_does_not_retain_tail_identity(
     assert batch[1].chunk_hash == b"second"
 
 
+@pytest.mark.parametrize("l1", [2], indirect=True)
+def test_ordered_views_require_every_lock_and_preserve_duplicates(
+    l1: RustDramL1Manager,
+) -> None:
+    a, b = keys = [ObjectKey(h, "model", 0) for h in (b"a", b"b")]
+    writers = l1.reserve_write(keys, [False, False], _LAYOUT)
+    l1.finish_write(keys)
+    assert l1.read_locked_views([]) == []
+    assert l1.reserve_prefetch_hits([a], 1) == [0]
+    assert l1.read_locked_views(keys) is None
+    assert l1.reserve_prefetch_hits([b], 1) == [0]
+    views = l1.read_locked_views([b, a, b])
+    assert views is not None
+    left, middle, right = views
+    assert left is not right and left.data_ptr == right.data_ptr
+    assert middle.data_ptr != left.data_ptr
+    assert left.pin() and not right.is_pinned and left.unpin()
+    assert l1.finish_read(keys) == dict.fromkeys(keys, L1Error.SUCCESS)
+    assert l1.read_locked_views(keys) is None
+    del writers, views, left, middle
+    l1.delete(keys)
+    assert l1.get_memory_usage()[0] == 4096
+    del right
+    assert l1.get_memory_usage()[0] == 0
+
+
 def test_unobserved_rows_drop_weakrefs_before_allocation_reuse(
     l1: RustDramL1Manager,
 ) -> None:
@@ -1062,6 +1095,61 @@ def test_cold_read_hashes_stop_at_a_hole_or_changed_identity(
     assert all(l1.is_key_evictable(k) for k in keys)
 
 
+def test_inline_tensor_preserves_layout_and_escaped_storage(
+    l1: RustDramL1Manager,
+) -> None:
+    key = ObjectKey(b"inline", "model", 0)
+    layout = MemoryLayoutDesc([torch.Size([2, 3])], [torch.float32])
+    _, writer = l1.reserve_write([key], [False], layout)[key]
+    assert writer is not None
+    original = writer.tensor
+    assert original is not None and original.shape == (2, 3)
+    original.fill_(17)
+    original.transpose_(0, 1)
+    assert writer.tensor is not None and writer.tensor.shape == (2, 3)
+    del original, writer
+    assert l1.finish_write([key])[key] == L1Error.SUCCESS
+    assert l1.reserve_prefetch_hits([key], 1) == [0]
+    views = l1.read_locked_views([key])
+    assert views is not None
+    escaped = views[0].tensor
+    assert escaped is not None and escaped.dtype == torch.float32
+    assert escaped.data_ptr() == views[0].data_ptr
+    assert escaped.shape == (2, 3)
+    assert escaped.untyped_storage().nbytes() == 4096
+    other = views[0].tensor
+    assert other is not None and other is not escaped
+    assert other.data_ptr() == escaped.data_ptr()
+    other.transpose_(0, 1)
+    assert escaped.shape == (2, 3)
+    del other
+    assert views[0].get_shape() == (2, 3)
+    del views
+    l1.finish_read([key])
+    l1.delete([key])
+    assert l1.get_memory_usage()[0] == 4096
+    assert torch.equal(escaped, torch.full((2, 3), 17.0))
+    del escaped
+    assert l1.get_memory_usage()[0] == 0
+
+
+def test_inline_narrowed_read_uses_byte_view(l1: RustDramL1Manager) -> None:
+    key = ObjectKey(b"narrow", "model", 0)
+    layout = MemoryLayoutDesc([torch.Size([4])], [torch.float32])
+    _, writer = l1.reserve_write([key], [False], layout)[key]
+    assert writer is not None
+    writer.set_used_size(3)
+    writer.byte_array.cast("B")[:] = b"abc"
+    assert l1.finish_write([key])[key] == L1Error.SUCCESS
+    assert l1.reserve_prefetch_hits([key], 1) == [0]
+    views = l1.read_locked_views([key])
+    assert views is not None
+    tensor = views[0].tensor
+    assert tensor is not None and tensor.dtype == torch.uint8
+    assert tensor.tolist() == [97, 98, 99]
+    assert l1.finish_read([key])[key] == L1Error.SUCCESS
+
+
 @pytest.mark.parametrize("l1", [4], indirect=True)
 def test_repeated_writes_validate_order_and_use_current_flags(
     l1: RustDramL1Manager,
@@ -1108,6 +1196,73 @@ def test_write_order_preserves_identity_and_last_flag(l1: RustDramL1Manager) -> 
     }
     assert l1.finish_write([other]) == {other: L1Error.SUCCESS}
     assert all(l1.is_key_evictable(k) for k in rows)
+
+
+@pytest.mark.parametrize("l1", [130], indirect=True)
+def test_ordered_hits_recheck_replaced_rows(l1: RustDramL1Manager) -> None:
+    keys = [ObjectKey(i.to_bytes(4, "big"), "m", 0) for i in range(129)]
+    l1.reserve_write(keys, [False] * len(keys), _LAYOUT)
+    l1.finish_write(keys)
+    assert l1.reserve_prefetch_hits(keys, 1) == list(range(len(keys)))
+    assert l1.read_locked_views(keys) is not None
+    l1.finish_read(keys)
+    l1.delete([keys[0]])
+    replacement = ObjectKey(b"new", "m", 0)
+    l1.reserve_write([replacement], [False], _LAYOUT)
+    l1.finish_write([replacement])
+    assert l1.reserve_prefetch_hits(keys, 1) == list(range(1, len(keys)))
+    assert l1.read_locked_views(keys) is None
+    assert l1.is_key_evictable(replacement)
+    l1.finish_read(keys[1:])
+    assert l1.get_prefetch_locked_bytes() == 0
+
+
+def test_single_owner_requires_exact_dict_order(l1: RustDramL1Manager) -> None:
+    first, second = (ObjectKey(b, "m", 0) for b in (b"a", b"b"))
+    owners = dict.fromkeys([first, second], l1.l1_manager_id)
+    assert l1.single_owner_keys([first, second], owners) == [first, second]
+    assert l1.single_owner_keys([first, first], owners) is None
+    assert l1.single_owner_keys([second, first], owners) is None
+    assert (
+        l1.single_owner_keys([ObjectKey(identity=first.identity), second], owners)
+        is None
+    )
+    owners[second] = -1
+    assert l1.single_owner_keys([first, second], owners) is None
+
+
+@pytest.mark.parametrize("l1", [2], indirect=True)
+@pytest.mark.parametrize("shape", [torch.Size([1024]), torch.Size([32, 32])])
+def test_dense_views_reuse_layout_but_retain_distinct_blocks(
+    l1: RustDramL1Manager, shape: torch.Size
+) -> None:
+    keys = [ObjectKey(bytes([i]), "dense", 0) for i in range(2)]
+    layout = MemoryLayoutDesc([shape], [torch.float32])
+    writes = l1.reserve_write(keys, [False, False], layout)
+    for i, key in enumerate(keys):
+        obj = writes[key][1]
+        assert obj is not None
+        tensor = obj.tensor
+        assert tensor is not None
+        tensor.fill_(i + 1)
+    del tensor, obj, writes
+    l1.finish_write(keys)
+    assert l1.reserve_prefetch_hits(keys, 1) == [0, 1]
+    views = l1.read_locked_views(keys)
+    assert views is not None
+    first, second = (v.tensor for v in views)
+    assert first is not None and second is not None
+    assert first.shape == second.shape == shape
+    assert first.data_ptr() != second.data_ptr()
+    assert first.data_ptr() == views[0].data_ptr
+    assert second.data_ptr() == views[1].data_ptr
+    del views
+    l1.finish_read(keys)
+    l1.delete(keys)
+    assert torch.equal(first, torch.ones(shape))
+    assert torch.equal(second, torch.full(shape, 2.0))
+    del first, second
+    assert l1.get_memory_usage()[0] == 0
 
 
 @pytest.mark.parametrize("l1", [512], indirect=True)
