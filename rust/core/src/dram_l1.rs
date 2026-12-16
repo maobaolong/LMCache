@@ -1500,12 +1500,28 @@ impl RustDramL1 {
         let grants: Vec<_> = py.detach(|| {
             let mut state = self.state.write().unwrap();
             let now = Instant::now();
-            batch
+            // Ordered reads may reuse these hints only after a full hit.
+            // A replacement or move always falls back to the key lookup.
+            let mut plan = (batch.slots.get().is_none()
+                && batch.len() <= 2048
+                && batch.len() >= RESIDENT_SHARDS)
+                .then(|| Vec::with_capacity(batch.len()));
+            let slots = batch.slots.get();
+            let grants: Vec<_> = batch
                 .keys()
                 .enumerate()
                 .filter_map(|(position, key)| {
                     let (index, hash) = state.resident.locate(key);
                     let shard = state.resident.shards[index].get_mut().unwrap();
+                    if let Some(hints) = slots {
+                        let hint = &hints[position];
+                        if let Some((_, entry)) = shard.entries.get_index_mut(hint.row) {
+                            if entry.serial == hint.serial {
+                                entry.lock_read(now, self.read_ttl, count);
+                                return Some((position, hash, hint.row, entry.serial, entry.epoch));
+                            }
+                        }
+                    }
                     let RawEntryMut::Occupied(mut row) = shard
                         .entries
                         .raw_entry_mut_v1()
@@ -1515,10 +1531,25 @@ impl RustDramL1 {
                     };
                     let slot = row.index();
                     let entry = row.get_mut();
+                    if !entry.temporary {
+                        if let Some(capture) = &mut plan {
+                            capture.push(ReadSlot {
+                                shard: index,
+                                row: slot,
+                                serial: entry.serial,
+                            });
+                        }
+                    }
                     entry.lock_read(now, self.read_ttl, count);
                     Some((position, hash, slot, entry.serial, entry.epoch))
                 })
-                .collect()
+                .collect();
+            if let Some(slots) = plan {
+                if slots.len() == batch.len() {
+                    let _ = batch.slots.set(slots);
+                }
+            }
+            grants
         });
         if grants.is_empty() {
             return Ok(PyList::empty(py));
@@ -1658,7 +1689,12 @@ impl RustDramL1 {
         {
             let refs = keys
                 .iter()
-                .map(|k| Ok((PyWeakrefReference::new(&k)?.unbind(), k.hash()?)))
+                .map(|k| {
+                    Ok((
+                        PyWeakrefReference::new(&k)?.unbind(),
+                        crate::result_rows::identity_hash(&k)?,
+                    ))
+                })
                 .collect::<PyResult<Vec<_>>>()?;
             let _ = batch.requests.set(refs);
         }
@@ -1685,7 +1721,7 @@ impl RustDramL1 {
                         continue;
                     }
                 }
-                results.dict.set_item(key, row)?;
+                results.insert_key(&key, &row, key_type)?;
             } else {
                 results
                     .dict

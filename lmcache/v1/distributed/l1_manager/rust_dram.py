@@ -442,7 +442,8 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
         # Keep independent snapshots for interleaved reservations. Each
         # key is already held by staging. The token only selects a candidate.
         self._pending: dict[
-            int, tuple[str, list[ObjectKey], WriterBatch, ObjectKeyBatch]
+            int,
+            tuple[str, list[ObjectKey], WriterBatch, ObjectKeyBatch, ReadOrder | None],
         ] = {}
         self._batch_type = ObjectKeyBatch
         self._batch_lock = Lock()
@@ -498,6 +499,19 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
     @l1_mgr_synchronized
     def unregister_listener(self, listener: L1ManagerListener) -> None:
         self._listeners.remove(listener)
+
+    def single_owner_keys(
+        self, keys: list[ObjectKey], owners: dict[ObjectKey, int] | None
+    ) -> list[ObjectKey] | None:
+        """Return an independent snapshot only for an exact ordered owner map."""
+        if type(keys) is list and type(owners) is dict and len(owners) == len(keys):
+            unique = list(owners)
+            owner_id = self.l1_manager_id
+            if self._batch_type._same_identities(keys, unique, ObjectKey) and all(
+                owner is owner_id for owner in owners.values()
+            ):
+                return unique
+        return None
 
     def batch_from_keys(self, keys: list[ObjectKey]) -> "ObjectKeyBatch":
         """Map compatibility keys to positions in a native request capture."""
@@ -946,7 +960,16 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             raise RuntimeError("Rust DRAM pool is closed")
         if len(keys) != len(is_temporary):
             raise ValueError("One temporary flag is required per key")
-        temporary = dict(zip(keys, is_temporary, strict=True))
+        # This order belongs to the private deduplicated key snapshot.
+        order = self._read_order(len(keys))
+        temporary = (
+            order._write_flags(keys, is_temporary, ObjectKey)
+            if type(keys) is list and type(is_temporary) is list
+            else None
+        )
+        if temporary is None:
+            order = None
+            temporary = dict(zip(keys, is_temporary, strict=True))
         keys = list(temporary)
         size = sum(
             shape.numel() * dtype.itemsize
@@ -959,7 +982,11 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
         )
         batch = self._batch(keys)
         prior = self._staging.get(tag)
-        retry = prior is not None and any(key in prior for key in keys)
+        retry = prior is not None and (
+            order._overlaps(keys, prior)
+            if order is not None
+            else any(key in prior for key in keys)
+        )
         if retry:
             self._pending.clear()
             # Release the adapter's own reference before retrying allocation.
@@ -1020,7 +1047,13 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
                 if snapshot is not None:
                     if len(self._pending) >= 16:
                         self._pending.pop(next(iter(self._pending)))
-                    self._pending[id(keys[0])] = (tag, keys.copy(), snapshot, batch)
+                    self._pending[id(keys[0])] = (
+                        tag,
+                        keys.copy(),
+                        snapshot,
+                        batch,
+                        order,
+                    )
             else:
                 for key, code, obj, flag in zip(
                     keys, codes, objects, flags, strict=True
@@ -1206,7 +1239,13 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             # A rejected reservation is commonly followed by finish_write.
             # Validate the deduplicated input as usual. A packed transfer
             # can own a native grant even when Python has no writer.
-            missing = dict.fromkeys(keys, L1Error.KEY_NOT_EXIST)
+            missing = (
+                self._read_order(0).success(keys, ObjectKey, L1Error.KEY_NOT_EXIST)
+                if type(keys) is list
+                else None
+            )
+            if missing is None:
+                missing = dict.fromkeys(keys, L1Error.KEY_NOT_EXIST)
             keys = list(missing)
             batch = self._batch(keys)
             if self._core._staging_empty():
@@ -1221,6 +1260,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             else None
         )
         distinct = None
+        order = None
         leases: list[_RustLeasedMemoryObj | None]
         if (
             pending is not None
@@ -1231,9 +1271,14 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             and self._batch_type._same_identities(keys, pending[1], ObjectKey)
         ):
             keys = pending[1]
+            order = pending[4]
             whole = len(writers) == len(keys)
             if not whole:
-                distinct = dict.fromkeys(keys, L1Error.SUCCESS)
+                distinct = (
+                    order.success(keys, ObjectKey, L1Error.SUCCESS)
+                    if order is not None
+                    else dict.fromkeys(keys, L1Error.SUCCESS)
+                )
             leases = list(writers.values()) if whole and self._listeners else []
             codes, conflicts = self._core._publish_batch(pending[3], pending[2], tag)
         else:
@@ -1294,8 +1339,11 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             and type(tag) is str
             and self._batch_type._same_identities(keys, keys, ObjectKey)
         ):
-            for key in keys:
-                del writers[key]
+            if order is not None:
+                order._retire(keys, writers)
+            else:
+                for key in keys:
+                    del writers[key]
             return distinct
         results = dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
         stored = {}
@@ -1421,7 +1469,20 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
         if not self._staging and not self._listeners and not self._event_bus.enabled:
             self._core.evict_lru(ratio, report=False)
             return
-        self._report_policy_evictions(self._core.evict_lru(ratio))
+        evicted = self._core.evict_lru(ratio)
+        # A concurrent writer on an unrelated key does not require a Python
+        # victim list. Check grants after eviction so that revoked writers
+        # still take the reconciliation path, even without listeners.
+        if (
+            not self._listeners
+            and not self._event_bus.enabled
+            and all(
+                self._writer_batch._all_active(list(writers.values()))
+                for writers in self._staging.values()
+            )
+        ):
+            return
+        self._report_policy_evictions(evicted)
 
     def _report_policy_evictions(
         self, evicted: list[tuple[ObjectKeyIdentity, bool, int | None]]

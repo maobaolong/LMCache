@@ -1216,3 +1216,55 @@ def test_inline_narrowed_read_uses_byte_view(l1: RustDramL1Manager) -> None:
     assert tensor is not None and tensor.dtype == torch.uint8
     assert tensor.tolist() == [97, 98, 99]
     assert l1.finish_read([key])[key] == L1Error.SUCCESS
+
+
+@pytest.mark.parametrize("l1", [3], indirect=True)
+def test_write_order_preserves_identity_and_last_flag(l1: RustDramL1Manager) -> None:
+    first = ObjectKey(b"one", "m", 0, extra_attributes={"request": 1})
+    alias = ObjectKey(identity=first.identity, extra_attributes={"request": 2})
+    second = ObjectKey(b"two", "m", 0)
+    other = ObjectKey(b"three", "m", 0)
+    rows = l1.reserve_write([first, second, alias], [True, False, False], _LAYOUT)
+    assert list(rows) == [alias, second] and next(iter(rows)) is first
+    obj = rows[alias][1]
+    assert obj is not None and not obj.is_temporary
+    l1.reserve_write([other], [False], _LAYOUT)
+    assert l1.finish_write([first, second]) == {
+        first: L1Error.SUCCESS,
+        second: L1Error.SUCCESS,
+    }
+    assert l1.finish_write([other]) == {other: L1Error.SUCCESS}
+    assert all(l1.is_key_evictable(k) for k in rows)
+
+
+@pytest.mark.parametrize("l1", [130], indirect=True)
+def test_ordered_hits_recheck_replaced_rows(l1: RustDramL1Manager) -> None:
+    keys = [ObjectKey(i.to_bytes(4, "big"), "m", 0) for i in range(129)]
+    l1.reserve_write(keys, [False] * len(keys), _LAYOUT)
+    l1.finish_write(keys)
+    assert l1.reserve_prefetch_hits(keys, 1) == list(range(len(keys)))
+    assert l1.read_locked_views(keys) is not None
+    l1.finish_read(keys)
+    l1.delete([keys[0]])
+    replacement = ObjectKey(b"new", "m", 0)
+    l1.reserve_write([replacement], [False], _LAYOUT)
+    l1.finish_write([replacement])
+    assert l1.reserve_prefetch_hits(keys, 1) == list(range(1, len(keys)))
+    assert l1.read_locked_views(keys) is None
+    assert l1.is_key_evictable(replacement)
+    l1.finish_read(keys[1:])
+    assert l1.get_prefetch_locked_bytes() == 0
+
+
+def test_single_owner_requires_exact_dict_order(l1: RustDramL1Manager) -> None:
+    first, second = (ObjectKey(b, "m", 0) for b in (b"a", b"b"))
+    owners = dict.fromkeys([first, second], l1.l1_manager_id)
+    assert l1.single_owner_keys([first, second], owners) == [first, second]
+    assert l1.single_owner_keys([first, first], owners) is None
+    assert l1.single_owner_keys([second, first], owners) is None
+    assert (
+        l1.single_owner_keys([ObjectKey(identity=first.identity), second], owners)
+        is None
+    )
+    owners[second] = -1
+    assert l1.single_owner_keys([first, second], owners) is None
