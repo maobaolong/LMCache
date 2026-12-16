@@ -4,7 +4,7 @@ use crate::dram_l1::DramLease;
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::PyString;
+use pyo3::types::{PyList, PyString};
 use std::sync::OnceLock;
 
 /// Each read or write owns an independent allocation lease. Only a consumer of tensor
@@ -98,6 +98,47 @@ impl ReadLease {
         self.base
             .checked_add(self.shm_offset())
             .ok_or_else(|| pyo3::exceptions::PyOverflowError::new_err("invalid pool address"))
+    }
+
+    /// Validate a homogeneous group before crossing into Python. Keep all
+    /// leases alive even if another thread changes the caller's list.
+    #[staticmethod]
+    fn _inline_batch(py: Python<'_>, objects: &Bound<'_, PyList>) -> PyResult<Option<Py<PyAny>>> {
+        let mut leases = Vec::with_capacity(objects.len());
+        for obj in objects.iter() {
+            let Ok(lease) = obj.cast_into::<Self>() else {
+                return Ok(None);
+            };
+            leases.push(lease);
+        }
+        let Some(first) = leases.first() else {
+            return Ok(None);
+        };
+        let first = first.borrow();
+        let size = first.handle.used_size();
+        let mut offsets = Vec::with_capacity(leases.len());
+        for obj in &leases {
+            let lease = obj.borrow();
+            if lease.view.get().is_some()
+                || !lease.handle.is_external_reader()
+                || !first.pool.is(&lease.pool)
+                || !first.handle.shares_layout(&lease.handle)
+                || lease.handle.used_size() != size
+                || size > lease.handle.extent()
+            {
+                return Ok(None);
+            }
+            offsets.push(lease.handle.offset());
+        }
+        let frames = first.pool.call_method1(
+            py,
+            pyo3::intern!(py, "_inline_batch"),
+            (first.handle.clone(), offsets),
+        )?;
+        Ok(leases
+            .iter()
+            .all(|lease| lease.borrow().view.get().is_none())
+            .then_some(frames))
     }
 
     /// Only fresh, externally backed reads can bypass the mutable tensor view.

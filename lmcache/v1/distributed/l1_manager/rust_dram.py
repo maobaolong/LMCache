@@ -173,6 +173,25 @@ class _PinnedPool:
             return None
         return shape, dtype, memoryview(self.exporter(handle)).cast("B")[:size]
 
+    def _inline_batch(
+        self, first: "DramLease", offsets: list[int]
+    ) -> list[tuple[torch.Size, torch.dtype, memoryview]] | None:
+        """Snapshot small, equal-layout rows without a ctypes exporter per lease."""
+        size = first.used_size
+        # Limit the extra copy. Larger transfers retain the leased buffer path.
+        if size * len(offsets) > 4 * 1024 * 1024:
+            return None
+        dense = self._inline_buffer(first)
+        if dense is None:
+            return None
+        shape, dtype, _ = dense
+        data = memoryview(self.allocator.buffer.numpy()).cast("B")
+        # Only copy the payload. No view of the pool or its padding may escape.
+        return [
+            (shape, dtype, memoryview(data[start : start + size].tobytes()))
+            for start in offsets
+        ]
+
     def _read_tensor(self, handle: "DramLease") -> torch.Tensor | None:
         # A pristine read has no mutable view state. Give the returned
         # storage its own lease instead of retaining Python metadata and
