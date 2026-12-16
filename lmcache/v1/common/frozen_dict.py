@@ -5,6 +5,8 @@
 from collections.abc import Mapping
 from typing import Any, NoReturn, TypeVar, cast
 
+_EMPTY_HASH = hash(frozenset())
+
 K = TypeVar("K")
 V = TypeVar("V")
 
@@ -17,6 +19,8 @@ class FrozenDict(dict[K, V]):
     """
 
     def __hash__(self) -> int:  # type: ignore[override]
+        if type(self) is FrozenDict and not self:
+            return _EMPTY_HASH
         return hash(frozenset(self.items()))
 
     def _immutable(self, *args: object, **kwargs: object) -> NoReturn:

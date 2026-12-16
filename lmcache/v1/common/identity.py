@@ -10,7 +10,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 # First Party
-from lmcache.v1.common.frozen_dict import freeze_dict
+from lmcache.v1.common.frozen_dict import FrozenDict, freeze_dict
 
 
 def validate_identity_tags(tags: Mapping[str, str]) -> None:
@@ -61,10 +61,17 @@ class ObjectKeyIdentity:
             raise ValueError("model_name must not contain '@'")
         if self.object_group_id < 0:
             raise ValueError("object_group_id must be >= 0")
-        if any(char in self.cache_salt for char in "@/\\\x00"):
+        if (type(self.cache_salt) is not str or self.cache_salt) and any(
+            char in self.cache_salt for char in "@/\\\x00"
+        ):
             raise ValueError("cache_salt must not contain '@', '/', '\\' or NUL")
         if len(self.cache_salt) > 128:
             raise ValueError("cache_salt exceeds max length 128")
+        # Empty built-in mappings need neither item validation nor sorting.
+        # Preserve a private snapshot even for the empty case.
+        if type(self.tags) is dict and not self.tags:
+            object.__setattr__(self, "tags", FrozenDict())
+            return
         validate_identity_tags(self.tags)
         object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
 
