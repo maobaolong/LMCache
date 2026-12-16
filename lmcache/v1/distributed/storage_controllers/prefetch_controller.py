@@ -548,6 +548,17 @@ class _AdmissionWakeListener(L1ManagerListener):
     def __init__(self, wake: Callable[[], None]) -> None:
         self._wake = wake
 
+    def wants_key_batch(self, method: str) -> bool:
+        return False
+
+    def on_native_key_count(self, method: str, count: int) -> None:
+        if count and method in (
+            "on_l1_keys_read_finished",
+            "on_l1_keys_deleted_by_manager",
+            "on_l1_keys_write_finished",
+        ):
+            self._wake()
+
     def on_l1_keys_read_finished(self, keys: list[ObjectKey]) -> None:
         if keys:
             self._wake()

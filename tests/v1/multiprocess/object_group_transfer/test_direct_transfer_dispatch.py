@@ -17,6 +17,7 @@ import pytest
 
 # First Party
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
+from lmcache.v1.common.memory_management import HostMemoryBatch
 from lmcache.v1.multiprocess.object_group_transfer import (
     direct_copy,
     direct_transfer_supported,
@@ -192,3 +193,34 @@ def test_dispatch_skips_direct_without_native_support(monkeypatch, native):
     direct.assert_not_called()
     staged.assert_called_once()
     native.direct_copy_format_supported.assert_not_called()
+
+
+def test_direct_batch_uses_regions_without_creating_memory_objects(
+    native: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _cache_context([_FMT_ELIGIBLE])
+    context.lmcache_tokens_per_chunk = 256
+    context.calculate_num_blocks.side_effect = lambda tokens, _: tokens // 16
+    context.kv_layer_groups_manager.get_subchunk_sw_size_tokens = lambda _: 256
+    context.kv_layer_groups_manager.get_attn_desc = lambda: SimpleNamespace(
+        is_full_attention=lambda _: True
+    )
+    batch = MagicMock(spec=HostMemoryBatch)
+    batch.__len__.return_value = 1
+    batch.__iter__.side_effect = AssertionError("materialized a memory object")
+    batch.__getitem__.side_effect = AssertionError("materialized a memory object")
+    batch.host_regions.return_value = [(4096, 16, 64)]
+    monkeypatch.setattr(dispatch, "batch_memcpy_available", lambda: True)
+    dispatch.transfer_kv_per_object_group(
+        context,
+        [],
+        batch,
+        0,
+        1,
+        0,
+        direct_copy.lmcache_native.TransferDirection.D2H,
+        transfer_key="native",
+        block_ids_host=[[1]],
+    )
+    native.DirectCopyObject.assert_called_once_with(4096, 16, 64, 0, [0])
+    native.execute_direct_copy_transfer.assert_called_once()
