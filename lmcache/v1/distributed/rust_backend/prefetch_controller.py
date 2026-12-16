@@ -38,7 +38,11 @@ from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
 from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
     PrefetchPhase,
     PrefetchRequestId,
-    _AdmissionWakeListener,
+)
+from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
+    _AdmissionWakeListener as _BaseAdmissionWakeListener,
+)
+from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
     _build_request,
     _scatter_bitmaps_full_global,
     _tags_allowed,
@@ -57,6 +61,19 @@ from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.platform import (
     create_event_notifier,
 )
+
+
+class _AdmissionWakeListener(_BaseAdmissionWakeListener):
+    def wants_key_batch(self, method: str) -> bool:
+        return False
+
+    def on_native_key_count(self, method: str, count: int) -> None:
+        if count and method in (
+            "on_l1_keys_read_finished",
+            "on_l1_keys_deleted_by_manager",
+            "on_l1_keys_write_finished",
+        ):
+            self._wake()
 
 
 class PrefetchController(_BasePrefetchController):

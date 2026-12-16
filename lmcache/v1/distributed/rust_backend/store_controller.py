@@ -3,6 +3,7 @@
 
 # Standard
 from collections import Counter, OrderedDict, deque
+from collections.abc import Callable
 import threading
 import time
 
@@ -29,7 +30,9 @@ from lmcache.v1.distributed.storage_controllers.store_controller import (
     StoreController as _BaseStoreController,
 )
 from lmcache.v1.distributed.storage_controllers.store_controller import (
-    StoreListener,
+    StoreListener as _BaseStoreListener,
+)
+from lmcache.v1.distributed.storage_controllers.store_controller import (
     _group_keys_by_shape,
     logger,
 )
@@ -43,6 +46,22 @@ from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.platform import (
     create_event_notifier,
 )
+
+
+class StoreListener(_BaseStoreListener):
+    def __init__(self, has_adapters: Callable[[], bool] | None = None) -> None:
+        self._has_adapters = has_adapters
+        self._pending_keys: list[ObjectKey] = []
+        # Keys deleted from L1 since the last pop. A pending key deleted
+        # before the pop leaves ``_pending_keys``.
+        self._deleted_keys: list[ObjectKey] = []
+        self._lock = threading.Lock()
+        self._event_fd = create_event_notifier()
+
+    def wants_key_batch(self, method: str) -> bool:
+        if method in ("on_l1_keys_write_finished", "on_l1_keys_deleted_by_manager"):
+            return self._has_adapters is None or self._has_adapters()
+        return False
 
 
 class StoreController(_BaseStoreController):
@@ -80,7 +99,7 @@ class StoreController(_BaseStoreController):
         self._pending_adapter_ops: list[AddAdapterOp | RemoveAdapterOp] = []
         self._adapter_ctrl_efd = create_event_notifier()
 
-        self._listener = StoreListener()
+        self._listener = StoreListener(lambda: bool(self._l2_adapters))
         self._l1_manager.register_listener(self._listener)
         self._event_bus = get_event_bus()
 

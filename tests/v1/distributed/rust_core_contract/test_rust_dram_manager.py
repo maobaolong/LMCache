@@ -717,6 +717,22 @@ def test_batch_reuse_checks_every_identity_and_never_caches_hits(
     assert l1.reserve_read(keys)[a][0] == L1Error.KEY_NOT_EXIST
 
 
+def test_transfer_regions_preserve_holes_and_current_lengths(
+    l1: RustDramL1Manager,
+) -> None:
+    key = ObjectKey(b"region", "model", 0)
+    batch = l1._batch([key, key])
+    writers = l1._reserve_transfer_batch(batch, _LAYOUT, "store")
+    first = writers.host_regions()[0]
+    assert first is not None and first[1:] == (0, 8)
+    assert not list(writers.materialized_objects())
+    obj = writers[0]
+    assert obj is not None
+    obj.set_used_size(2)
+    assert writers.host_regions() == [(obj.data_ptr, 0, 2), None]
+    l1._finish_transfer_batch(batch, writers, "store", False, None)
+
+
 def test_batch_results_keep_order_grants_and_independent_lifetimes(
     l1: RustDramL1Manager,
 ) -> None:
@@ -820,6 +836,43 @@ def test_read_leases_materialize_once_and_keep_independent_state(
     assert l1.get_memory_usage()[0] == 0
 
 
+def test_native_reads_keep_regions_and_independent_fallbacks(
+    l1: RustDramL1Manager,
+) -> None:
+    key = ObjectKey(b"packed-read", "model", 0)
+    desc = MemoryLayoutDesc(list(_LAYOUT.shapes), list(_LAYOUT.dtypes))
+    _, writer = l1.reserve_write([key], [False], desc)[key]
+    assert writer is not None
+    desc.shapes.clear()
+    desc.dtypes.clear()
+    assert writer.get_shape() == _LAYOUT.shapes[0]
+    writer.set_used_size(4)
+    l1.finish_write([key])
+    del writer
+    batch = l1._batch([key])
+    deadline = time.monotonic() + 10
+    native_deadline = l1.new_native_read_deadline()
+    assert l1.lookup_native_prefix(batch, 0) == 1
+    views = l1.read_native_batch(batch, deadline, native_deadline)
+    assert isinstance(views, list) and len(views) == 1
+    reads = l1._read_transfer_batch(batch, deadline, native_deadline)
+    del views
+    assert reads is not None
+    region = reads.host_regions()[0]
+    assert region is not None and region[1:] == (0, 4)
+    assert not list(reads.materialized_objects())
+    assert not reads._handles
+    reordered = reads.with_positions(2, [1])
+    assert reordered[0] is None and reordered[1] is reads[0]
+    assert reads.handles[0] is reordered.handles[1]
+    assert reads.host_regions()[0] == region
+    l1.finish_native_read(batch, deadline, native_deadline)
+    l1.delete([key])
+    assert l1.get_memory_usage()[0] == 4096
+    del reads, reordered
+    assert l1.get_memory_usage()[0] == 0
+
+
 def test_batch_cache_releases_displaced_identities(l1: RustDramL1Manager) -> None:
     keys = [ObjectKey(chunk, "model", 0) for chunk in (b"a", b"b", b"c")]
     old = weakref.ref(keys[1].identity)
@@ -903,6 +956,20 @@ def test_hot_reads_revalidate_order_and_never_own_requests(
     anchor = weakref.ref(keys[0])
     del keys
     assert anchor() is None
+
+
+def test_unowned_public_commit_distinguishes_transfer_writer(
+    l1: RustDramL1Manager,
+) -> None:
+    key = ObjectKey(b"transfer", "model", 0)
+    assert l1.finish_write([key, key]) == {key: L1Error.KEY_NOT_EXIST}
+    batch = l1._batch([key])
+    writers = l1.reserve_write_batch(batch, _LAYOUT, "store")
+    assert isinstance(writers, list)
+    assert l1.finish_write([key], "store") == {key: L1Error.KEY_IN_WRONG_STATE}
+    assert l1.finish_write([key]) == {key: L1Error.KEY_NOT_EXIST}
+    l1.finish_write_batch(batch, writers, "store", False, None)
+    assert l1.finish_write([key], "store") == {key: L1Error.KEY_NOT_EXIST}
 
 
 def test_policy_keys_preserve_tags_and_private_snapshots(l1: RustDramL1Manager) -> None:

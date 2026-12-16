@@ -257,9 +257,30 @@ pub(super) struct DramLease {
     access: Access,
 }
 
+type HostRegion = (usize, usize, usize);
+
+#[pyfunction]
+pub(super) fn _host_regions(
+    handles: Vec<Option<PyRef<'_, DramLease>>>,
+    base: usize,
+) -> PyResult<Vec<Option<HostRegion>>> {
+    handles
+        .into_iter()
+        .map(|handle| handle.map(|h| h.host_region(base)).transpose())
+        .collect()
+}
+
 impl DramLease {
     pub(super) fn is_external_reader(&self) -> bool {
         matches!(self.access, Access::ExternalRead)
+    }
+
+    fn host_region(&self, base: usize) -> PyResult<HostRegion> {
+        let offset = self.offset();
+        let ptr = base
+            .checked_add(offset)
+            .ok_or_else(|| PyValueError::new_err("invalid pool address"))?;
+        Ok((ptr, offset, self.used_size()))
     }
 }
 
@@ -297,6 +318,29 @@ impl WriterBatch {
     #[new]
     fn new() -> Self {
         Self::default()
+    }
+}
+
+/// This vector retains every block across a packed transfer. Compatibility
+/// callers can request individual handles without re-running the lookup.
+#[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
+pub(super) struct PackedReads(Vec<DramLease>);
+
+#[pymethods]
+impl PackedReads {
+    fn __len__(&self) -> usize {
+        self.0.len()
+    }
+
+    fn handles(&self) -> Vec<DramLease> {
+        self.0.clone()
+    }
+
+    fn host_regions(&self, base: usize) -> PyResult<Vec<HostRegion>> {
+        self.0
+            .iter()
+            .map(|handle| handle.host_region(base))
+            .collect()
     }
 }
 
@@ -722,9 +766,18 @@ impl ResidentIndex {
 }
 
 impl ResidentShard {
-    fn release(&mut self, key: ObjectKeyRef<'_>, hash: u64, count: usize) -> (u32, Option<usize>) {
+    fn release(
+        &mut self,
+        key: ObjectKeyRef<'_>,
+        hash: u64,
+        count: usize,
+        deadline: Option<Instant>,
+    ) -> (u32, Option<usize>) {
         let shard = self;
         let now = Instant::now();
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            return (Code::WrongState as u32, None);
+        }
         let RawEntryMut::Occupied(mut row) = shard
             .entries
             .raw_entry_mut_v1()
@@ -765,6 +818,9 @@ impl ResidentShard {
         }
     }
 }
+
+#[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
+pub(super) struct NativeReadDeadline(Instant);
 
 struct Index {
     resident: ResidentIndex,
@@ -1146,6 +1202,33 @@ impl RustDramL1 {
         }))
     }
 
+    /// Keep per-key outcome tuples inside Rust for the manager bridge.
+    #[pyo3(signature = (batch, size, temporary, tag, allow_resident, layout))]
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_writer_arrays(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        size: usize,
+        temporary: Vec<bool>,
+        tag: &str,
+        allow_resident: bool,
+        layout: Py<PyAny>,
+    ) -> PyResult<(Vec<u32>, Vec<Option<DramLease>>)> {
+        Ok(self
+            .reserve_write(
+                py,
+                batch,
+                size,
+                temporary,
+                tag,
+                allow_resident,
+                Some(layout),
+            )?
+            .into_iter()
+            .unzip())
+    }
+
     /// Keep the exact writer grant inside the returned object. The Python
     /// compatibility view is needed only for tensor/metadata access.
     #[allow(clippy::too_many_arguments)]
@@ -1339,6 +1422,70 @@ impl RustDramL1 {
         read_locks: usize,
     ) -> Vec<Outcome<Reader>> {
         readers(self.read_outcomes(py, batch, Some(read_locks.clamp(1, 128))))
+    }
+
+    /// Capture the cutoff before locking keys, so an old request cannot release
+    /// another reader's locks when it waits behind a busy shard.
+    fn new_read_deadline(&self) -> NativeReadDeadline {
+        NativeReadDeadline(Instant::now() + self.read_ttl)
+    }
+
+    /// Lock the uncached suffix through the first miss and touch the full hit prefix.
+    fn lookup_prefix(&self, py: Python<'_>, batch: &ObjectKeyBatch, covered: usize) -> usize {
+        py.detach(|| {
+            let state = self.state.read().unwrap();
+            let resident = &state.resident;
+            let mut found = 0;
+            // A complete lookup can also supply the ordered read plan. No
+            // hints cross a slice, a covered prefix or a missing row.
+            let mut plan =
+                (covered == 0 && batch.len() >= RESIDENT_SHARDS && batch.slots.get().is_none())
+                    .then(|| Vec::with_capacity(batch.len().min(4096)));
+            for key in batch.keys().skip(covered) {
+                let (index, hash) = resident.locate(key);
+                let mut shard = resident.shards[index].write().unwrap();
+                let RawEntryMut::Occupied(mut row) = shard
+                    .entries
+                    .raw_entry_mut_v1()
+                    .from_key_hashed_nocheck(hash, &key)
+                else {
+                    break;
+                };
+                if let Some(slots) = &mut plan {
+                    if !row.get().temporary {
+                        slots.push(ReadSlot {
+                            shard: index,
+                            row: row.index(),
+                            serial: row.get().serial,
+                        });
+                    }
+                }
+                let entry = row.get_mut();
+                let now = Instant::now();
+                entry.lock_read(now, self.read_ttl, 1);
+                if !entry.prefetched && entry.is_locked(now) {
+                    entry.prefetched = true;
+                    if let hashbrown::hash_map::RawEntryMut::Vacant(slot) = shard
+                        .prefetched
+                        .raw_entry_mut()
+                        .from_key_hashed_nocheck(hash, &key)
+                    {
+                        slot.insert_hashed_nocheck(hash, key.into_owned(), ());
+                    }
+                }
+                found += 1;
+            }
+            if let Some(slots) = plan {
+                if slots.len() == batch.len() {
+                    let _ = batch.slots.set(slots);
+                }
+            }
+            if let Some(policy) = state.eviction.lock().unwrap().as_mut() {
+                // Recency runs in reverse so earlier chunks survive longer.
+                policy.record("touched", batch.keys().take(covered.saturating_add(found)));
+            }
+            found
+        })
     }
 
     /// Acquire prefetch read locks and return the hit positions in input order.
@@ -1548,15 +1695,29 @@ impl RustDramL1 {
         Ok(results.dict)
     }
 
-    /// Move validated grants into individual leases after releasing every shard.
+    #[pyo3(signature = (batch, deadline=None))]
+    fn packed_reads(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        deadline: Option<&NativeReadDeadline>,
+    ) -> Option<PackedReads> {
+        self.read_locked_leases(py, batch, deadline)
+            .map(PackedReads)
+    }
+
+    /// Keep the ordered transaction identical to packed_reads. Move the
+    /// validated grants into individual leases after releasing every shard.
+    #[pyo3(signature = (batch, pool, base, deadline=None))]
     fn _ordered_views(
         &self,
         py: Python<'_>,
         batch: &ObjectKeyBatch,
         pool: &Bound<'_, PyAny>,
         base: usize,
+        deadline: Option<&NativeReadDeadline>,
     ) -> PyResult<Option<Vec<Py<ReadLease>>>> {
-        self.read_locked_leases(py, batch)
+        self.read_locked_leases(py, batch, deadline)
             .map(|handles| {
                 handles
                     .into_iter()
@@ -1567,7 +1728,14 @@ impl RustDramL1 {
     }
 
     /// Export ordered leases only when the entire batch is read locked.
-    fn read_locked_leases(&self, py: Python<'_>, batch: &ObjectKeyBatch) -> Option<Vec<DramLease>> {
+    #[pyo3(signature = (batch, deadline=None))]
+    fn read_locked_leases(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        deadline: Option<&NativeReadDeadline>,
+    ) -> Option<Vec<DramLease>> {
+        let deadline = deadline.map(|deadline| deadline.0);
         py.detach(|| {
             let state = self.state.read().unwrap();
             let resident = &state.resident;
@@ -1576,7 +1744,7 @@ impl RustDramL1 {
             // time or hold the outer write lock. Keep small reads local.
             let guards = (batch.len() >= RESIDENT_SHARDS)
                 .then(|| resident.shards.each_ref().map(|lock| lock.read().unwrap()));
-            let mut expires = None::<Instant>;
+            let mut expires = deadline;
             let mut handles = Vec::with_capacity(batch.len().min(4096));
             // Slots are positional hints. A moved or replaced row must
             // resolve through its key, even if the old slot is locked.
@@ -1628,7 +1796,7 @@ impl RustDramL1 {
         batch: &ObjectKeyBatch,
         read_locks: usize,
     ) -> PyResult<Vec<(u32, Option<usize>)>> {
-        self.release_reads(py, batch, read_locks)
+        self.release_reads(py, batch, read_locks, None)
     }
 
     /// Public ObjectKey calls already serialize on the manager. Borrow the
@@ -1665,7 +1833,7 @@ impl RustDramL1 {
                 let (code, size) = state.resident.shards[shard]
                     .get_mut()
                     .unwrap()
-                    .release(key, hash, count);
+                    .release(key, hash, count, None);
                 if let Some(size) = size {
                     removed.push((pos, size));
                     state.forget_absent_key(key);
@@ -1678,13 +1846,15 @@ impl RustDramL1 {
     }
 
     /// Return dense status codes and the positions and sizes of deleted objects.
+    #[pyo3(signature = (batch, read_locks, deadline=None))]
     fn finish_read_arrays(
         &self,
         py: Python<'_>,
         batch: &ObjectKeyBatch,
         read_locks: usize,
+        deadline: Option<&NativeReadDeadline>,
     ) -> PyResult<ReleasedReads> {
-        let outcomes = self.release_reads(py, batch, read_locks)?;
+        let outcomes = self.release_reads(py, batch, read_locks, deadline.map(|value| value.0))?;
         let mut codes = Vec::with_capacity(outcomes.len());
         let mut deleted = Vec::new();
         for (position, (code, size)) in outcomes.into_iter().enumerate() {
@@ -2033,6 +2203,7 @@ impl RustDramL1 {
         py: Python<'_>,
         batch: &ObjectKeyBatch,
         read_locks: usize,
+        deadline: Option<Instant>,
     ) -> PyResult<Vec<(u32, Option<usize>)>> {
         if !self.external {
             return Err(PyRuntimeError::new_err(
@@ -2048,7 +2219,7 @@ impl RustDramL1 {
                 .map(|key| {
                     let (shard, hash) = resident.locate(key);
                     let mut shard = resident.shards[shard].write().unwrap();
-                    let (code, removed) = shard.release(key, hash, count);
+                    let (code, removed) = shard.release(key, hash, count, deadline);
                     drop(shard);
                     if removed.is_some() && !state.staging.contains_key(&key) {
                         if let Some(policy) = state.eviction.lock().unwrap().as_mut() {

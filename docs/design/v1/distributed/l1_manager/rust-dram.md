@@ -52,3 +52,32 @@ Disjoint writes sharing a tag may finish in either order. Up to 16 batch
 snapshots accelerate exact commits. A partial commit, retry or changed
 order falls back to the live staging table. Native grant checks always
 decide whether a write may publish.
+
+## Opt-in storage and multiprocess modules
+
+The standard parser, factory and server entry point keep their original
+behavior. Applications that construct their own storage stack can select
+the separate backend explicitly.
+
+```python
+from lmcache.v1.distributed.rust_backend.config import parse_args
+from lmcache.v1.distributed.rust_backend.storage_manager import StorageManager
+
+config = parse_args([
+    "--storage-manager", "rust",
+    "--eviction-policy", "LRU",
+    "--l1-manager", '{"type":"DRAM","tag":"host","size_gb":1,'
+                    '"implementation":"rust","use_lazy":false,'
+                    '"eviction_implementation":"rust"}',
+])
+storage = StorageManager(config)
+storage.close()
+```
+
+For packed requests, add `--native-request-keys` to this parser's arguments.
+Use the `MPCacheServerContext`, `LookupModule` and
+`LMCacheDrivenTransferModule` from `lmcache.v1.multiprocess.rust_backend`
+together. The context constructs its own storage manager. See
+`tests/v1/multiprocess/test_native_request_keys.py` for the registration,
+request server and shutdown sequence. The CPU test substitutes the device
+transfer and checks the request lifetime through gRPC.
