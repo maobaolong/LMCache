@@ -937,6 +937,22 @@ def test_hot_reads_revalidate_order_and_never_own_requests(
     assert anchor() is None
 
 
+def test_policy_keys_preserve_tags_and_private_snapshots(l1: RustDramL1Manager) -> None:
+    # First Party
+    from lmcache.v1.distributed.l1_manager.rust_dram import _policy_key
+
+    empty = ObjectKey(b"a", "m", 3, 7, "tenant")
+    tagged = ObjectKey(b"a", "m", 3, 7, "tenant", tags={"zone": "us"})
+    batch = l1._batch([empty, tagged])
+    assert not batch[0].has_tags and batch[1].has_tags
+    assert _policy_key(batch[0]) == empty
+    assert (
+        _policy_key(batch[0]).identity.tags is not _policy_key(batch[0]).identity.tags
+    )
+    assert _policy_key(batch[1]) == tagged
+    assert _policy_key(tagged.identity) == tagged
+
+
 def test_batch_with_digest_subclass_does_not_retain_tail_identity(
     l1: RustDramL1Manager,
 ) -> None:

@@ -27,7 +27,11 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
 )
-from lmcache.v1.distributed.config import L1ManagerConfig
+from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
+    L1EvictionImplementation,
+    L1ManagerConfig,
+)
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import (
     L1ManagerInterface,
@@ -35,8 +39,11 @@ from lmcache.v1.distributed.internal_api import (
     L1MemoryDesc,
     L1ObjectMeta,
     L1OperationResult,
+    L1PolicyBoundary,
+    L1PolicyEvent,
 )
 from lmcache.v1.distributed.l1_manager.base import (
+    BaseL1Manager,
     l1_mgr_synchronized,
     next_l1_manager_id,
     validate_read_locks,
@@ -280,7 +287,7 @@ def _queue_read(func):
     return wrapper
 
 
-class RustDramL1Manager(L1ManagerInterface):
+class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
     """Use the Rust state machine with the existing Python L1 interface.
 
     Only staging buffers need a Python table for write completion and pin
@@ -289,6 +296,8 @@ class RustDramL1Manager(L1ManagerInterface):
 
     def __init__(self, config: L1ManagerConfig) -> None:
         """Create a private host pool and hand its allocation geometry to Rust."""
+        if isinstance(config, DRAML1ManagerConfig):
+            config.validate_implementation()
         memory = config.memory_config
         if config.gds_l1_config is not None or memory.devdax_path:
             raise ValueError("Rust DRAM requires a DRAM pool")
@@ -348,6 +357,7 @@ class RustDramL1Manager(L1ManagerInterface):
             config.read_ttl_seconds * 1000,
             external=True,
             segment=pinned_pool_segment_bytes(size),
+            eviction=self.eviction_implementation,
         )
         self._pool: _PinnedPool | None = _PinnedPool(
             MixedMemoryAllocator(size, align_bytes=alignment), self._l1_manager_id
@@ -360,6 +370,7 @@ class RustDramL1Manager(L1ManagerInterface):
         self._event_bus = get_event_bus()
         self._staging: dict[str, dict[ObjectKey, _RustLeasedMemoryObj]] = {}
         self._quarantine: list[_RustLeasedMemoryObj] = []
+        BaseL1Manager._register_gauges(self)
 
     @property
     def l1_manager_id(self) -> int:
@@ -1026,9 +1037,63 @@ class RustDramL1Manager(L1ManagerInterface):
     ) -> dict[ObjectKey, L1Error]:
         return self._delete(list(dict.fromkeys(keys)), force=force, clear=False)
 
+    @property
+    def eviction_implementation(self) -> L1EvictionImplementation:
+        """Identify the configured eviction implementation."""
+        if isinstance(self._config, DRAML1ManagerConfig):
+            return self._config.eviction_implementation
+        return "python"
+
+    @l1_mgr_synchronized
+    def poll_policy_events(self) -> list[L1PolicyEvent]:
+        """Drain native policy events with keys and their command versions."""
+        return [
+            (kind, [(_policy_key(identity), version) for identity, version in keys])
+            for kind, keys in self._core.poll_policy_events()
+        ]
+
+    @l1_mgr_synchronized
+    def apply_eviction(self, commands: list[tuple[ObjectKey, int]]) -> None:
+        """Discard current, unlocked versions from a Python policy's batch."""
+        if commands:
+            keys, versions = zip(*commands, strict=True)
+            self._report_policy_evictions(
+                self._core.apply_eviction(self._batch(keys), list(versions))
+            )
+
+    @l1_mgr_synchronized
+    def evict_lru(self, ratio: float) -> None:
+        """Run native LRU and notify existing L1 observers of its deletions."""
+        if not self._staging and not self._listeners and not self._event_bus.enabled:
+            self._core.evict_lru(ratio, report=False)
+            return
+        self._report_policy_evictions(self._core.evict_lru(ratio))
+
+    def _report_policy_evictions(
+        self, evicted: list[tuple[ObjectKeyIdentity, bool, int | None]]
+    ) -> None:
+        if (
+            not self._staging
+            and not self._listeners
+            and not self._event_bus.has_subscribers(EventType.L1_KEYS_EVICTED)
+        ):
+            return
+        removed, expired = {}, []
+        for identity, absent, size in evicted:
+            key = _policy_key(identity)
+            self._prune_staging(key)
+            if size is not None:
+                removed[key] = size
+            elif absent:
+                expired.append(key)
+        self._report_deleted(removed)
+        self._notify("on_l1_keys_deleted_by_manager", None, expired)
+
     @_queue_read
     @l1_mgr_synchronized
     def touch_keys(self, keys: list[ObjectKey]) -> None:
+        if self.eviction_implementation != "python":
+            self._core.touch_policy_keys(self._batch(keys))
         self._notify("on_l1_keys_accessed", EventType.L1_KEYS_ACCESSED, keys)
 
     @l1_mgr_synchronized
@@ -1102,3 +1167,4 @@ class RustDramL1Manager(L1ManagerInterface):
             self._recent = None
             self._staging.clear()
             self._quarantine.clear()
+            BaseL1Manager._unregister_gauges(self._l1_manager_id)
