@@ -286,6 +286,41 @@ def test_native_eviction_uses_current_resident_index_after_reset() -> None:
         assert l1.residents(batch) == [8, None]
 
 
+def test_ordered_read_leases_across_shards_and_duplicate_positions() -> None:
+    n = 256
+    l1 = native.RustDramL1(n * 8, alignment=8, external=True, eviction="rust")
+    hashes = [i.to_bytes(32, "little") for i in range(n)]
+    batch = native.ObjectKeyBatch(hashes, [0], "model")
+    reservations = l1.reserve_write(batch, 1, [False] * n, layout=object())
+    writers = [handle for _, handle in reservations]
+    l1.finish_write(batch, writers)
+    positions = [*reversed(range(n)), 42, 0, 42]
+    selected = batch.select(positions)
+    assert all(code == L1Error.SUCCESS.value for code, _ in l1.reserve_read(selected))
+    leases = l1.read_locked_leases(selected)
+    assert [lease.offset for lease in leases] == [writers[i].offset for i in positions]
+    # The same positions can point at a different generation in a second
+    # index. Validate the resident serial before trusting the saved row.
+    other = native.RustDramL1(n * 8, alignment=8, external=True, eviction="rust")
+    reverse = batch[::-1]
+    grants = other.reserve_write(reverse, 1, [False] * n, layout=object())
+    reverse_writers = [handle for _, handle in grants]
+    other.finish_write(reverse, reverse_writers)
+    other.reserve_read(reverse)
+    again = other.read_locked_leases(selected)
+    assert [lease.offset for lease in again] == [
+        reverse_writers[n - 1 - i].offset for i in positions
+    ]
+    other.finish_read_arrays(reverse, 1)
+    assert other.read_locked_leases(selected) is None
+
+    l1.finish_read_arrays(selected[:1], 1)
+    assert l1.read_locked_leases(selected) is None
+    assert l1.read_locked_leases(selected[::-1]) is None
+    l1.finish_read_arrays(selected[1:], 1)
+    assert l1.prefetch_locked_bytes() == 0
+
+
 def test_recency_slots_reused_after_growth_do_not_revive_removed_keys() -> None:
     n = 512
     l1 = native.RustDramL1(n * 8, alignment=8, external=True, eviction="rust")

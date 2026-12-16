@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
-from typing import Iterator, Optional, cast
+from typing import TYPE_CHECKING, Iterator, Optional, cast
 import threading
 import time
 
@@ -43,6 +43,7 @@ from lmcache.v1.distributed.internal_api import (
     L2AdapterListener,
 )
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_managers
+from lmcache.v1.distributed.l1_manager.rust_dram import RustDramL1Manager
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
@@ -53,7 +54,7 @@ from lmcache.v1.distributed.l2_adapters.reconfiguration import (
 )
 from lmcache.v1.distributed.l2_adapters.serde_wrapper import SerdeL2AdapterWrapper
 from lmcache.v1.distributed.quota_manager import QuotaManager
-from lmcache.v1.distributed.rust_backend.internal_api import L1PolicyBoundary
+from lmcache.v1.distributed.rust_backend.internal_api import L1OrderedReadViews
 from lmcache.v1.distributed.serde import create_serde_processor
 from lmcache.v1.distributed.storage_controllers import (
     L1EvictionController,
@@ -92,6 +93,10 @@ from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxRemoveMode,
 )
 
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed._rust_core import StoragePlanner
+
 logger = init_logger(__name__)
 
 # L1 write tag for every object reserved through this manager. Sharing one
@@ -126,6 +131,21 @@ def _validate_write_targets(
         raise ValueError("The write policy must place every key exactly once")
 
 
+def _create_native_planner(
+    config: StorageManagerConfig, owners: list[int]
+) -> "StoragePlanner | None":
+    if config.storage_implementation == "python":
+        return None
+    try:
+        # First Party
+        from lmcache.v1.distributed._rust_core import StoragePlanner
+    except ImportError as exc:
+        raise RuntimeError(
+            "Rust StorageManager requires the LMCache Rust core extension"
+        ) from exc
+    return StoragePlanner(owners)
+
+
 class StorageManager:
     def __init__(self, config: StorageManagerConfig) -> None:
         """Create the configured L1 managers and their affinity-bound L2 controllers.
@@ -150,7 +170,12 @@ class StorageManager:
                 cleanup.callback(manager.close)
 
             self._l1_managers_by_id = {m.l1_manager_id: m for m in self._l1_managers}
-            self._l1_by_tag = {m.config.tag: m for m in self._l1_managers}
+            self._planner = _create_native_planner(
+                config, list(self._l1_managers_by_id)
+            )
+            self._native_storage = self._planner is not None or any(
+                isinstance(manager, RustDramL1Manager) for manager in self._l1_managers
+            )
 
             self._write_policy = create_write_policy(config.write_policy)
 
@@ -234,9 +259,7 @@ class StorageManager:
 
             make_store: Callable[..., StoreController] = StoreController
             make_prefetch: Callable[..., PrefetchController] = PrefetchController
-            if config.controller_implementation != "python" or any(
-                isinstance(manager, L1PolicyBoundary) for manager in self._l1_managers
-            ):
+            if config.controller_implementation != "python" or self._native_storage:
                 # First Party
                 from lmcache.v1.distributed.rust_backend.prefetch_controller import (
                     PrefetchController as NativePrefetch,
@@ -249,7 +272,9 @@ class StorageManager:
                     NativeStore, implementation=config.controller_implementation
                 )
                 make_prefetch = partial(
-                    NativePrefetch, implementation=config.controller_implementation
+                    NativePrefetch,
+                    implementation=config.controller_implementation,
+                    resolve_affinity=self._l2_owner_id,
                 )
 
             # Storage controllers:
@@ -261,8 +286,7 @@ class StorageManager:
                 descriptors = [
                     d
                     for d in self._adapter_descriptors.values()
-                    if resolve_l1_affinity(d.config, self._l1_by_tag)
-                    == manager.config.tag
+                    if self._l2_owner_id(d.config) == manager.l1_manager_id
                 ]
                 controller = make_store(
                     manager,
@@ -330,17 +354,35 @@ class StorageManager:
                 or did not place every key exactly once.
         """
         targets = self._write_policy.select_write_targets(keys, self._l1_managers)
-        _validate_write_targets(keys, targets, self._l1_managers_by_id)
+        plan = self._plan_write_targets(keys, targets)
         reserve_result: dict[ObjectKey, L1OperationResult] = {}
-        for owner, group in targets.items():
-            reserve_result.update(
-                self._l1_managers_by_id[owner].reserve_write(
+        completed: list[tuple[int, dict[ObjectKey, L1OperationResult]]] = []
+        try:
+            for owner, group in plan:
+                outcomes = self._l1_managers_by_id[owner].reserve_write(
                     keys=group,
                     is_temporary=[is_temporary] * len(group),
                     layout_desc=layout_desc,
                     tag=_L1_WRITE_TAG,
                 )
-            )
+                if self._native_storage:
+                    completed.append((owner, outcomes))
+                reserve_result.update(outcomes)
+        except Exception:
+            for owner, outcomes in reversed(completed):
+                reserved = [
+                    key for key, (_, obj) in outcomes.items() if obj is not None
+                ]
+                if reserved:
+                    try:
+                        self._l1_managers_by_id[owner].finish_write_and_delete(
+                            reserved, tag=_L1_WRITE_TAG
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Could not roll back reservations on L1 %d", owner
+                        )
+            raise
 
         # Report in request order, whatever grouping the policy chose.
         result = {k: m for k in keys if (m := reserve_result[k][1]) is not None}
@@ -432,6 +474,64 @@ class StorageManager:
                 group, tag=_L1_WRITE_TAG
             )
 
+    def _read_prefetched_batch(
+        self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, int] | None
+    ) -> tuple[list[ObjectKey], list[MemoryObj], list[ObjectKey]]:
+        if self._native_storage:
+            ordered = self._read_ordered_views(keys, l1_owners)
+            if ordered is not None:
+                return ordered[0], ordered[1], []
+        read_results = self._read_objects(keys, l1_owners)
+        good_keys: list[ObjectKey] = []
+        good_objs: list[MemoryObj] = []
+        bad_keys: list[ObjectKey] = []
+        not_found_keys: list[ObjectKey] = []
+        write_locked_keys: list[ObjectKey] = []
+        for k, (e, o) in read_results.items():
+            if o is None:
+                logger.error(
+                    "Failed to read prefetched object %s from L1 storage: %s",
+                    k,
+                    strerror(e),
+                )
+                bad_keys.append(k)
+                if e == L1Error.KEY_NOT_EXIST:
+                    not_found_keys.append(k)
+                elif e == L1Error.KEY_NOT_READABLE:
+                    write_locked_keys.append(k)
+                continue
+
+            good_keys.append(k)
+            good_objs.append(o)
+
+        # L1 read-failure anomaly reporting: unsafe_read is required to be
+        # called post-reserve_read, so any failure here is a lock/eviction
+        # race, not a normal cache miss.
+        if not_found_keys:
+            self._event_bus.publish(
+                Event(
+                    event_type=EventType.L1_READ_FAILED,
+                    metadata={
+                        "during": "l1_retrieve",
+                        "reason": "not_found",
+                        "keys": not_found_keys,
+                    },
+                )
+            )
+        if write_locked_keys:
+            self._event_bus.publish(
+                Event(
+                    event_type=EventType.L1_READ_FAILED,
+                    metadata={
+                        "during": "l1_retrieve",
+                        "reason": "write_locked",
+                        "keys": write_locked_keys,
+                    },
+                )
+            )
+
+        return good_keys, good_objs, bad_keys
+
     @contextmanager
     def read_prefetched_results(
         self,
@@ -470,57 +570,8 @@ class StorageManager:
                 "StorageManager.read_prefetched_results.__enter__",
                 {"keys": keys},
             )
-        read_results = self._read_objects(keys, l1_owners)
-        good_keys: list[ObjectKey] = []
-        good_objs: list[MemoryObj] = []
-        bad_keys: list[ObjectKey] = []
-        not_found_keys: list[ObjectKey] = []
-        write_locked_keys: list[ObjectKey] = []
-        all_good = True
-        for k, (e, o) in read_results.items():
-            if o is None:
-                logger.error(
-                    "Failed to read prefetched object %s from L1 storage: %s",
-                    k,
-                    strerror(e),
-                )
-                bad_keys.append(k)
-                all_good = False
-                if e == L1Error.KEY_NOT_EXIST:
-                    not_found_keys.append(k)
-                elif e == L1Error.KEY_NOT_READABLE:
-                    write_locked_keys.append(k)
-                continue
-
-            good_keys.append(k)
-            good_objs.append(o)
-
-        # L1 read-failure anomaly reporting: unsafe_read is required to be
-        # called post-reserve_read, so any failure here is a lock/eviction
-        # race, not a normal cache miss.
-        if not_found_keys:
-            self._event_bus.publish(
-                Event(
-                    event_type=EventType.L1_READ_FAILED,
-                    metadata={
-                        "during": "l1_retrieve",
-                        "reason": "not_found",
-                        "keys": not_found_keys,
-                    },
-                )
-            )
-        if write_locked_keys:
-            self._event_bus.publish(
-                Event(
-                    event_type=EventType.L1_READ_FAILED,
-                    metadata={
-                        "during": "l1_retrieve",
-                        "reason": "write_locked",
-                        "keys": write_locked_keys,
-                    },
-                )
-            )
-
+        good_keys, good_objs, bad_keys = self._read_prefetched_batch(keys, l1_owners)
+        all_good = not bad_keys
         successfully_yielded = False
 
         try:
@@ -680,6 +731,15 @@ class StorageManager:
             handle.prefetch_request_id
         )
         task_age = time.monotonic() - handle.submit_time
+        if self._planner is not None:
+            pairs = list(l1_owners.items())
+            ttl = [
+                self._l1_managers_by_id[owner].config.read_ttl_seconds
+                for _, owner in pairs
+            ]
+            return dict(
+                pairs[pos] for pos in self._planner.live_read_positions(task_age, ttl)
+            )
         return {
             key: owner
             for key, owner in l1_owners.items()
@@ -1223,7 +1283,7 @@ class StorageManager:
             # Mirror of the check in add_l1_devdax_device: a single-region
             # adapter may only be added while L1 is exactly one memory region.
             adapter_name = requires_single_l1_memory_region(config)
-            manager = self._l1_by_tag[resolve_l1_affinity(config, self._l1_by_tag)]
+            manager = self._l1_managers_by_id[self._l2_owner_id(config)]
             region_count = (
                 manager.memory_region_count()
                 if isinstance(manager, DevDaxL1Manager)
@@ -1289,10 +1349,7 @@ class StorageManager:
             adapter = self._l2_adapters[adapter_id]
             if adapter_id not in self._closing_adapters:
                 deadline = time.monotonic() + timeout
-                affinity = resolve_l1_affinity(
-                    self._adapter_descriptors[adapter_id].config, self._l1_by_tag
-                )
-                owner = self._l1_by_tag[affinity].l1_manager_id
+                owner = self._l2_owner_id(self._adapter_descriptors[adapter_id].config)
                 store_done = self._store_controllers[owner].request_remove_adapter(
                     adapter_id
                 )
@@ -1419,6 +1476,7 @@ class StorageManager:
         l2_eviction = self._l2_eviction_controller.report_status()
         adapters = [a.report_status() for _id, _desc, a in self._snapshot_adapters()]
         result = {
+            **({"implementation": "rust"} if self._planner is not None else {}),
             "is_healthy": all(
                 c["is_healthy"]
                 for c in [
@@ -1507,7 +1565,9 @@ class StorageManager:
         Raises:
             ValueError: An owner is not registered.
         """
-        if any(owner not in self._l1_managers_by_id for owner, _ in completion):
+        if self._planner is not None:
+            self._validate_native_owners([owner for owner, _ in completion])
+        elif any(owner not in self._l1_managers_by_id for owner, _ in completion):
             raise ValueError("Read completion requires a registered L1 owner")
         if not self.is_multi_l1:
             # Keep single-L1 traces portable across process-local owner IDs.
@@ -1515,24 +1575,6 @@ class StorageManager:
             return
         for owner, keys in completion:
             self.finish_read_prefetched(keys, l1_owners=dict.fromkeys(keys, owner))
-
-    def _group_by_owner(
-        self, keys: list[ObjectKey], owners: Mapping[ObjectKey, int]
-    ) -> dict[int, list[ObjectKey]]:
-        """Group ``keys`` by the L1 manager id ``owners`` assigns them.
-
-        Raises:
-            ValueError: A key has no owner, or its owner is not registered.
-        """
-        groups: dict[int, list[ObjectKey]] = defaultdict(list)
-        for key in keys:
-            owner = owners.get(key)
-            if owner is None or owner not in self._l1_managers_by_id:
-                raise ValueError(
-                    f"Key {key} has no registered L1 owner (owner={owner!r})"
-                )
-            groups[owner].append(key)
-        return groups
 
     def _warn_fanout(self) -> None:
         """Log that an owner-less read is probing every L1."""
@@ -1542,6 +1584,75 @@ class StorageManager:
             "in at most one L1; pass l1_owners from the prefetch result.",
             len(self._l1_managers),
         )
+
+    def _plan_write_targets(
+        self, keys: list[ObjectKey], targets: dict[int, list[ObjectKey]]
+    ) -> list[tuple[int, list[ObjectKey]]]:
+        if self._planner is None:
+            _validate_write_targets(keys, targets, self._l1_managers_by_id)
+            if not self._native_storage:
+                return list(targets.items())
+            if len(set(keys)) != sum(len(set(group)) for group in targets.values()):
+                raise ValueError(
+                    "The write policy must use one L1 manager per distinct key"
+                )
+            return [
+                (owner, list(dict.fromkeys(group))) for owner, group in targets.items()
+            ]
+        slots = {key: pos for pos, key in enumerate(keys)}
+        try:
+            positions = self._planner.plan_writes(
+                [slots[key] for key in keys],
+                [
+                    (owner, [slots.get(key) for key in group])
+                    for owner, group in targets.items()
+                ],
+            )
+        except OverflowError as exc:
+            raise ValueError(
+                "The write policy selected an unregistered L1 manager"
+            ) from exc
+        return [
+            (owner, [targets[owner][pos] for pos in group])
+            for owner, group in positions
+        ]
+
+    def _validate_native_owners(self, owners: list[int | None]) -> None:
+        planner = self._planner
+        if planner is not None:
+            try:
+                planner.validate_owners(owners)
+            except OverflowError as exc:
+                raise ValueError("Operation requires a registered L1 owner") from exc
+
+    def _group_by_owner(
+        self, keys: list[ObjectKey], owners: Mapping[ObjectKey, int]
+    ) -> dict[int, list[ObjectKey]]:
+        """Group ``keys`` by the L1 manager id ``owners`` assigns them.
+
+        Raises:
+            ValueError: A key has no owner, or its owner is not registered.
+        """
+        if self._planner is not None:
+            try:
+                groups_by_position = self._planner.group_owners(
+                    [owners.get(key) for key in keys]
+                )
+            except OverflowError as exc:
+                raise ValueError("Operation requires a registered L1 owner") from exc
+            return {
+                owner: [keys[pos] for pos in positions]
+                for owner, positions in groups_by_position
+            }
+        groups: dict[int, list[ObjectKey]] = defaultdict(list)
+        for key in keys:
+            owner = owners.get(key)
+            if owner is None or owner not in self._l1_managers_by_id:
+                raise ValueError(
+                    f"Key {key} has no registered L1 owner (owner={owner!r})"
+                )
+            groups[owner].append(key)
+        return groups
 
     def _read_groups(
         self, keys: list[ObjectKey], owners: dict[ObjectKey, int] | None
@@ -1557,19 +1668,76 @@ class StorageManager:
             return self._group_by_owner(keys, owners)
         if len(self._l1_managers) == 1:
             return {self._l1_managers[0].l1_manager_id: list(keys)}
+        return {owner: held for owner, held, _, _ in self._probe_unowned(keys) if held}
+
+    def _probe_unowned(
+        self, keys: list[ObjectKey]
+    ) -> Iterator[
+        tuple[int, list[ObjectKey], list[ObjectKey], dict[ObjectKey, L1OperationResult]]
+    ]:
+        """Probe in placement order, carrying only unresolved positions forward."""
         self._warn_fanout()
-        groups: dict[int, list[ObjectKey]] = defaultdict(list)
         pending = list(keys)
         for manager in self._l1_managers:
             if not pending:
                 break
-            results = manager.unsafe_read(pending)
-            held = [k for k in pending if results[k][0] == L1Error.SUCCESS]
-            if held:
-                groups[manager.l1_manager_id].extend(held)
-                held_set = set(held)
-                pending = [k for k in pending if k not in held_set]
-        return groups
+            probe = manager.unsafe_read(pending)
+            if self._planner is None:
+                held: list[ObjectKey] = []
+                remaining: list[ObjectKey] = []
+                for key in pending:
+                    (held if probe[key][0] == L1Error.SUCCESS else remaining).append(
+                        key
+                    )
+            else:
+                successes, misses = self._planner.partition_probe(
+                    [probe[key][0] == L1Error.SUCCESS for key in pending]
+                )
+                held = [pending[i] for i in successes]
+                remaining = [pending[i] for i in misses]
+            yield manager.l1_manager_id, held, remaining, probe
+            pending = remaining
+
+    def _finish_read_objects(
+        self, keys: list[ObjectKey], count: int, owners: dict[ObjectKey, int] | None
+    ) -> dict[ObjectKey, L1Error]:
+        """Release ``count`` read locks per key on the L1 that holds it."""
+        if len(self._l1_managers) == 1:
+            manager = self._l1_managers[0]
+            if isinstance(manager, RustDramL1Manager):
+                ordered = manager.single_owner_keys(keys, owners)
+                if ordered is not None:
+                    return manager.finish_read(ordered, read_locks=count)
+        results: dict[ObjectKey, L1Error] = {key: L1Error.KEY_NOT_EXIST for key in keys}
+        for owner, group in self._read_groups(keys, owners).items():
+            results.update(
+                self._l1_managers_by_id[owner].finish_read(group, read_locks=count)
+            )
+        return results
+
+    def _read_ordered_views(
+        self, keys: list[ObjectKey], owners: dict[ObjectKey, int] | None
+    ) -> tuple[list[ObjectKey], list[MemoryObj]] | None:
+        """Read all hits from a single L1 without building a per-key result map."""
+        if len(self._l1_managers) != 1:
+            return None
+        manager = self._l1_managers[0]
+        if not isinstance(manager, L1OrderedReadViews):
+            return None
+        if (
+            isinstance(manager, RustDramL1Manager)
+            and (ordered := manager.single_owner_keys(keys, owners)) is not None
+        ):
+            views = manager.read_locked_views(ordered)
+            return None if views is None else (ordered, views)
+        unique_keys = list(dict.fromkeys(keys))
+        if owners is not None:
+            if self._planner is not None:
+                self._validate_native_owners([owners.get(key) for key in unique_keys])
+            elif any(owners.get(key) != manager.l1_manager_id for key in unique_keys):
+                return None  # The general path reports invalid or missing owners.
+        views = manager.read_locked_views(unique_keys)
+        return None if views is None else (unique_keys, views)
 
     def _read_objects(
         self, keys: list[ObjectKey], owners: dict[ObjectKey, int] | None
@@ -1588,34 +1756,20 @@ class StorageManager:
             for owner, group in self._read_groups(keys, owners).items():
                 results.update(self._l1_managers_by_id[owner].unsafe_read(group))
             return results
-        self._warn_fanout()
-        pending = list(keys)
-        for manager in self._l1_managers:
-            if not pending:
-                break
-            probe = manager.unsafe_read(pending)
-            still_pending: list[ObjectKey] = []
+        for _, held, pending, probe in self._probe_unowned(keys):
+            for key in held:
+                results[key] = probe[key]
             for key in pending:
-                err, obj = probe[key]
-                if err == L1Error.SUCCESS:
-                    results[key] = (err, obj)
-                    continue
-                if err == L1Error.KEY_NOT_READABLE:
-                    results[key] = (err, None)
-                still_pending.append(key)
-            pending = still_pending
+                if probe[key][0] == L1Error.KEY_NOT_READABLE:
+                    results[key] = (L1Error.KEY_NOT_READABLE, None)
         return results
 
-    def _finish_read_objects(
-        self, keys: list[ObjectKey], count: int, owners: dict[ObjectKey, int] | None
-    ) -> dict[ObjectKey, L1Error]:
-        """Release ``count`` read locks per key on the L1 that holds it."""
-        results: dict[ObjectKey, L1Error] = {key: L1Error.KEY_NOT_EXIST for key in keys}
-        for owner, group in self._read_groups(keys, owners).items():
-            results.update(
-                self._l1_managers_by_id[owner].finish_read(group, read_locks=count)
-            )
-        return results
+    def _l2_owner_id(self, config: L2AdapterConfigBase) -> int:
+        return resolve_l1_affinity(
+            config,
+            self._l1_managers_by_id,
+            select_index=self._planner.affinity if self._planner is not None else None,
+        )
 
     def _devdax_l1(self) -> DevDaxL1Manager:
         """Return the one Device-DAX L1 the ``/reconfigure/dax/l1`` routes act on.
@@ -1679,7 +1833,7 @@ class StorageManager:
         Raises:
             ValueError: If no L1 has the memory tags the adapter wants.
         """
-        manager = self._l1_by_tag[resolve_l1_affinity(config, self._l1_by_tag)]
+        manager = self._l1_managers_by_id[self._l2_owner_id(config)]
         adapter_id = self._next_adapter_id
         self._next_adapter_id += 1
         adapter: L2AdapterInterface = create_l2_adapter(
