@@ -187,8 +187,79 @@ def test_published_payload_uses_the_step_two_read_handle() -> None:
     assert core.memory_usage() == (0, 8)
 
 
+def test_queued_eviction_rejects_stale_and_locked_commands() -> None:
+    l1 = native.RustDramL1(32, alignment=8, eviction="queued")
+    batch = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    handles = [handle for _, handle in l1.reserve_write(batch, 1, [False, False])]
+    for handle in handles:
+        handle.write(b"x")
+    l1.finish_write(batch, handles)
+    (created,) = [
+        events for kind, events in l1.poll_policy_events() if kind == "created"
+    ]
+    versions = [version for _, version in created]
+
+    _, reader = l1.reserve_read(batch[1:])[0]
+    l1.touch_policy_keys(batch[:1])
+    assert l1.apply_eviction(batch, versions) == []
+    l1.finish_read(batch[1:], [reader])
+
+    ((_, touched),) = l1.poll_policy_events()
+    assert len(l1.apply_eviction(batch[:1], [touched[0][1]])) == 1
+    _, replacement = l1.reserve_write(batch[:1], 1, [False])[0]
+    replacement.write(b"y")
+    l1.finish_write(batch[:1], [replacement])
+    assert l1.apply_eviction(batch[:1], [touched[0][1]]) == []
+    assert l1.residents(batch) == [1, 1]
+
+
+def test_queued_snapshot_preserves_staging_and_latest_versions() -> None:
+    l1 = native.RustDramL1(32, alignment=8, eviction="queued")
+    batch = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    handles = [handle for _, handle in l1.reserve_write(batch, 1, [False, False])]
+    handles[0].write(b"x")
+    l1.finish_write(batch[:1], handles[:1])
+    l1.poll_policy_events()
+
+    duplicate = native.ObjectKeyBatch([b"a", b"a"], [0], "model")
+    l1.touch_policy_keys(duplicate)
+    ((kind, touched),) = l1.poll_policy_events()
+    assert kind == "touched"
+    assert len({version for _, version in touched}) == 1
+
+    l1.touch_policy_keys(native.ObjectKeyBatch([b"a"] * 16_385, [0], "model"))
+    marker, reserved, created = l1.poll_policy_events()
+    assert marker == ("snapshot", [])
+    assert reserved[0] == "reserved"
+    assert [key.chunk_hash for key, _ in reserved[1]] == [b"b"]
+    assert created[0] == "created"
+    assert [key.chunk_hash for key, _ in created[1]] == [b"a"]
+    assert l1.poll_policy_events() == []
+
+
+@pytest.mark.parametrize("mode", ["queued", "rust"])
+def test_policy_reaps_expired_staging_without_deleting_a_live_read(mode: str) -> None:
+    l1 = native.RustDramL1(32, alignment=8, write_ttl_ms=80, eviction=mode)
+    key = native.ObjectKeyBatch([b"key"], [0], "model")
+    _, writer = l1.reserve_write(key, 1, [False])[0]
+    writer.write(b"x")
+    assert l1.finish_write(key, [writer]) == [L1Error.SUCCESS.value]
+    _, reader = l1.reserve_read(key)[0]
+    _, staging = l1.reserve_write(key, 1, [False], tag="other", allow_resident=True)[0]
+    time.sleep(0.1)
+    if mode == "queued":
+        _, events = l1.poll_policy_events()[-1]
+        l1.apply_eviction(key, [events[0][1]])
+    else:
+        l1.evict_lru(1.0)
+    assert not staging.writer_is_active()
+    assert l1.staging_bytes() == 0
+    assert reader.read() == b"x"
+    assert l1.residents(key) == [1]
+
+
 def test_publication_retains_unmatched_writer_after_partial_success() -> None:
-    l1 = native.RustDramL1(64, alignment=8, external=True)
+    l1 = native.RustDramL1(64, alignment=8, external=True, eviction="rust")
     batch = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
     _, leases = l1.reserve_writer_leases(
         batch, 8, [False, False], "store", False, object(), object(), 0
@@ -202,6 +273,100 @@ def test_publication_retains_unmatched_writer_after_partial_success() -> None:
     assert l1.residents(batch) == [8, None]
     assert l1.publish_writer_leases(batch[1:], leases[1:], "store") == ([success], [])
     assert l1.residents(batch) == [8, 8]
+
+
+def test_native_eviction_uses_current_resident_index_after_reset() -> None:
+    l1 = native.RustDramL1(64, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    for _ in range(3):
+        l1.reset()
+        rows = l1.reserve_write(batch, 8, [False, False], layout=object())
+        l1.finish_write(batch, [handle for _, handle in rows])
+        assert [key.chunk_hash for key, _, _ in l1.evict_lru(0.5)] == [b"b"]
+        assert l1.residents(batch) == [8, None]
+
+
+def test_recency_slots_reused_after_growth_do_not_revive_removed_keys() -> None:
+    n = 512
+    l1 = native.RustDramL1(n * 8, alignment=8, external=True, eviction="rust")
+    hashes = [i.to_bytes(32, "little") for i in range(n)]
+    original = native.ObjectKeyBatch(hashes, [0], "m", cache_salt="original")
+    replacement = native.ObjectKeyBatch(hashes, [0], "m", cache_salt="replacement")
+    for keys in (original, replacement):
+        reservations = l1.reserve_write(keys, 1, [False] * n, layout=object())
+        assert all(handle is not None for _, handle in reservations)
+        l1.finish_write(keys, [handle for _, handle in reservations])
+        del reservations
+        if keys is replacement:
+            l1.touch_policy_keys(original)
+        l1.touch_policy_keys(keys[::2])
+        removed = [key for key, _, _ in l1.evict_lru(1.0)]
+        assert removed == list(keys[1::2][::-1]) + list(keys[::2][::-1])
+
+
+def test_resident_eviction_skips_active_prefix_and_reuses_slots() -> None:
+    l1 = native.RustDramL1(256, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
+    for _ in range(3):
+        result = l1.reserve_write(batch, 8, [False] * 3, layout=object())
+        assert (
+            l1.finish_write(batch, [h for _, h in result])
+            == [L1Error.SUCCESS.value] * 3
+        )
+        assert l1.reserve_read(batch[2:])[0][0] == L1Error.SUCCESS.value
+        victims = l1.evict_lru(1.0)
+        assert [key.chunk_hash for key, _, _ in victims] == [b"b", b"a"]
+        assert l1.residents(batch) == [None, None, 8]
+        l1.finish_read_by_key(batch[2:], 1)
+        assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)] == [b"c"]
+
+
+def test_unobserved_eviction_respects_quota_and_locked_rows() -> None:
+    l1 = native.RustDramL1(256, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
+    result = l1.reserve_write(batch, 8, [False] * 3, layout=object())
+    l1.finish_write(batch, [h for _, h in result])
+    l1.reserve_read(batch[2:])
+    assert l1.evict_lru(0.5, report=False) == []
+    assert l1.residents(batch) == [8, None, 8]
+    assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)] == [b"a"]
+
+
+def test_read_positions_survive_replacement_slicing_and_cross_manager_use() -> None:
+    keys = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    first = native.RustDramL1(128, alignment=8, external=True, eviction="rust")
+    other = native.RustDramL1(128, alignment=8, external=True, eviction="rust")
+
+    def publish(manager, batch, size):
+        writes = manager.reserve_write(
+            batch, size, [False] * len(batch), layout=object()
+        )
+        manager.finish_write(batch, [handle for _, handle in writes])
+
+    publish(first, keys, 2)
+    reads = first.reserve_read(keys)
+    first.finish_read_by_key(keys, 1)
+    assert len(first.evict_lru(1.0)) == 2
+    publish(first, keys[::-1], 3)
+    publish(other, keys[1:], 4)
+    for manager, expected in ((first, [3, 3]), (other, [None, 4])):
+        rows = manager.reserve_read(keys)
+        assert [h.used_size if h else None for _, h in rows] == expected
+        manager.finish_read_by_key(keys, 1)
+    assert [h.used_size for _, h in reads] == [2, 2]
+
+
+def test_cached_touches_do_not_promote_a_reused_slot() -> None:
+    l1 = native.RustDramL1(128, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
+    touched = batch[2:]
+    for keys in (batch, native.ObjectKeyBatch([b"x", b"y", b"z"], [0], "model")):
+        writes = l1.reserve_write(keys, 1, [False] * 3, layout=object())
+        l1.finish_write(keys, [h for _, h in writes])
+        l1.touch_policy_keys(touched)
+        l1.touch_policy_keys(touched)
+        victims = [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)]
+        assert victims == ([b"b", b"a", b"c"] if keys is batch else [b"z", b"y", b"x"])
 
 
 def test_planned_release_handles_overlapping_expiration_and_duplicates() -> None:
@@ -220,3 +385,14 @@ def test_planned_release_handles_overlapping_expiration_and_duplicates() -> None
     l1.reserve_read(duplicates)
     codes, deleted = l1._release_public(duplicates, 2)
     assert list(codes) == [ok, expired, ok] and not deleted
+
+
+def test_interleaved_touch_prevents_tail_refresh() -> None:
+    l1 = native.RustDramL1(128, alignment=8, external=True, eviction="rust")
+    batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
+    first = l1.reserve_write(batch[:1], 1, [False], layout=object())
+    l1.finish_write(batch[:1], [first[0][1]])
+    rest = l1.reserve_write(batch[1:], 1, [False, False], layout=object())
+    l1.touch_policy_keys(batch[:1])
+    l1.finish_write(batch[1:], [h for _, h in rest])
+    assert [k.chunk_hash for k, _, _ in l1.evict_lru(1.0)] == [b"a", b"c", b"b"]
