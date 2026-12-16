@@ -1268,3 +1268,37 @@ def test_single_owner_requires_exact_dict_order(l1: RustDramL1Manager) -> None:
     )
     owners[second] = -1
     assert l1.single_owner_keys([first, second], owners) is None
+
+
+@pytest.mark.parametrize("l1", [2], indirect=True)
+@pytest.mark.parametrize("shape", [torch.Size([1024]), torch.Size([32, 32])])
+def test_dense_views_reuse_layout_but_retain_distinct_blocks(
+    l1: RustDramL1Manager, shape: torch.Size
+) -> None:
+    keys = [ObjectKey(bytes([i]), "dense", 0) for i in range(2)]
+    layout = MemoryLayoutDesc([shape], [torch.float32])
+    writes = l1.reserve_write(keys, [False, False], layout)
+    for i, key in enumerate(keys):
+        obj = writes[key][1]
+        assert obj is not None
+        tensor = obj.tensor
+        assert tensor is not None
+        tensor.fill_(i + 1)
+    del tensor, obj, writes
+    l1.finish_write(keys)
+    assert l1.reserve_prefetch_hits(keys, 1) == [0, 1]
+    views = l1.read_locked_views(keys)
+    assert views is not None
+    first, second = (v.tensor for v in views)
+    assert first is not None and second is not None
+    assert first.shape == second.shape == shape
+    assert first.data_ptr() != second.data_ptr()
+    assert first.data_ptr() == views[0].data_ptr
+    assert second.data_ptr() == views[1].data_ptr
+    del views
+    l1.finish_read(keys)
+    l1.delete(keys)
+    assert torch.equal(first, torch.ones(shape))
+    assert torch.equal(second, torch.full(shape, 2.0))
+    del first, second
+    assert l1.get_memory_usage()[0] == 0

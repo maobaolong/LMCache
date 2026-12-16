@@ -40,12 +40,25 @@ pub(super) fn identity_hash(key: &Bound<'_, PyAny>) -> PyResult<isize> {
 }
 
 // Allow pending interpreter work between small groups of tracked tuples.
-// Follow the normal Python hash path at each group boundary.
+// Read a warm hash through Python at each boundary without materializing
+// ObjectKey.__dict__. An uncached writer enters the ordinary hash path.
 const RESULT_GROUP: usize = 128;
+
+fn cached_hash(key: &Bound<'_, PyAny>) -> PyResult<isize> {
+    static HASH: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
+    let py = key.py();
+    let lookup = HASH.get_or_try_init(py, || -> PyResult<_> {
+        Ok(py
+            .import("lmcache.v1.distributed.l1_manager.rust_dram")?
+            .getattr("_cached_hash")?
+            .unbind())
+    })?;
+    lookup.bind(py).call1((key,))?.extract()
+}
 
 fn result_hash(key: &Bound<'_, PyAny>, pos: usize) -> PyResult<isize> {
     if pos % RESULT_GROUP == 0 {
-        key.hash()
+        cached_hash(key)
     } else {
         identity_hash(key)
     }
@@ -427,7 +440,7 @@ impl ReadOrder {
     ) -> PyResult<bool> {
         if let (Some(&saved), Some(api)) = (self.hashes.get(pos), insert_api(key.py())) {
             let hash = if pos % RESULT_GROUP == 0 {
-                key.hash()?
+                cached_hash(key)?
             } else {
                 saved
             };

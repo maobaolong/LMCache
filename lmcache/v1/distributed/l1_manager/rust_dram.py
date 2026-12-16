@@ -95,6 +95,12 @@ def _leased_exporter_type(size: int) -> type[ctypes.Array]:
     )
 
 
+def _cached_hash(key: ObjectKey) -> int:
+    """Read the exact ObjectKey cache without forcing an instance dictionary."""
+    value: int | None = getattr(key, "_hash_value", None)
+    return hash(key) if value is None else value
+
+
 def _policy_key(
     identity: ObjectKeyIdentity, extra_attributes: dict[str, object] | None = None
 ) -> ObjectKey:
@@ -119,6 +125,10 @@ class _PinnedPool:
         self.allocator = allocator
         self.ptr = self.allocator.buffer.data_ptr()
         self.view_lock = RLock()
+        # Only immutable layout metadata. Never cache a buffer, address or lease.
+        self._dense: tuple[torch.Size, torch.dtype, int, type[ctypes.Array]] | None = (
+            None
+        )
         # First Party
         from lmcache.v1.distributed._rust_core import ReadLease
 
@@ -141,16 +151,31 @@ class _PinnedPool:
             return None
         shape, dtype = layout.shapes[0], layout.dtypes[0]
         size = handle.used_size
+        dense = self._dense
+        # The public descriptor contains mutable lists. Recheck both elements
+        # and both sizes on every access, even if the descriptor is unchanged.
+        if (
+            dense is not None
+            and shape is dense[0]
+            and dtype is dense[1]
+            and size == dense[2]
+            and handle.extent == size
+        ):
+            exporter = dense[3].from_address(self.ptr + handle.offset)
+            exporter.pool = self  # type: ignore[attr-defined]
+            exporter.lease = handle  # type: ignore[attr-defined]
+            tensor = torch.frombuffer(exporter, dtype=dtype)
+            return tensor if len(shape) == 1 else tensor.view(shape)
         if size == 0 or size != shape.numel() * dtype.itemsize:
             return None
-        # A full, dense allocation needs no intermediate byte tensor.
-        # Keep the byte view for padded blocks and less common scalar types.
         if size == handle.extent and dtype in (
             torch.float16,
             torch.bfloat16,
             torch.float32,
             torch.uint8,
         ):
+            if type(shape) is torch.Size and type(dtype) is torch.dtype:
+                self._dense = (shape, dtype, size, _leased_exporter_type(size))
             tensor = torch.frombuffer(self.exporter(handle), dtype=dtype)
             return tensor if tensor.shape == shape else tensor.view(shape)
         # Keep the full allocation as backing storage, including padding.
