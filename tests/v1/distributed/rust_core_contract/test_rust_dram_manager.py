@@ -3,7 +3,8 @@
 
 # Standard
 from collections.abc import Iterator
-from threading import Event
+from concurrent.futures import ThreadPoolExecutor
+from threading import Condition, Event
 from weakref import ref
 import gc
 import sys
@@ -529,6 +530,86 @@ def test_concurrent_batches_retire_only_their_own_snapshot(
     assert l1.finish_write([a]) == {a: L1Error.SUCCESS}
     assert l1.get_staging_memory_usage() == 0
     assert l1.get_memory_usage()[0] == 3 * 4096
+
+
+def test_read_listener_can_reenter_and_raise(
+    l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = ObjectKey(b"nested", "model", 0)
+    l1.reserve_write([key], [False], _LAYOUT)
+    l1.finish_write([key])
+    for _ in range(3):
+        l1.reserve_read([key])
+        l1.finish_read([key])
+    assert l1._read_turns.hot
+    listener = L1EvictionPolicy(LRUEvictionPolicy())
+
+    def nested(keys: list[ObjectKey]) -> None:
+        assert l1.unsafe_read(keys)[key][0] == L1Error.SUCCESS
+        raise ValueError("listener failed")
+
+    monkeypatch.setattr(listener, "on_l1_keys_reserved_read", nested)
+    l1.register_listener(listener)
+    with pytest.raises(ValueError, match="listener failed"):
+        l1.reserve_read([key])
+    l1.unregister_listener(listener)
+    assert l1._read_turns.owner is None
+    assert l1.finish_read([key]) == {key: L1Error.SUCCESS}
+
+
+def test_writer_reentry_does_not_wait_for_blocked_reader(
+    l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if l1._owns_lock():
+        pytest.skip("No lock ownership probe")
+    l1._read_turns.hot = True
+    key = ObjectKey(b"pending", "model", 0)
+    listener = L1EvictionPolicy(LRUEvictionPolicy())
+    admitted = Event()
+    turns = type(l1._read_turns)
+    enter = turns.__enter__
+
+    def signal(turn) -> None:
+        enter(turn)
+        admitted.set()
+
+    monkeypatch.setattr(turns, "__enter__", signal)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with l1._lock:
+            reader = pool.submit(l1.reserve_read, [key])
+            assert admitted.wait(timeout=5)
+
+            # The admitted reader is waiting for the writer's RLock.
+            # Fail immediately if the callback tries to join its queue.
+            def unexpected(turn) -> None:
+                pytest.fail("nested read queued behind its own manager lock")
+
+            monkeypatch.setattr(turns, "__enter__", unexpected)
+            monkeypatch.setattr(listener, "on_l1_keys_write_finished", l1.touch_keys)
+            l1.register_listener(listener)
+            l1.reserve_write([key], [False], _LAYOUT)
+            assert l1.finish_write([key]) == {key: L1Error.SUCCESS}
+            l1.unregister_listener(listener)
+        assert reader.result(timeout=5)[key][0] == L1Error.SUCCESS
+    monkeypatch.setattr(turns, "__enter__", enter)
+    assert l1.finish_read([key]) == {key: L1Error.SUCCESS}
+
+
+def test_interrupted_read_leaves_no_waiter(
+    l1: RustDramL1Manager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    turns = l1._read_turns
+
+    def interrupt(condition) -> None:
+        raise InterruptedError
+
+    with turns:
+        with monkeypatch.context() as patch:
+            patch.setattr(Condition, "wait", interrupt)
+            with pytest.raises(InterruptedError):
+                with turns:
+                    pytest.fail("admitted a second reader")
+        assert not turns._waiting
 
 
 @pytest.mark.parametrize("l1", [2], indirect=True)
@@ -1135,3 +1216,114 @@ def test_inline_narrowed_read_uses_byte_view(l1: RustDramL1Manager) -> None:
     assert tensor is not None and tensor.dtype == torch.uint8
     assert tensor.tolist() == [97, 98, 99]
     assert l1.finish_read([key])[key] == L1Error.SUCCESS
+
+
+@pytest.mark.parametrize("l1", [3], indirect=True)
+def test_write_order_preserves_identity_and_last_flag(l1: RustDramL1Manager) -> None:
+    first = ObjectKey(b"one", "m", 0, extra_attributes={"request": 1})
+    alias = ObjectKey(identity=first.identity, extra_attributes={"request": 2})
+    second = ObjectKey(b"two", "m", 0)
+    other = ObjectKey(b"three", "m", 0)
+    rows = l1.reserve_write([first, second, alias], [True, False, False], _LAYOUT)
+    assert list(rows) == [alias, second] and next(iter(rows)) is first
+    obj = rows[alias][1]
+    assert obj is not None and not obj.is_temporary
+    l1.reserve_write([other], [False], _LAYOUT)
+    assert l1.finish_write([first, second]) == {
+        first: L1Error.SUCCESS,
+        second: L1Error.SUCCESS,
+    }
+    assert l1.finish_write([other]) == {other: L1Error.SUCCESS}
+    assert all(l1.is_key_evictable(k) for k in rows)
+
+
+@pytest.mark.parametrize("l1", [130], indirect=True)
+def test_ordered_hits_recheck_replaced_rows(l1: RustDramL1Manager) -> None:
+    keys = [ObjectKey(i.to_bytes(4, "big"), "m", 0) for i in range(129)]
+    l1.reserve_write(keys, [False] * len(keys), _LAYOUT)
+    l1.finish_write(keys)
+    assert l1.reserve_prefetch_hits(keys, 1) == list(range(len(keys)))
+    assert l1.read_locked_views(keys) is not None
+    l1.finish_read(keys)
+    l1.delete([keys[0]])
+    replacement = ObjectKey(b"new", "m", 0)
+    l1.reserve_write([replacement], [False], _LAYOUT)
+    l1.finish_write([replacement])
+    assert l1.reserve_prefetch_hits(keys, 1) == list(range(1, len(keys)))
+    assert l1.read_locked_views(keys) is None
+    assert l1.is_key_evictable(replacement)
+    l1.finish_read(keys[1:])
+    assert l1.get_prefetch_locked_bytes() == 0
+
+
+def test_single_owner_requires_exact_dict_order(l1: RustDramL1Manager) -> None:
+    first, second = (ObjectKey(b, "m", 0) for b in (b"a", b"b"))
+    owners = dict.fromkeys([first, second], l1.l1_manager_id)
+    assert l1.single_owner_keys([first, second], owners) == [first, second]
+    assert l1.single_owner_keys([first, first], owners) is None
+    assert l1.single_owner_keys([second, first], owners) is None
+    assert (
+        l1.single_owner_keys([ObjectKey(identity=first.identity), second], owners)
+        is None
+    )
+    owners[second] = -1
+    assert l1.single_owner_keys([first, second], owners) is None
+
+
+@pytest.mark.parametrize("l1", [2], indirect=True)
+@pytest.mark.parametrize("shape", [torch.Size([1024]), torch.Size([32, 32])])
+def test_dense_views_reuse_layout_but_retain_distinct_blocks(
+    l1: RustDramL1Manager, shape: torch.Size
+) -> None:
+    keys = [ObjectKey(bytes([i]), "dense", 0) for i in range(2)]
+    layout = MemoryLayoutDesc([shape], [torch.float32])
+    writes = l1.reserve_write(keys, [False, False], layout)
+    for i, key in enumerate(keys):
+        obj = writes[key][1]
+        assert obj is not None
+        tensor = obj.tensor
+        assert tensor is not None
+        tensor.fill_(i + 1)
+    del tensor, obj, writes
+    l1.finish_write(keys)
+    assert l1.reserve_prefetch_hits(keys, 1) == [0, 1]
+    views = l1.read_locked_views(keys)
+    assert views is not None
+    first, second = (v.tensor for v in views)
+    assert first is not None and second is not None
+    assert first.shape == second.shape == shape
+    assert first.data_ptr() != second.data_ptr()
+    assert first.data_ptr() == views[0].data_ptr
+    assert second.data_ptr() == views[1].data_ptr
+    del views
+    l1.finish_read(keys)
+    l1.delete(keys)
+    assert torch.equal(first, torch.ones(shape))
+    assert torch.equal(second, torch.full(shape, 2.0))
+    del first, second
+    assert l1.get_memory_usage()[0] == 0
+
+
+@pytest.mark.parametrize("l1", [512], indirect=True)
+def test_prefetch_tracking_survives_swap_removal(l1: RustDramL1Manager) -> None:
+    keys = [ObjectKey(i.to_bytes(4, "big"), "slots", 0) for i in range(512)]
+    l1.reserve_write(keys, [False] * len(keys), _LAYOUT)
+    l1.finish_write(keys)
+    # Removing the first half moves locked tail entries into vacated rows.
+    prefix, held = keys[:256], keys[256:]
+    assert l1.reserve_prefetch_hits(held, 2) == list(range(len(held)))
+    assert all(code is L1Error.SUCCESS for code in l1.delete(prefix).values())
+    assert (
+        l1.get_prefetch_locked_bytes()
+        == len(held) * _LAYOUT.shapes[0].numel() * _LAYOUT.dtypes[0].itemsize
+    )
+    l1.finish_read(held)
+    assert (
+        l1.get_prefetch_locked_bytes()
+        == len(held) * _LAYOUT.shapes[0].numel() * _LAYOUT.dtypes[0].itemsize
+    )
+    l1.finish_read(held)
+    assert l1.get_prefetch_locked_bytes() == 0
+    assert l1.reserve_prefetch_hits(held, 1) == list(range(len(held)))
+    l1.finish_read(held)
+    assert l1.get_prefetch_locked_bytes() == 0

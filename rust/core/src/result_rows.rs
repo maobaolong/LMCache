@@ -6,16 +6,79 @@ use pyo3::ffi::PyObject;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyWeakrefReference};
 
+/// Exact ObjectKey only. Its Python hash is hash(identity), cached as
+/// _hash_value. The original Python method also materializes __dict__.
+/// Keep the same cache in the object's inline attribute storage instead.
+pub(super) fn identity_hash(key: &Bound<'_, PyAny>) -> PyResult<isize> {
+    let py = key.py();
+    let Some(api) = insert_api(py) else {
+        return key.hash();
+    };
+    let attr = pyo3::intern!(py, "_hash_value");
+    let mut cached = std::ptr::null_mut();
+    // SAFETY: both inputs are live, and a successful lookup returns a new reference.
+    let status = unsafe { (api.lookup)(key.as_ptr(), attr.as_ptr(), &mut cached) };
+    if status < 0 {
+        return Err(PyErr::fetch(py));
+    }
+    if status > 0 {
+        // SAFETY: _PyObject_LookupAttr returned a new reference on success.
+        let value = unsafe { Bound::<PyAny>::from_owned_ptr(py, cached) };
+        if !value.is_none() {
+            return value.extract();
+        }
+    }
+    let hash = key.getattr(pyo3::intern!(py, "identity"))?.hash()?;
+    let value = hash.into_pyobject(py)?;
+    // SAFETY: store the integer in the same private cache as ObjectKey.__hash__.
+    if unsafe { pyo3::ffi::PyObject_GenericSetAttr(key.as_ptr(), attr.as_ptr(), value.as_ptr()) }
+        != 0
+    {
+        return Err(PyErr::fetch(py));
+    }
+    Ok(hash)
+}
+
+// Allow pending interpreter work between small groups of tracked tuples.
+// Read a warm hash through Python at each boundary without materializing
+// ObjectKey.__dict__. An uncached writer enters the ordinary hash path.
+const RESULT_GROUP: usize = 128;
+
+fn cached_hash(key: &Bound<'_, PyAny>) -> PyResult<isize> {
+    static HASH: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
+    let py = key.py();
+    let lookup = HASH.get_or_try_init(py, || -> PyResult<_> {
+        Ok(py
+            .import("lmcache.v1.distributed.l1_manager.rust_dram")?
+            .getattr("_cached_hash")?
+            .unbind())
+    })?;
+    lookup.bind(py).call1((key,))?.extract()
+}
+
+fn result_hash(key: &Bound<'_, PyAny>, pos: usize) -> PyResult<isize> {
+    if pos % RESULT_GROUP == 0 {
+        cached_hash(key)
+    } else {
+        identity_hash(key)
+    }
+}
+
 pub(super) type Request = (Py<PyWeakrefReference>, isize);
 type Insert =
     unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject, isize) -> libc::c_int;
 
+type Known = unsafe extern "C" fn(*mut PyObject, *mut PyObject, isize) -> libc::c_int;
+type Lookup = unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut *mut PyObject) -> libc::c_int;
 type Presize = unsafe extern "C" fn(isize) -> *mut PyObject;
 
 #[derive(Clone, Copy)]
 struct Api {
     insert: Insert,
     presize: Presize,
+    lookup: Lookup,
+    contains: Known,
+    delete: Known,
 }
 
 /// Interpreter-specific acceleration, isolated from the abi3 linkage.
@@ -37,10 +100,21 @@ fn insert_api(py: Python<'_>) -> Option<Api> {
         unsafe {
             let address = libc::dlsym(libc::RTLD_DEFAULT, c"_PyDict_SetItem_KnownHash".as_ptr());
             let size = libc::dlsym(libc::RTLD_DEFAULT, c"_PyDict_NewPresized".as_ptr());
-            if address.is_null() || size.is_null() {
+            let lookup = libc::dlsym(libc::RTLD_DEFAULT, c"_PyObject_LookupAttr".as_ptr());
+            let contains = libc::dlsym(libc::RTLD_DEFAULT, c"_PyDict_Contains_KnownHash".as_ptr());
+            let delete = libc::dlsym(libc::RTLD_DEFAULT, c"_PyDict_DelItem_KnownHash".as_ptr());
+            if contains.is_null()
+                || delete.is_null()
+                || lookup.is_null()
+                || address.is_null()
+                || size.is_null()
+            {
                 return None;
             }
             Some(Api {
+                contains: std::mem::transmute::<*mut libc::c_void, Known>(contains),
+                delete: std::mem::transmute::<*mut libc::c_void, Known>(delete),
+                lookup: std::mem::transmute::<*mut libc::c_void, Lookup>(lookup),
                 insert: std::mem::transmute::<*mut libc::c_void, Insert>(address),
                 presize: std::mem::transmute::<*mut libc::c_void, Presize>(size),
             })
@@ -111,6 +185,20 @@ impl<'py, 'a> Rows<'py, 'a> {
             dict: PyDict::new(py),
             plan: None,
         })
+    }
+
+    pub(super) fn insert_key(
+        &self,
+        key: &Bound<'py, PyAny>,
+        value: &Bound<'py, PyAny>,
+        ty: &Bound<'py, pyo3::types::PyType>,
+    ) -> PyResult<()> {
+        if key.get_type_ptr() == ty.as_type_ptr() {
+            if let Some(api) = insert_api(key.py()) {
+                return self.insert(api.insert, key, value, identity_hash(key)?);
+            }
+        }
+        self.dict.set_item(key, value)
     }
 
     /// Try the snapshot for one position. Borrow only during the GIL
@@ -188,7 +276,7 @@ impl<'py, 'a> Rows<'py, 'a> {
                 return Ok(None);
             }
             let lease = objects.get_item(pos)?;
-            let hash = key.hash()?;
+            let hash = result_hash(&key, pos)?;
             staged.insert(api.insert, &key, &lease, hash)?;
             let row = pair(success, lease)?;
             results.insert(api.insert, &key, &row, hash)?;
@@ -226,10 +314,9 @@ impl<'py, 'a> Rows<'py, 'a> {
     }
 }
 
-/// A one-shot batch is already validated by the manager against its
-/// immutable identity list. Store only the hashes of a contiguous prefix
-/// of exact successful keys, up to the manager's 2048-position limit.
-/// These are valid only after matching the same ObjectKeyBatch.
+/// The caller validates the ordered immutable keys before reuse. Reads
+/// capture a contiguous prefix of up to 2048 successful keys. Writes store
+/// one hash per distinct key and only retain a bounded staging snapshot.
 #[pyclass(module = "lmcache.v1.distributed._rust_core")]
 pub(super) struct ReadOrder {
     hashes: Vec<isize>,
@@ -237,6 +324,78 @@ pub(super) struct ReadOrder {
 
 #[pymethods]
 impl ReadOrder {
+    /// Deduplicate flags in insertion order, retaining the last value
+    /// and the first key object. Keep one hash per distinct key.
+    fn _write_flags<'py>(
+        &mut self,
+        keys: &Bound<'py, PyList>,
+        flags: &Bound<'py, PyList>,
+        ty: &Bound<'py, pyo3::types::PyType>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let py = keys.py();
+        let Some(api) = insert_api(py) else {
+            return Ok(None);
+        };
+        self.hashes.clear();
+        if keys.len() != flags.len() || !keys.iter().all(|k| k.get_type_ptr() == ty.as_type_ptr()) {
+            return Ok(None);
+        }
+        let rows = Rows::new(py, None, keys.len())?;
+        for pos in 0..keys.len() {
+            let key = keys.get_item(pos)?;
+            let hash = identity_hash(&key)?;
+            let n = rows.dict.len();
+            rows.insert(api.insert, &key, &flags.get_item(pos)?, hash)?;
+            if n < rows.dict.len() {
+                self.hashes.push(hash);
+            }
+        }
+        Ok(Some(rows.dict))
+    }
+
+    fn _overlaps(&self, keys: &Bound<'_, PyList>, writers: &Bound<'_, PyDict>) -> PyResult<bool> {
+        let api = insert_api(keys.py()).ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("known-hash API unavailable")
+        })?;
+        if keys.len() != self.hashes.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "invalid write order",
+            ));
+        }
+        for (i, &hash) in self.hashes.iter().enumerate() {
+            let key = keys.get_item(i)?;
+            // SAFETY: private deduplicated keys in order, strong references
+            // to both inputs and the original hash for this key.
+            let found = unsafe { (api.contains)(writers.as_ptr(), key.as_ptr(), hash) };
+            if found < 0 {
+                return Err(PyErr::fetch(keys.py()));
+            }
+            if found != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    fn _retire(&self, keys: &Bound<'_, PyList>, writers: &Bound<'_, PyDict>) -> PyResult<()> {
+        let api = insert_api(keys.py()).ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("known-hash API unavailable")
+        })?;
+        if keys.len() != self.hashes.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "invalid write order",
+            ));
+        }
+        for (i, &hash) in self.hashes.iter().enumerate() {
+            let key = keys.get_item(i)?;
+            // SAFETY: only called after a full match against the saved
+            // writer batch. The key is owned across the removal.
+            if unsafe { (api.delete)(writers.as_ptr(), key.as_ptr(), hash) } != 0 {
+                return Err(PyErr::fetch(keys.py()));
+            }
+        }
+        Ok(())
+    }
+
     #[new]
     fn new(len: usize) -> Self {
         Self {
@@ -255,7 +414,6 @@ impl ReadOrder {
             return Ok(None);
         };
         let rows = Rows::new(py, None, keys.len())?;
-        let attr = pyo3::intern!(py, "_hash_value");
         for pos in 0..keys.len() {
             let key = keys.get_item(pos)?;
             if key.get_type_ptr() == ty.as_type_ptr() {
@@ -263,27 +421,8 @@ impl ReadOrder {
                     rows.insert(api.insert, &key, value, hash)?;
                     continue;
                 }
-                // An ObjectKey decoded or constructed outside this manager may
-                // have no cached hash yet. Let Python call its public __hash__.
-                let cached = match key.getattr(attr) {
-                    Ok(value) => value,
-                    Err(err) if err.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => {
-                        rows.dict.set_item(key, value)?;
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                };
-                if !cached.is_none() {
-                    // SAFETY: a live Python object and the hash-width API.
-                    let hash = unsafe { pyo3::ffi::PyLong_AsSsize_t(cached.as_ptr()) };
-                    if hash != -1 {
-                        rows.insert(api.insert, &key, value, hash)?;
-                        continue;
-                    }
-                    if PyErr::occurred(py) {
-                        return Err(PyErr::fetch(py));
-                    }
-                }
+                rows.insert(api.insert, &key, value, identity_hash(&key)?)?;
+                continue;
             }
             rows.dict.set_item(key, value)?;
         }
@@ -299,19 +438,14 @@ impl ReadOrder {
         key: &Bound<'py, PyAny>,
         value: &Bound<'py, PyAny>,
     ) -> PyResult<bool> {
-        // Materializing many GC-tracked pairs in a single extension call
-        // can defer pending interpreter work until the entire batch is live.
-        // Use the regular Python hash path once per small group. Release
-        // only builds status rows and can reuse every recorded hash.
-        const GROUP: usize = 16;
-        if pos % GROUP == 0 {
-            return Ok(false);
-        }
-        if let Some(&hash) = self.hashes.get(pos) {
-            if let Some(api) = insert_api(key.py()) {
-                rows.insert(api.insert, key, value, hash)?;
-                return Ok(true);
-            }
+        if let (Some(&saved), Some(api)) = (self.hashes.get(pos), insert_api(key.py())) {
+            let hash = if pos % RESULT_GROUP == 0 {
+                cached_hash(key)?
+            } else {
+                saved
+            };
+            rows.insert(api.insert, key, value, hash)?;
+            return Ok(true);
         }
         Ok(false)
     }
@@ -328,7 +462,7 @@ impl ReadOrder {
             && key.get_type_ptr() == ty.as_type_ptr()
         {
             if let Some(api) = insert_api(key.py()) {
-                let hash = key.hash()?;
+                let hash = identity_hash(key)?;
                 self.hashes.push(hash);
                 return rows.insert(api.insert, key, value, hash);
             }

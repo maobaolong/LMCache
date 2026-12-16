@@ -2,12 +2,12 @@
 """Bridge the distributed storage manager to an opt-in Rust DRAM index."""
 
 # Standard
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Iterable, Sequence
-from functools import cached_property, lru_cache
+from functools import cached_property, lru_cache, wraps
 from itertools import repeat
 from operator import is_
-from threading import Lock, RLock
+from threading import Condition, Lock, RLock, get_ident
 from typing import TYPE_CHECKING, cast, overload
 import ctypes
 import time
@@ -95,6 +95,12 @@ def _leased_exporter_type(size: int) -> type[ctypes.Array]:
     )
 
 
+def _cached_hash(key: ObjectKey) -> int:
+    """Read the exact ObjectKey cache without forcing an instance dictionary."""
+    value: int | None = getattr(key, "_hash_value", None)
+    return hash(key) if value is None else value
+
+
 def _policy_key(
     identity: ObjectKeyIdentity, extra_attributes: dict[str, object] | None = None
 ) -> ObjectKey:
@@ -119,6 +125,10 @@ class _PinnedPool:
         self.allocator = allocator
         self.ptr = self.allocator.buffer.data_ptr()
         self.view_lock = RLock()
+        # Only immutable layout metadata. Never cache a buffer, address or lease.
+        self._dense: tuple[torch.Size, torch.dtype, int, type[ctypes.Array]] | None = (
+            None
+        )
         # First Party
         from lmcache.v1.distributed._rust_core import ReadLease
 
@@ -141,8 +151,33 @@ class _PinnedPool:
             return None
         shape, dtype = layout.shapes[0], layout.dtypes[0]
         size = handle.used_size
+        dense = self._dense
+        # The public descriptor contains mutable lists. Recheck both elements
+        # and both sizes on every access, even if the descriptor is unchanged.
+        if (
+            dense is not None
+            and shape is dense[0]
+            and dtype is dense[1]
+            and size == dense[2]
+            and handle.extent == size
+        ):
+            exporter = dense[3].from_address(self.ptr + handle.offset)
+            exporter.pool = self  # type: ignore[attr-defined]
+            exporter.lease = handle  # type: ignore[attr-defined]
+            tensor = torch.frombuffer(exporter, dtype=dtype)
+            return tensor if len(shape) == 1 else tensor.view(shape)
         if size == 0 or size != shape.numel() * dtype.itemsize:
             return None
+        if size == handle.extent and dtype in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.uint8,
+        ):
+            if type(shape) is torch.Size and type(dtype) is torch.dtype:
+                self._dense = (shape, dtype, size, _leased_exporter_type(size))
+            tensor = torch.frombuffer(self.exporter(handle), dtype=dtype)
+            return tensor if tensor.shape == shape else tensor.view(shape)
         # Keep the full allocation as backing storage, including padding.
         # Reinterpret the bytes just as TensorMemoryObj.tensor does.
         raw = torch.frombuffer(self.exporter(handle), dtype=torch.uint8)
@@ -319,6 +354,68 @@ class RustTransferBatch(HostMemoryBatch):
         return self._objects.values()
 
 
+class _ReadTurns:
+    """Limit lock handoffs between readers without queuing writers here.
+
+    Short calls can run back to back while the next reader wakes. When
+    the time budget runs out, only the first waiter can start a turn.
+    The manager's RLock still protects every operation, including callbacks.
+    """
+
+    def __init__(self) -> None:
+        self._gate = RLock()
+        self._waiting: deque[Condition] = deque()
+        self._spare: Condition | None = None
+        self.owner: int | None = None
+        self._until = 0
+        self.hot = False
+
+    def __enter__(self) -> None:
+        with self._gate:
+            if self.owner is not None or (
+                self._waiting and time.monotonic_ns() >= self._until
+            ):
+                # The last successful waiter has left its condition empty.
+                # Reuse one under the gate without retaining worker threads.
+                turn, self._spare = self._spare or Condition(self._gate), None
+                self._waiting.append(turn)
+                try:
+                    while self.owner is not None or self._waiting[0] is not turn:
+                        turn.wait()
+                    # Spend at most 0.5 ms on bypasses. Shorten the window
+                    # for a deep queue to limit cumulative head-of-line delay.
+                    budget = min(500_000, 4_000_000 // len(self._waiting))
+                    self._until = time.monotonic_ns() + budget
+                    self.owner = get_ident()
+                    self._spare = turn
+                finally:
+                    self._waiting.remove(turn)
+                    if self.owner is None and self._waiting:
+                        self._waiting[0].notify()
+            else:
+                self.owner = get_ident()
+
+    def __exit__(self, *exc: object) -> None:
+        with self._gate:
+            self.owner = None
+            if self._waiting:
+                self._waiting[0].notify()
+
+
+def _queue_read(func):
+    @wraps(func)
+    def wrapper(self: "RustDramL1Manager", *args, **kwargs):
+        # A listener might own the manager lock while an admitted reader
+        # waits for it. Never queue a nested call behind that reader.
+        turns = self._read_turns
+        if not turns.hot or self._owns_lock() or turns.owner == get_ident():
+            return func(self, *args, **kwargs)
+        with turns:
+            return func(self, *args, **kwargs)
+
+    return wrapper
+
+
 class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
     """Use the Rust state machine with the existing Python L1 interface.
 
@@ -370,7 +467,8 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
         # Keep independent snapshots for interleaved reservations. Each
         # key is already held by staging. The token only selects a candidate.
         self._pending: dict[
-            int, tuple[str, list[ObjectKey], WriterBatch, ObjectKeyBatch]
+            int,
+            tuple[str, list[ObjectKey], WriterBatch, ObjectKeyBatch, ReadOrder | None],
         ] = {}
         self._batch_type = ObjectKeyBatch
         self._batch_lock = Lock()
@@ -397,6 +495,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
         self._lock = RLock()
         # Fall back to plain synchronization without an ownership probe.
         self._owns_lock = getattr(self._lock, "_is_owned", lambda: True)
+        self._read_turns = _ReadTurns()
         self._listeners: list[L1ManagerListener] = []
         self._event_bus = get_event_bus()
         self._staging: dict[str, dict[ObjectKey, _RustLeasedMemoryObj]] = {}
@@ -425,6 +524,19 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
     @l1_mgr_synchronized
     def unregister_listener(self, listener: L1ManagerListener) -> None:
         self._listeners.remove(listener)
+
+    def single_owner_keys(
+        self, keys: list[ObjectKey], owners: dict[ObjectKey, int] | None
+    ) -> list[ObjectKey] | None:
+        """Return an independent snapshot only for an exact ordered owner map."""
+        if type(keys) is list and type(owners) is dict and len(owners) == len(keys):
+            unique = list(owners)
+            owner_id = self.l1_manager_id
+            if self._batch_type._same_identities(keys, unique, ObjectKey) and all(
+                owner is owner_id for owner in owners.values()
+            ):
+                return unique
+        return None
 
     def batch_from_keys(self, keys: list[ObjectKey]) -> "ObjectKeyBatch":
         """Map compatibility keys to positions in a native request capture."""
@@ -723,6 +835,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             # release the GIL for longer, where a second queue only adds
             # delay. This hint never selects keys or skips the manager lock.
             planned = batch._has_read_plan()
+            self._read_turns.hot = planned
             if (
                 snapshot
                 and len(snapshot) <= 2048
@@ -740,6 +853,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             batch, snapshot, ObjectKey, _ERRORS, pool, pool.ptr, count, order
         )
 
+    @_queue_read
     @l1_mgr_synchronized
     def reserve_read(
         self, keys: list[ObjectKey], read_locks: int = 1
@@ -751,6 +865,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             )
         return results
 
+    @_queue_read
     @l1_mgr_synchronized
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
         return self._read_leases(keys, None)
@@ -763,6 +878,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             return None
         return self._core._ordered_views(self._batch(keys), pool, pool.ptr)
 
+    @_queue_read
     @l1_mgr_synchronized
     def finish_read(
         self, keys: list[ObjectKey], read_locks: int = 1
@@ -869,7 +985,16 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             raise RuntimeError("Rust DRAM pool is closed")
         if len(keys) != len(is_temporary):
             raise ValueError("One temporary flag is required per key")
-        temporary = dict(zip(keys, is_temporary, strict=True))
+        # This order belongs to the private deduplicated key snapshot.
+        order = self._read_order(len(keys))
+        temporary = (
+            order._write_flags(keys, is_temporary, ObjectKey)
+            if type(keys) is list and type(is_temporary) is list
+            else None
+        )
+        if temporary is None:
+            order = None
+            temporary = dict(zip(keys, is_temporary, strict=True))
         keys = list(temporary)
         size = sum(
             shape.numel() * dtype.itemsize
@@ -882,7 +1007,11 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
         )
         batch = self._batch(keys)
         prior = self._staging.get(tag)
-        retry = prior is not None and any(key in prior for key in keys)
+        retry = prior is not None and (
+            order._overlaps(keys, prior)
+            if order is not None
+            else any(key in prior for key in keys)
+        )
         if retry:
             self._pending.clear()
             # Release the adapter's own reference before retrying allocation.
@@ -943,7 +1072,13 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
                 if snapshot is not None:
                     if len(self._pending) >= 16:
                         self._pending.pop(next(iter(self._pending)))
-                    self._pending[id(keys[0])] = (tag, keys.copy(), snapshot, batch)
+                    self._pending[id(keys[0])] = (
+                        tag,
+                        keys.copy(),
+                        snapshot,
+                        batch,
+                        order,
+                    )
             else:
                 for key, code, obj, flag in zip(
                     keys, codes, objects, flags, strict=True
@@ -1129,7 +1264,13 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             # A rejected reservation is commonly followed by finish_write.
             # Validate the deduplicated input as usual. A packed transfer
             # can own a native grant even when Python has no writer.
-            missing = dict.fromkeys(keys, L1Error.KEY_NOT_EXIST)
+            missing = (
+                self._read_order(0).success(keys, ObjectKey, L1Error.KEY_NOT_EXIST)
+                if type(keys) is list
+                else None
+            )
+            if missing is None:
+                missing = dict.fromkeys(keys, L1Error.KEY_NOT_EXIST)
             keys = list(missing)
             batch = self._batch(keys)
             if self._core._staging_empty():
@@ -1144,6 +1285,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             else None
         )
         distinct = None
+        order = None
         leases: list[_RustLeasedMemoryObj | None]
         if (
             pending is not None
@@ -1154,9 +1296,14 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             and self._batch_type._same_identities(keys, pending[1], ObjectKey)
         ):
             keys = pending[1]
+            order = pending[4]
             whole = len(writers) == len(keys)
             if not whole:
-                distinct = dict.fromkeys(keys, L1Error.SUCCESS)
+                distinct = (
+                    order.success(keys, ObjectKey, L1Error.SUCCESS)
+                    if order is not None
+                    else dict.fromkeys(keys, L1Error.SUCCESS)
+                )
             leases = list(writers.values()) if whole and self._listeners else []
             codes, conflicts = self._core._publish_batch(pending[3], pending[2], tag)
         else:
@@ -1217,8 +1364,11 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             and type(tag) is str
             and self._batch_type._same_identities(keys, keys, ObjectKey)
         ):
-            for key in keys:
-                del writers[key]
+            if order is not None:
+                order._retire(keys, writers)
+            else:
+                for key in keys:
+                    del writers[key]
             return distinct
         results = dict(zip(keys, map(_ERRORS.__getitem__, codes), strict=True))
         stored = {}
@@ -1344,7 +1494,20 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
         if not self._staging and not self._listeners and not self._event_bus.enabled:
             self._core.evict_lru(ratio, report=False)
             return
-        self._report_policy_evictions(self._core.evict_lru(ratio))
+        evicted = self._core.evict_lru(ratio)
+        # A concurrent writer on an unrelated key does not require a Python
+        # victim list. Check grants after eviction so that revoked writers
+        # still take the reconciliation path, even without listeners.
+        if (
+            not self._listeners
+            and not self._event_bus.enabled
+            and all(
+                self._writer_batch._all_active(list(writers.values()))
+                for writers in self._staging.values()
+            )
+        ):
+            return
+        self._report_policy_evictions(evicted)
 
     def _report_policy_evictions(
         self, evicted: list[tuple[ObjectKeyIdentity, bool, int | None]]
@@ -1366,6 +1529,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
         self._report_deleted(removed)
         self._notify("on_l1_keys_deleted_by_manager", None, expired)
 
+    @_queue_read
     @l1_mgr_synchronized
     def touch_keys(self, keys: list[ObjectKey]) -> None:
         if self.eviction_implementation != "python":

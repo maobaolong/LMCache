@@ -879,6 +879,17 @@ class StorageManager(_BaseStorageManager):
             yield manager.l1_manager_id, held, remaining, probe
             pending = remaining
 
+    def _finish_read_objects(
+        self, keys: list[ObjectKey], count: int, owners: dict[ObjectKey, int] | None
+    ) -> dict[ObjectKey, L1Error]:
+        if len(self._l1_managers) == 1:
+            manager = self._l1_managers[0]
+            if isinstance(manager, RustDramL1Manager):
+                ordered = manager.single_owner_keys(keys, owners)
+                if ordered is not None:
+                    return manager.finish_read(ordered, read_locks=count)
+        return super()._finish_read_objects(keys, count, owners)
+
     def _read_ordered_views(
         self, keys: list[ObjectKey], owners: dict[ObjectKey, int] | None
     ) -> tuple[list[ObjectKey], list[MemoryObj]] | None:
@@ -888,6 +899,12 @@ class StorageManager(_BaseStorageManager):
         manager = self._l1_managers[0]
         if not isinstance(manager, L1OrderedReadViews):
             return None
+        if (
+            isinstance(manager, RustDramL1Manager)
+            and (ordered := manager.single_owner_keys(keys, owners)) is not None
+        ):
+            views = manager.read_locked_views(ordered)
+            return None if views is None else (ordered, views)
         unique_keys = list(dict.fromkeys(keys))
         if owners is not None:
             if self._planner is not None:
