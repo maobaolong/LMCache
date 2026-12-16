@@ -1,8 +1,8 @@
 # LMCache Rust core
 
 The extension `lmcache.v1.distributed._rust_core` exports `ObjectKeyIdentity`,
-`ObjectKeyBatch`, and `MemoryHandle`. The Python dataclass and the server
-keep their current implementation.
+`ObjectKeyBatch`, `MemoryHandle`, `RustDramL1`, `DramLease`, and `ReadLease`.
+The Python dataclass remains available.
 
 For one object group, `ObjectKeyBatch(chunk_hashes, kv_ranks, model_name,
 object_group_id=0, cache_salt=None, tags=None)` shares the common fields
@@ -45,8 +45,14 @@ Reconstruct with `ObjectKeyIdentity(*fields)` and pickle the migrated keys.
 the block, `extent` includes padding and `used_size` counts payload bytes.
 `read()` returns a bytes snapshot of the payload. The last handle keeps the
 allocation alive even after its original owner releases it. Python cannot
-construct grants. Step 3 will provide the L1 index, allocation, write
-permissions and lock state. There is no change to the running server.
+construct grants.
+
+The standalone `RustDramL1` index returns a new read grant on that
+handle for each reservation. Writers get a separate `DramLease`. In the
+Python manager the platform owns the mutable DRAM pool, so leases keep
+its offset reserved and expose tensor-compatible views without copying.
+See [Rust DRAM L1](../../docs/design/v1/distributed/l1_manager/rust-dram.md)
+for construction and lifetime rules. The server factory stays unchanged.
 
 The main Linux CUDA and Apple Silicon CPU release wheels bundle the prebuilt
 extension. A regular source install uses Python and needs no Rust toolchain.

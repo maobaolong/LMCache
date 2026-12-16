@@ -247,3 +247,23 @@ def test_mixed_batch_snapshots_identities_in_order() -> None:
 def test_grid_duplicates_on_either_axis() -> None:
     assert Batch([b"x", b"x"], [1, 2], "m").has_duplicates()
     assert Batch.from_packed(b"xy", 1, 0, 2, [1, 1], "m", 0, "", {}).has_duplicates()
+
+
+def test_select_position_conversion() -> None:
+    view = Batch([b"a", b"b"], [0], "m")[::-1]
+    calls = []
+
+    class Index:
+        def __index__(self) -> int:
+            calls.append(1)
+            return 1
+
+    assert list(view.select([Index(), 0, True])) == [view[1], view[0], view[1]]
+    assert calls == [1]
+    with pytest.raises(OverflowError):
+        view.select([-(2**100), 2**100])
+    with pytest.raises(IndexError):
+        view.select([2**100, -1])
+    with pytest.raises(TypeError):
+        view.select([2**100, Index(), 1.5])
+    assert calls == [1, 1]
