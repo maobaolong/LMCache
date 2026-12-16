@@ -552,11 +552,14 @@ class MPCacheServerContext:
         self._default_token_hasher = TokenHasher(
             chunk_size=chunk_size, hash_algorithm=hash_algorithm
         )
-        self._session_manager = SessionManager(
+        self._session_manager = self._make_session_manager(
             self._default_token_hasher, ttl=session_ttl_seconds
         )
         self._event_bus = get_event_bus()
         self._layout_desc_registry = LayoutDescRegistry()
+
+    def _make_session_manager(self, hasher: TokenHasher, ttl: float) -> SessionManager:
+        return SessionManager(hasher, ttl=ttl)
 
     def close(self) -> None:
         """

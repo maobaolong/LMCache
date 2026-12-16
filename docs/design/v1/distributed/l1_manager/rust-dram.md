@@ -64,6 +64,15 @@ snapshots accelerate exact commits. A partial commit, retry or changed
 order falls back to the live staging table. Native grant checks always
 decide whether a write may publish.
 
+## Reader contention and tensor views
+
+On the contended path a queue limits the window during which short reads
+can bypass a waking reader. This window is at most 0.5 ms and shrinks as
+the queue grows. It does not bound request latency. The existing manager
+lock still protects state, including reentrant listener calls.
+A full dense tensor may use a typed buffer directly. Other layouts keep
+the byte view and the usual layout conversion. Both paths retain the owner.
+
 ## Optional policies
 
 Set `"eviction_implementation":"rust"` on a Rust DRAM pool for native
@@ -75,3 +84,8 @@ queued events and Rust checks their versions before eviction.
 
 `--storage-manager rust` enables placement and ownership planning inside
 the standard storage manager. It does not change which pools use Rust.
+
+`--native-request-keys` enables packed chunk hashes for eligible
+`lmcache_driven` requests. The server uses the normal lookup and transfer
+handlers. Engine-driven and auto mode keep object keys for their per-key
+read completion. Use the default `lmcache_driven` mode for packed requests.

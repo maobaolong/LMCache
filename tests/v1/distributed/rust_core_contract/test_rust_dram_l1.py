@@ -286,6 +286,47 @@ def test_native_eviction_uses_current_resident_index_after_reset() -> None:
         assert l1.residents(batch) == [8, None]
 
 
+def test_native_lookup_retains_and_touches_only_the_prefix() -> None:
+    l1 = native.RustDramL1(64, alignment=8, external=True, eviction="rust")
+    resident = native.ObjectKeyBatch([b"a", b"b", b"d", b"e"], [0], "model")
+    reservations = l1.reserve_write(resident, 1, [False] * 4, layout=object())
+    writers = [handle for _, handle in reservations]
+    l1.finish_write(resident, writers)
+    del reservations, writers
+
+    request = native.ObjectKeyBatch([b"a", b"b", b"missing", b"d"], [0], "model")
+    assert l1.lookup_prefix(request, 1) == 1
+    assert l1.prefetch_locked_bytes() == 1
+    assert l1.read_locked_leases(request[:1]) is None
+    assert l1.read_locked_leases(request[1:2]) is not None
+    assert l1.read_locked_leases(request[3:]) is None
+    l1.finish_read_arrays(request[1:2], 1)
+    assert l1.prefetch_locked_bytes() == 0
+
+    assert [key.chunk_hash for key, _, _ in l1.evict_lru(1.0)] == [
+        b"e",
+        b"d",
+        b"b",
+        b"a",
+    ]
+
+
+def test_expired_native_release_cannot_consume_renewed_reads() -> None:
+    l1 = native.RustDramL1(64, alignment=8, external=True, read_ttl_ms=100)
+    keys = native.ObjectKeyBatch([b"a", b"z"], [0], "model")
+    reservations = l1.reserve_write(keys, 1, [False] * 2, layout=object())
+    l1.finish_write(keys, [handle for _, handle in reservations])
+    first = l1.new_read_deadline()
+    assert l1.lookup_prefix(keys, 0) == 2
+    time.sleep(0.12)
+    second = l1.new_read_deadline()
+    assert l1.lookup_prefix(keys, 0) == 2
+    l1.finish_read_arrays(keys, 1, first)
+    assert l1.read_locked_leases(keys, second) is not None
+    l1.finish_read_arrays(keys, 1, second)
+    assert l1.read_locked_leases(keys, second) is None
+
+
 def test_ordered_read_leases_across_shards_and_duplicate_positions() -> None:
     n = 256
     l1 = native.RustDramL1(n * 8, alignment=8, external=True, eviction="rust")
@@ -296,7 +337,7 @@ def test_ordered_read_leases_across_shards_and_duplicate_positions() -> None:
     l1.finish_write(batch, writers)
     positions = [*reversed(range(n)), 42, 0, 42]
     selected = batch.select(positions)
-    assert all(code == L1Error.SUCCESS.value for code, _ in l1.reserve_read(selected))
+    assert l1.lookup_prefix(selected, 0) == len(positions)
     leases = l1.read_locked_leases(selected)
     assert [lease.offset for lease in leases] == [writers[i].offset for i in positions]
     # The same positions can point at a different generation in a second
@@ -431,3 +472,20 @@ def test_interleaved_touch_prevents_tail_refresh() -> None:
     l1.touch_policy_keys(batch[:1])
     l1.finish_write(batch[1:], [h for _, h in rest])
     assert [k.chunk_hash for k, _, _ in l1.evict_lru(1.0)] == [b"a", b"c", b"b"]
+
+
+def test_array_bridge_keeps_original_grant_contract() -> None:
+    l1 = native.RustDramL1(256, alignment=8, external=True)
+    keys = native.ObjectKeyBatch([b"a", b"b"], [0], "model")
+    ok = L1Error.SUCCESS.value
+    codes, writers = l1.reserve_writer_arrays(
+        keys, 1, [False, False], "id", False, object()
+    )
+    assert codes == [ok, ok]
+    assert l1.publish_writers(keys, writers, "id") == (codes, [])
+    status, leases = l1.read_lease_arrays(keys, object(), 0, 1)
+    assert not status and len(leases) == 2
+    assert leases[0].get_size() == 1
+    status, more = l1.read_lease_arrays(keys, object(), 0)
+    assert not status and more[0] is not leases[0]
+    assert l1.finish_read_arrays(keys, 1) == (codes, [])
