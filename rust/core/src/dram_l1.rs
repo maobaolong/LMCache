@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::eviction::{EvictionState, PolicyEvent, PolicyRelease};
 use crate::object_key_batch::ObjectKeyBatch;
 use crate::object_key_identity::{ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef};
 use crate::read_lease::{LeaseLayout, ReadLease};
@@ -180,6 +181,30 @@ struct Block {
     layout: Option<Arc<Py<PyAny>>>,
     payload: Option<Box<Mutex<Arc<[u8]>>>>,
     used_size: AtomicUsize,
+}
+
+impl Block {
+    /// Retire at most one contiguous run at a time. A retained lease
+    /// prevents extraction, leaving its allocation completely untouched.
+    /// Only the final owner can transfer a physical extent into this run.
+    fn retire(block: Arc<Self>, pending: &mut Option<Self>, segment: usize) {
+        let Some(mut block) = Arc::into_inner(block) else {
+            return;
+        };
+        if let Some(run) = pending {
+            if Arc::ptr_eq(&run.arena, &block.arena)
+                && run.offset / segment == block.offset / segment
+                && (run.offset + run.extent == block.offset
+                    || block.offset + block.extent == run.offset)
+            {
+                run.offset = run.offset.min(block.offset);
+                run.extent += std::mem::take(&mut block.extent);
+                return;
+            }
+        }
+        // Dropping the previous run returns its extent under one arena lock.
+        *pending = Some(block);
+    }
 }
 
 impl Drop for Block {
@@ -540,6 +565,10 @@ impl ResidentIndex {
         self.shards.iter_mut().map(|shard| shard.get_mut().unwrap())
     }
 
+    fn contains_key(&self, key: &ObjectKeyRef<'_>) -> bool {
+        self.contains_at(key, self.locate(*key))
+    }
+
     fn contains_at(&self, key: &ObjectKeyRef<'_>, (shard, hash): (usize, u64)) -> bool {
         self.shards[shard]
             .read()
@@ -741,6 +770,7 @@ struct Index {
     resident: ResidentIndex,
     staging: NativeIndex<ObjectKeyData, Writers, RandomState>,
     staging_bytes: usize,
+    eviction: Mutex<Option<EvictionState>>,
 }
 
 impl Default for Index {
@@ -750,6 +780,7 @@ impl Default for Index {
             staging: NativeIndex::with_hasher(resident.hash),
             resident,
             staging_bytes: 0,
+            eviction: Mutex::default(),
         }
     }
 }
@@ -765,6 +796,14 @@ impl Drop for Index {
 }
 
 impl Index {
+    fn forget_absent_key(&mut self, key: ObjectKeyRef<'_>) {
+        if let Some(policy) = self.eviction.get_mut().unwrap().as_mut() {
+            if !self.resident.contains_key(&key) && !self.staging.contains_key(&key) {
+                policy.remove(key);
+            }
+        }
+    }
+
     fn is_evictable(&self, key: ObjectKeyRef<'_>, now: Instant) -> bool {
         let (shard, hash) = self.resident.locate(key);
         let resident = self.resident.shards[shard].read().unwrap();
@@ -779,6 +818,20 @@ impl Index {
                 .is_some_and(|writers| writers.values().any(|entry| !entry.grant.is_live(now)))
     }
 
+    fn evict(&mut self, key: ObjectKeyRef<'_>, now: Instant) -> Option<PolicyRelease> {
+        let staged_before = self.staging_bytes;
+        let (code, size) = self.delete(key, now, false, false);
+        let removed = matches!(code, Code::Success);
+        // A live reader or writer can keep the key while expired writers are reclaimed.
+        (removed || staged_before != self.staging_bytes).then(|| {
+            (
+                ObjectKeyIdentity::from_data(key.into_owned()),
+                removed,
+                size.filter(|_| removed),
+            )
+        })
+    }
+
     fn discard_expired_writer(&mut self, key: ObjectKeyRef<'_>, tag: &str, now: Instant) -> bool {
         if let Some(writers) = self.staging.get_mut(&key) {
             if let Some(staged) = writers.get(tag) {
@@ -791,6 +844,7 @@ impl Index {
             }
             if writers.is_empty() {
                 self.staging.remove(&key);
+                self.forget_absent_key(key);
             }
         }
         true
@@ -861,6 +915,7 @@ impl Index {
         let inserted = if admit {
             self.resident.admit(key, owned, staged, now)
         } else {
+            self.forget_absent_key(key);
             false
         };
         (Code::Success, inserted)
@@ -898,6 +953,12 @@ impl Index {
             Err(code) => return (code, None),
         };
         if removed || size.is_some() {
+            // A successful removal leaves no resident to check again.
+            if !self.staging.contains_key(&key) {
+                if let Some(policy) = self.eviction.get_mut().unwrap().as_mut() {
+                    policy.remove(key);
+                }
+            }
             (Code::Success, size)
         } else {
             (Code::Missing, None)
@@ -921,7 +982,7 @@ pub(super) struct RustDramL1 {
 #[pymethods]
 impl RustDramL1 {
     #[new]
-    #[pyo3(signature = (capacity, alignment=4096, write_ttl_ms=600_000, read_ttl_ms=300_000, *, external=false, segment=None))]
+    #[pyo3(signature = (capacity, alignment=4096, write_ttl_ms=600_000, read_ttl_ms=300_000, *, external=false, segment=None, eviction="python"))]
     fn new(
         capacity: usize,
         alignment: usize,
@@ -929,8 +990,15 @@ impl RustDramL1 {
         read_ttl_ms: u64,
         external: bool,
         segment: Option<usize>,
+        eviction: &str,
     ) -> PyResult<Self> {
-        let state = Index::default();
+        let mut state = Index::default();
+        let eviction = match eviction {
+            "python" => None,
+            "rust" => Some(EvictionState::new(false, state.resident.hash)),
+            "queued" => Some(EvictionState::new(true, state.resident.hash)),
+            _ => return Err(PyValueError::new_err("unknown eviction implementation")),
+        };
         if capacity == 0 || !alignment.is_power_of_two() {
             return Err(PyValueError::new_err(
                 "capacity must be positive and alignment a power of two",
@@ -949,6 +1017,7 @@ impl RustDramL1 {
             .step_by(segment)
             .map(|offset| (offset, segment.min(capacity - offset)))
             .collect();
+        state.eviction = Mutex::new(eviction);
         Ok(Self {
             state: RwLock::new(state),
             arena: Arc::new(Mutex::new(Arena {
@@ -1064,6 +1133,14 @@ impl RustDramL1 {
                 for (position, _, _) in eligible {
                     results[position] = outcome(Code::OutOfMemory);
                 }
+            }
+            if let Some(policy) = state.eviction.get_mut().unwrap().as_mut() {
+                policy.record(
+                    "reserved",
+                    batch.keys().zip(&results).filter_map(|(key, result)| {
+                        (result.0 == Code::Success as u32).then_some(key)
+                    }),
+                );
             }
             results
         }))
@@ -1228,6 +1305,14 @@ impl RustDramL1 {
                     (Code::Success as u32, Some(resident.read_handle(count)))
                 })
                 .collect();
+            if let Some(policy) = state.eviction.get_mut().unwrap().as_mut() {
+                policy.record(
+                    "created",
+                    batch.keys().zip(&results).filter_map(|(key, result)| {
+                        (result.0 == Code::Success as u32).then_some(key)
+                    }),
+                );
+            }
             results
         })))
     }
@@ -1430,6 +1515,7 @@ impl RustDramL1 {
                     .release(key, hash, count);
                 if let Some(size) = size {
                     removed.push((pos, size));
+                    state.forget_absent_key(key);
                 }
                 codes.push(code as u8);
             }
@@ -1502,6 +1588,118 @@ impl RustDramL1 {
         let state = self.state.read().unwrap();
         let now = Instant::now();
         batch.keys().any(|key| state.is_evictable(key, now))
+    }
+
+    /// Advance recency on explicit L1 touches.
+    fn touch_policy_keys(&self, py: Python<'_>, batch: &ObjectKeyBatch) {
+        self.with_read_index(py, batch, |state| {
+            if let Some(policy) = state.eviction.get_mut().unwrap().as_mut() {
+                policy.touch(batch);
+            }
+        });
+    }
+
+    /// Drain the policy's event stream, with a snapshot after queue overflow.
+    fn poll_policy_events(&self, py: Python<'_>) -> Vec<PolicyEvent> {
+        py.detach(|| {
+            let mut state = self.state.write().unwrap();
+            let Index {
+                eviction, resident, ..
+            } = &mut *state;
+            eviction
+                .get_mut()
+                .unwrap()
+                .as_mut()
+                .filter(|policy| policy.queues_events())
+                .map_or_else(Vec::new, |policy| {
+                    policy.poll(|key| resident.contains_key(&key))
+                })
+        })
+    }
+
+    /// Apply versioned discard commands without invalidating live reservations.
+    fn apply_eviction(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        versions: Vec<u64>,
+    ) -> PyResult<Vec<PolicyRelease>> {
+        if batch.keys().len() != versions.len() {
+            return Err(PyValueError::new_err("one policy version per key required"));
+        }
+        Ok(py.detach(|| {
+            let mut state = self.state.write().unwrap();
+            let now = Instant::now();
+            batch
+                .keys()
+                .zip(versions)
+                .filter_map(|(key, version)| {
+                    let policy = state
+                        .eviction
+                        .get_mut()
+                        .unwrap()
+                        .as_ref()
+                        .filter(|policy| policy.queues_events())?;
+                    (policy.version(key) == Some(version)).then_some(())?;
+                    state.evict(key, now)
+                })
+                .collect()
+        }))
+    }
+
+    /// Select and discard LRU candidates under the same native index lock.
+    #[pyo3(signature = (ratio, *, report=true))]
+    fn evict_lru(&self, py: Python<'_>, ratio: f64, report: bool) -> Vec<PolicyRelease> {
+        py.detach(|| {
+            let mut state = self.state.write().unwrap();
+            let Index {
+                eviction,
+                resident,
+                staging,
+                ..
+            } = &mut *state;
+            let Some(policy) = eviction
+                .get_mut()
+                .unwrap()
+                .as_mut()
+                .filter(|policy| !policy.queues_events())
+            else {
+                return Vec::new();
+            };
+            if !(ratio > 0.0 && ratio <= 1.0) {
+                return Vec::new();
+            }
+            let now = Instant::now();
+            let target = ((policy.len() as f64 * ratio) as usize).max(1);
+            if staging.is_empty() {
+                let segment = self.arena.lock().unwrap().segment;
+                let mut pending = None;
+                return policy.evict_residents(target, report, |key, hash| {
+                    let block = resident
+                        .remove_unlocked(key, now, false, ResidentIndex::location(hash))
+                        .ok()??;
+                    let size = block.used_size.load(Ordering::Relaxed);
+                    Block::retire(block, &mut pending, segment);
+                    Some(size)
+                });
+            }
+            // An expired or concurrent writer needs full reconciliation.
+            let state = &mut *state;
+            let policy = state.eviction.lock().unwrap();
+            let candidates: Vec<_> = policy
+                .as_ref()
+                .unwrap()
+                .oldest()
+                .filter(|&key| state.is_evictable(key, now))
+                .take(target)
+                .map(ObjectKeyRef::into_owned)
+                .collect();
+            drop(policy);
+            candidates
+                .iter()
+                .filter_map(|key| state.evict(key.as_key(), now))
+                .collect()
+        })
     }
 
     /// Account for all batch keys or just the supplied hit positions.
@@ -1616,6 +1814,7 @@ impl RustDramL1 {
                     let code = entry.finish(handle.as_ref(), now, count);
                     if matches!(code, Code::Success) && entry.temporary && entry.readers == 0 {
                         state.resident.remove(&key);
+                        state.forget_absent_key(key);
                     }
                     code as u32
                 })
@@ -1657,7 +1856,12 @@ impl RustDramL1 {
     fn reset(&self, py: Python<'_>) {
         py.detach(|| {
             let mut state = self.state.write().unwrap();
-            let previous = std::mem::take(&mut *state);
+            let mut previous = std::mem::take(&mut *state);
+            *state.eviction.get_mut().unwrap() = previous.eviction.get_mut().unwrap().take();
+            let hash = state.resident.hash;
+            if let Some(policy) = state.eviction.get_mut().unwrap().as_mut() {
+                policy.reset(hash);
+            }
             drop(previous);
         });
     }
@@ -1693,6 +1897,11 @@ impl RustDramL1 {
                     let mut shard = resident.shards[shard].write().unwrap();
                     let (code, removed) = shard.release(key, hash, count);
                     drop(shard);
+                    if removed.is_some() && !state.staging.contains_key(&key) {
+                        if let Some(policy) = state.eviction.lock().unwrap().as_mut() {
+                            policy.remove(key);
+                        }
+                    }
                     (code, removed)
                 })
                 .collect()
@@ -1804,6 +2013,19 @@ impl RustDramL1 {
                     code as u32
                 })
                 .collect();
+            if let Some(policy) = state.eviction.get_mut().unwrap().as_mut().filter(|_| admit) {
+                if results.iter().all(|&code| code == Code::Success as u32)
+                    && policy.refresh_tail(batch)
+                {
+                    return (results, conflicts);
+                }
+                policy.record(
+                    "created",
+                    batch.keys().zip(&results).filter_map(|(key, result)| {
+                        (*result == Code::Success as u32).then_some(key)
+                    }),
+                );
+            }
             (results, conflicts)
         }))
     }
@@ -1822,6 +2044,39 @@ fn owned_handles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retirement_keeps_escaped_blocks_and_segment_boundaries() {
+        for reverse in [false, true] {
+            let arena = Arc::new(Mutex::new(Arena {
+                capacity: 64,
+                segment: 32,
+                free: BTreeMap::from([(0, 32), (32, 32)]),
+                used: 0,
+            }));
+            let mut slots = Arena::allocate_batch(&arena, 8, 5, 8, None).unwrap();
+            let escaped = slots[1].clone();
+            if reverse {
+                slots.reverse();
+            }
+            let mut pending = None;
+            for slot in slots {
+                Block::retire(slot, &mut pending, 32);
+            }
+            drop(pending);
+            assert_eq!(arena.lock().unwrap().used, 8);
+            assert_eq!(
+                arena.lock().unwrap().free,
+                BTreeMap::from([(0, 8), (16, 16), (32, 32)])
+            );
+            drop(escaped);
+            assert_eq!(arena.lock().unwrap().used, 0);
+            assert_eq!(
+                arena.lock().unwrap().free,
+                BTreeMap::from([(0, 32), (32, 32)])
+            );
+        }
+    }
 
     #[test]
     fn allocation_and_coalescing_respect_registration_boundaries() {

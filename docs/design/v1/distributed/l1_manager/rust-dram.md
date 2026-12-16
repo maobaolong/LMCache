@@ -2,8 +2,9 @@
 
 `RustDramL1Manager(config)` implements the existing [L1 manager contract](../l1_manager_interface.md).
 Construct it directly with an `L1ManagerConfig` for a fixed private DRAM pool
-(`use_lazy=False`, `shm_name=""`, no hugepages or mlock). The factory and
-server configuration still select the existing managers. Building the
+(`use_lazy=False`, `shm_name=""`, no hugepages or mlock). Set
+`"implementation": "rust"` on a DRAM pool to opt in via the server.
+Python remains the default. Building the
 optional extension requires `LMCACHE_BUILD_RUST_CORE=1`.
 
 The manager snapshots each input row into an object key batch. Native
@@ -24,9 +25,11 @@ view or handle still owns its block. Only the final owner returns the
 offset to the arena. Aborted pinned writers are quarantined until teardown.
 Callers must keep a view alive until an asynchronous transfer completes.
 
-The existing Python eviction policy observes the normal listener callbacks
+With the default eviction implementation, the Python policy observes the normal listener callbacks
 in request order. It decides which keys to delete, including suffix-first
-LRU eviction. The native index checks locks again during deletion.
+LRU eviction. The native index checks locks again during deletion. See the
+[policy boundary](l1-manager-types.md#rust-dram-eviction-policy-boundary)
+for queued decisions and native LRU.
 
 ## Handle and request lifetimes
 

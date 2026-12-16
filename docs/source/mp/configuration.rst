@@ -465,6 +465,20 @@ automatic L2 affinity, and per-manager reporting. The flags below remain the leg
 single-L1 interface. For placing L1 on CXL-attached memory see
 *Device-DAX / CXL L1* below.
 
+For a preallocated private DRAM L1, set ``"implementation": "rust"`` in
+the DRAM object's JSON to select the experimental Rust implementation. This
+requires a wheel with the Rust core extension or a source build using
+``LMCACHE_BUILD_RUST_CORE=1``. The Python implementation is the default.
+Rust DRAM does not support lazy allocation, shared memory, hugepages, or
+``mlock``.
+
+A Rust DRAM pool also accepts ``"eviction_implementation": "rust"`` for
+native LRU. This requires the pool's effective eviction policy to be
+``LRU``. Use ``"queued"`` to drive the selected Python eviction policy
+from native event batches, or leave the default ``"python"`` for
+synchronous policy events. All three use the same watermark and eviction
+ratio. The choice is local to that L1 pool.
+
 .. list-table::
    :header-rows: 1
    :widths: 30 15 55

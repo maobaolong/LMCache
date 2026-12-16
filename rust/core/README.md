@@ -52,7 +52,7 @@ handle for each reservation. Writers get a separate `DramLease`. In the
 Python manager the platform owns the mutable DRAM pool, so leases keep
 its offset reserved and expose tensor-compatible views without copying.
 See [Rust DRAM L1](../../docs/design/v1/distributed/l1_manager/rust-dram.md)
-for construction and lifetime rules. The server factory stays unchanged.
+for construction and lifetime rules. Select the manager with `"implementation": "rust"` in a DRAM pool configuration.
 
 The main Linux CUDA and Apple Silicon CPU release wheels bundle the prebuilt
 extension. A regular source install uses Python and needs no Rust toolchain.
