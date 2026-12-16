@@ -1341,6 +1341,87 @@ impl RustDramL1 {
         readers(self.read_outcomes(py, batch, Some(read_locks.clamp(1, 128))))
     }
 
+    /// Acquire prefetch read locks and return the hit positions in input order.
+    fn reserve_prefetch_hits<'py>(
+        &self,
+        py: Python<'py>,
+        batch: &ObjectKeyBatch,
+        read_locks: usize,
+        notify: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let count = read_locks.clamp(1, 128);
+        let grants: Vec<_> = py.detach(|| {
+            let mut state = self.state.write().unwrap();
+            let now = Instant::now();
+            batch
+                .keys()
+                .enumerate()
+                .filter_map(|(position, key)| {
+                    let (index, hash) = state.resident.locate(key);
+                    let shard = state.resident.shards[index].get_mut().unwrap();
+                    let RawEntryMut::Occupied(mut row) = shard
+                        .entries
+                        .raw_entry_mut_v1()
+                        .from_key_hashed_nocheck(hash, &key)
+                    else {
+                        return None;
+                    };
+                    let slot = row.index();
+                    let entry = row.get_mut();
+                    entry.lock_read(now, self.read_ttl, count);
+                    Some((position, hash, slot, entry.serial, entry.epoch))
+                })
+                .collect()
+        });
+        if grants.is_empty() {
+            return Ok(PyList::empty(py));
+        }
+        // A listener can re-enter the manager, including replacing a key.
+        // Never hold the state mutex during Python dispatch or apply the
+        // original reservation to another block or another lock epoch.
+        let result = PyList::new(py, grants.iter().map(|grant| grant.0)).and_then(|hits| {
+            notify.call1((&hits,))?;
+            Ok(hits)
+        });
+        let failed = result.is_err();
+        py.detach(|| {
+            let mut state = self.state.write().unwrap();
+            let now = Instant::now();
+            for (position, hash, slot, serial, epoch) in grants {
+                let Some(key) = batch.get_key(position) else {
+                    continue;
+                };
+                // The serial identifies this allocation even after a row
+                // moves. A new lock on the same allocation changes the epoch.
+                let index = ResidentIndex::location(hash).0;
+                let shard = state.resident.shards[index].get_mut().unwrap();
+                let entry = match shard.entries.get_index_mut(slot) {
+                    Some((_, row)) if row.serial == serial => row,
+                    _ => match shard.entries.get_mut(&key) {
+                        Some(row) => row,
+                        None => continue,
+                    },
+                };
+                if entry.serial != serial || entry.epoch != epoch || !entry.is_locked(now) {
+                    continue;
+                }
+                if failed {
+                    entry.readers = entry.readers.saturating_sub(count);
+                } else {
+                    entry.prefetched = true;
+                    if let hashbrown::hash_map::RawEntryMut::Vacant(slot) = shard
+                        .prefetched
+                        .raw_entry_mut()
+                        .from_key_hashed_nocheck(hash, &key)
+                    {
+                        slot.insert_hashed_nocheck(hash, key.into_owned(), ());
+                    }
+                }
+            }
+        });
+        result
+    }
+
     /// Borrow a buffer already protected by a read reservation.
     fn unsafe_read(&self, py: Python<'_>, batch: &ObjectKeyBatch) -> Vec<Outcome<Reader>> {
         readers(self.read_outcomes(py, batch, None))

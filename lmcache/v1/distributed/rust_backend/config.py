@@ -101,11 +101,26 @@ def _split(values: dict[str, object]) -> tuple[dict[str, object], str, str]:
     return raw, backend, policy
 
 
-StorageManagerConfig = standard.StorageManagerConfig
+ControllerImplementation = Literal["python", "rust-state", "rust"]
+
+
+@dataclass
+class StorageManagerConfig(standard.StorageManagerConfig):
+    controller_implementation: ControllerImplementation = "python"
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.controller_implementation not in ("python", "rust-state", "rust"):
+            raise ValueError("Unknown storage controller implementation")
 
 
 def get_arg_parser() -> argparse.ArgumentParser:
     parser = standard.get_arg_parser()
+    parser.add_argument(
+        "--storage-controllers",
+        choices=("python", "rust-state", "rust"),
+        default="python",
+    )
 
     return parser
 
@@ -134,6 +149,7 @@ def parse_args_to_config(args: argparse.Namespace) -> StorageManagerConfig:
             **{f.name: getattr(config, f.name) for f in fields(config) if f.init},
             "l1_manager_configs": managers,
             "l1_manager_config": managers[0],
+            "controller_implementation": args.storage_controllers,
         }
     )
 
