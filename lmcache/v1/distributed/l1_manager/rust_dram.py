@@ -50,6 +50,7 @@ from lmcache.v1.distributed.l1_manager.base import (
 )
 from lmcache.v1.memory_management import (
     MemoryFormat,
+    MemoryObj,
     MemoryObjMetadata,
     TensorMemoryObj,
     pinned_pool_segment_bytes,
@@ -628,6 +629,14 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
     @l1_mgr_synchronized
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
         return self._read_leases(keys, None)
+
+    @l1_mgr_synchronized
+    def read_locked_views(self, keys: list[ObjectKey]) -> list[MemoryObj] | None:
+        """Return ordered views when every key holds a live read lock."""
+        pool = self._pool
+        if pool is None:
+            return None
+        return self._core._ordered_views(self._batch(keys), pool, pool.ptr)
 
     @_queue_read
     @l1_mgr_synchronized

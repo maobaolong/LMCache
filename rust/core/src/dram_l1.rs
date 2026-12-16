@@ -1548,6 +1548,78 @@ impl RustDramL1 {
         Ok(results.dict)
     }
 
+    /// Move validated grants into individual leases after releasing every shard.
+    fn _ordered_views(
+        &self,
+        py: Python<'_>,
+        batch: &ObjectKeyBatch,
+        pool: &Bound<'_, PyAny>,
+        base: usize,
+    ) -> PyResult<Option<Vec<Py<ReadLease>>>> {
+        self.read_locked_leases(py, batch)
+            .map(|handles| {
+                handles
+                    .into_iter()
+                    .map(|h| ReadLease::from_handle(py, h, pool.clone().unbind(), base))
+                    .collect()
+            })
+            .transpose()
+    }
+
+    /// Export ordered leases only when the entire batch is read locked.
+    fn read_locked_leases(&self, py: Python<'_>, batch: &ObjectKeyBatch) -> Option<Vec<DramLease>> {
+        py.detach(|| {
+            let state = self.state.read().unwrap();
+            let resident = &state.resident;
+            // A batch can span every shard. Acquire shared guards once in
+            // index order for long scans. Writers take at most one shard at a
+            // time or hold the outer write lock. Keep small reads local.
+            let guards = (batch.len() >= RESIDENT_SHARDS)
+                .then(|| resident.shards.each_ref().map(|lock| lock.read().unwrap()));
+            let mut expires = None::<Instant>;
+            let mut handles = Vec::with_capacity(batch.len().min(4096));
+            // Slots are positional hints. A moved or replaced row must
+            // resolve through its key, even if the old slot is locked.
+            let plan = batch.slots.get();
+            for position in 0..batch.len() {
+                let planned = guards.as_ref().zip(plan).and_then(|(locked, slots)| {
+                    let slot = &slots[position];
+                    let (_, entry) = locked[slot.shard].entries.get_index(slot.row)?;
+                    (entry.serial == slot.serial).then_some(entry)
+                });
+                let single;
+                let entry = if let Some(entry) = planned {
+                    entry
+                } else {
+                    let key = batch.get_key(position)?;
+                    let (shard, hash) = resident.locate(key);
+                    let table = if let Some(locked) = &guards {
+                        &locked[shard]
+                    } else {
+                        single = resident.shards[shard].read().unwrap();
+                        &single
+                    };
+                    table
+                        .entries
+                        .raw_entry_v1()
+                        .from_key_hashed_nocheck(hash, &key)?
+                        .1
+                };
+                if entry.readers == 0 {
+                    return None;
+                }
+                expires = Some(expires.map_or(entry.deadline, |d| d.min(entry.deadline)));
+                handles.push(entry.read_handle(0));
+            }
+            // One deadline check covers every row and the request itself.
+            // Reject the batch if a lock expired during this scan.
+            if expires.is_some_and(|d| Instant::now() >= d) {
+                return None;
+            }
+            Some(handles)
+        })
+    }
+
     /// Release aggregate locks used by the Python L1 interface.
     /// The second field is the byte length of a deleted temporary object.
     fn finish_read_by_key(
