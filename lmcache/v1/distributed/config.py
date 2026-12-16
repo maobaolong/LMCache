@@ -951,12 +951,17 @@ class StorageManagerConfig:
     controller_implementation: ControllerImplementation = "python"
     """Select the scheduling state implementation for store and prefetch."""
 
+    storage_implementation: Literal["python", "rust"] = "python"
+    """Select the StorageManager's orchestration planner."""
+
     def __post_init__(self) -> None:
         if self.unfull_chunk_l1_size_in_bytes < 0:
             raise ValueError(
                 "unfull_chunk_l1_size_in_bytes must be >= 0, got "
                 f"{self.unfull_chunk_l1_size_in_bytes}"
             )
+        if self.storage_implementation not in ("python", "rust"):
+            raise ValueError("Unknown storage manager implementation")
         if self.controller_implementation not in ("python", "rust-state", "rust"):
             raise ValueError("Unknown storage controller implementation")
         if not self.l1_manager_configs:
@@ -1341,6 +1346,12 @@ def add_storage_manager_args(
         "deprecated alias of 'default'.",
     )
     policy_group.add_argument(
+        "--storage-manager",
+        choices=("python", "rust"),
+        default="python",
+        help="Select the StorageManager orchestration planner. Default: python.",
+    )
+    policy_group.add_argument(
         "--storage-controllers",
         choices=("python", "rust-state", "rust"),
         default="python",
@@ -1504,6 +1515,7 @@ def parse_args_to_config(
             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
             unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
             controller_implementation=args.storage_controllers,
+            storage_implementation=args.storage_manager,
         )
     if args.l1_size_gb is None or defaults is None:
         raise ValueError(
@@ -1597,6 +1609,7 @@ def parse_args_to_config(
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
         unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
         controller_implementation=args.storage_controllers,
+        storage_implementation=args.storage_manager,
     )
     return config
 

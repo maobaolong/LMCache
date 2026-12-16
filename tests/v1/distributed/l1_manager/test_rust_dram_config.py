@@ -175,10 +175,19 @@ def test_storage_manager_evicts_request_suffix_first(
         storage.close()
 
 
-@pytest.mark.parametrize("implementation", ["python", "rust-state", "rust"])
-@pytest.mark.parametrize("tagged", [False, True], ids=["legacy", "tagged"])
+@pytest.mark.parametrize(
+    ("implementation", "tagged", "storage_implementation"),
+    [
+        pytest.param(
+            mode, tagged, "python", id=f"{mode}-{'tagged' if tagged else 'legacy'}"
+        )
+        for mode in ("python", "rust-state", "rust")
+        for tagged in (False, True)
+    ]
+    + [pytest.param("rust", True, "rust", id="native-orchestration")],
+)
 def test_storage_controllers_round_trip_through_l2(
-    implementation: str, tagged: bool
+    implementation: str, tagged: bool, storage_implementation: str
 ) -> None:
     if implementation != "python":
         pytest.importorskip("lmcache.v1.distributed._rust_core")
@@ -199,6 +208,8 @@ def test_storage_controllers_round_trip_through_l2(
         args.extend(["--l1-size-gb", "0.001"])
     if implementation != "python":
         args.extend(["--storage-controllers", implementation])
+    if storage_implementation != "python":
+        args.extend(["--storage-manager", storage_implementation])
     config = parse_args_to_config(parser.parse_args(args))
     storage = StorageManager(config)
     try:
@@ -234,6 +245,7 @@ def test_storage_controllers_round_trip_through_l2(
         assert result is not None
         assert result.l1_hit_count == 0 and result.l2_hit_count == 1
         status = storage.report_status()
+        assert status["implementation"] == storage_implementation
         assert status["store_controller"]["implementation"] == implementation
         assert status["prefetch_controller"]["implementation"] == implementation
         loop = "rust" if implementation == "rust" else "python"
@@ -271,3 +283,41 @@ def test_rust_expired_locks_allow_eviction_and_write_retry() -> None:
         assert l1.reserve_write([key], [False], _LAYOUT)[key][0] == L1Error.SUCCESS
     finally:
         l1.close()
+
+
+def test_ordered_storage_exception_releases_locks_but_keeps_escaped_view() -> None:
+    """An aborted prefetch consumer must not revoke its exported storage."""
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
+    settings = _settings(implementation="rust", size_gb=16384 / (1 << 30))
+    config = parse_args_to_config(
+        get_arg_parser().parse_args(
+            ["--eviction-policy", "noop", "--l1-manager", json.dumps(settings)]
+        )
+    )
+    storage = StorageManager(config)
+    try:
+        (manager,) = storage.l1_managers()
+        assert isinstance(manager, RustDramL1Manager)
+        keys = [ObjectKey(k, "m", 0) for k in (b"a", b"b")]
+        reservations = storage.reserve_write(keys, _LAYOUT)
+        owners = l1_owners_of(reservations)
+        for i, key in enumerate(keys):
+            tensor = reservations[key].raw_tensor
+            assert tensor is not None
+            tensor.fill_(i + 1)
+        storage.finish_write(keys, owners)
+        del tensor, reservations
+        assert manager.reserve_prefetch_hits(keys, 1) == [0, 1]
+        with pytest.raises(RuntimeError, match="consumer failed"):
+            with storage.read_prefetched_results(keys[::-1], owners) as views:
+                assert views is not None
+                escaped = views[0]
+                assert bytes(escaped.byte_array) == bytes([2]) * 8
+                raise RuntimeError("consumer failed")
+        assert manager.read_locked_views(keys) is None
+        assert all(manager.is_key_evictable(key) for key in keys)
+        manager.delete(keys)
+        del views
+        assert bytes(escaped.byte_array) == bytes([2]) * 8
+    finally:
+        storage.close()
