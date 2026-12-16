@@ -2,7 +2,10 @@
 
 This crate builds `lmcache.v1.distributed._rust_core`, an optional Python
 extension for processing cache keys in batches and keeping cached data
-alive while readers use it. The server still uses the Python implementation.
+alive while readers use it. The server defaults to Python. To use the
+Rust pool, set `"implementation": "rust"` in the DRAM L1 configuration.
+See [Rust DRAM L1](../../docs/design/v1/distributed/l1_manager/rust-dram.md)
+for configuration and lease lifetimes.
 
 The main Linux CUDA and Apple Silicon CPU release wheels bundle the prebuilt
 extension. A regular source install uses Python and needs no Rust toolchain.
