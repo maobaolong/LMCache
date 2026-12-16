@@ -32,6 +32,9 @@ fn _rust_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     read_result::init(module)?;
     module.add_class::<result_rows::ReadOrder>()?;
     module.add_class::<read_lease::LeaseLayout>()?;
+    module.add_class::<dram_l1::PackedReads>()?;
+    module.add_function(wrap_pyfunction!(dram_l1::_host_regions, module)?)?;
+    module.add_class::<dram_l1::NativeReadDeadline>()?;
     module.add_class::<dram_l1::RustDramL1>()?;
     module.add_class::<PrefetchQueue>()?;
     module.add_class::<StoreBudget>()?;

@@ -2887,3 +2887,37 @@ def test_engine_driven_context_shm_close_is_idempotent() -> None:
     finally:
         shm_munmap(addr, 4096)
         shm_unlink(shm_name)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_native_inline_retrieve_holds_read_locks_while_encoding(fails: bool) -> None:
+    """The chunks alias L1 memory, so their read locks outlive the encoding."""
+    obj_key = _group_obj_key(0, 0)
+    storage = MagicMock()
+
+    class SingleView:
+        accesses = 0
+
+        @property
+        def tensor(self) -> torch.Tensor:
+            self.accesses += 1
+            return torch.zeros(2, 2)
+
+    view = SingleView()
+    storage.read_prefetched_results.return_value.__enter__.return_value = [view]
+    strategy = server_transfer.InlineTransferStrategy(storage)
+
+    def encode(_tensors: list[torch.Tensor]) -> bytes:
+        storage.finish_read_prefetched.assert_not_called()
+        if fails:
+            raise ValueError("encode failed")
+        return b"data"
+
+    with patch.object(server_transfer, "encode_tensors", side_effect=encode):
+        with pytest.raises(ValueError) if fails else nullcontext():
+            strategy.prepare_retrieve(
+                _default_key(), 2, lambda _key, _hasher: [obj_key], MagicMock()
+            )
+
+    assert view.accesses == 1
+    storage.finish_read_prefetched.assert_called_once_with([obj_key], l1_owners=None)

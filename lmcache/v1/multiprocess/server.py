@@ -437,7 +437,19 @@ def _start_cache_server(
 
     # TODO(chunxiaozheng): Support multiple chunk sizes in CacheBlend and
     # Coordinator, then remove this compatibility guard.
-    ctx = MPCacheServerContext(
+    context_type = MPCacheServerContext
+    if (
+        storage_manager_config.native_request_keys
+        and mp_config.supported_transfer_mode == "lmcache_driven"
+    ):
+        # Inline and SHM clients finish reads using per-key owner maps.
+        # First Party
+        from lmcache.v1.multiprocess.rust_backend.engine_context import (
+            MPCacheServerContext as PackedContext,
+        )
+
+        context_type = PackedContext
+    ctx = context_type(
         storage_manager_config=storage_manager_config,
         chunk_size=mp_config.chunk_size,
         hash_algorithm=mp_config.hash_algorithm,

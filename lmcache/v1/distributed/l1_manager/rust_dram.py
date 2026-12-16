@@ -3,13 +3,13 @@
 
 # Standard
 from collections import OrderedDict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import cached_property, lru_cache, wraps
 from itertools import repeat
 from operator import is_
 from threading import Condition, Lock, RLock, get_ident
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, overload
 import ctypes
 import time
 import weakref
@@ -50,6 +50,7 @@ from lmcache.v1.distributed.l1_manager.base import (
     next_l1_manager_id,
     validate_read_locks,
 )
+from lmcache.v1.distributed.rust_backend.api import HostMemoryBatch
 from lmcache.v1.distributed.rust_backend.internal_api import (
     L1PolicyBoundary,
     L1PolicyEvent,
@@ -72,7 +73,9 @@ if TYPE_CHECKING:
     # First Party
     from lmcache.v1.distributed._rust_core import (
         DramLease,
+        NativeReadDeadline,
         ObjectKeyBatch,
+        PackedReads,
         ReadOrder,
     )
 
@@ -138,6 +141,10 @@ class _PinnedPool:
         self._dense: tuple[torch.Size, torch.dtype, int, type[ctypes.Array]] | None = (
             None
         )
+        # First Party
+        from lmcache.v1.distributed._rust_core import ReadLease
+
+        self.read_lease_type = ReadLease
 
     def exporter(self, handle: "DramLease") -> ctypes.Array:
         exporter = _leased_exporter_type(handle.extent).from_address(
@@ -267,6 +274,96 @@ class _RustLeasedMemoryObj(TensorMemoryObj):
 
     def get_physical_size(self) -> int:
         return self.handle.extent
+
+
+class RustTransferBatch(HostMemoryBatch):
+    """Hold the pool and generation handles across a packed request's transfer."""
+
+    def __init__(
+        self, pool: _PinnedPool, handles: list["DramLease | None"], owner: int
+    ) -> None:
+        self._pool = pool
+        self._handles = handles
+        self._packed: PackedReads | None = None
+        self._read_only = False
+        self._owner = owner
+        self._objects: dict[DramLease, MemoryObj] = {}
+
+    @classmethod
+    def from_reads(
+        cls, pool: _PinnedPool, leases: "PackedReads", owner: int
+    ) -> "RustTransferBatch":
+        """Keep ordered reads native until a caller requests a handle."""
+        batch = cls(pool, [], owner)
+        batch._packed = leases
+        batch._read_only = True
+        return batch
+
+    @property
+    def handles(self) -> list["DramLease | None"]:
+        """Return the original handles for stream-ordered completion."""
+        if self._packed is not None:
+            with self._pool.view_lock:
+                if self._packed is not None:
+                    self._handles = self._packed.handles()
+                    self._packed = None
+        return self._handles
+
+    def __len__(self) -> int:
+        packed = self._packed
+        return len(packed) if packed is not None else len(self._handles)
+
+    @overload
+    def __getitem__(self, index: int) -> MemoryObj | None: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[MemoryObj | None]: ...
+
+    def __getitem__(
+        self, index: int | slice
+    ) -> MemoryObj | None | list[MemoryObj | None]:
+        if isinstance(index, slice):
+            return [self[pos] for pos in range(*index.indices(len(self)))]
+        handle = self.handles[index]
+        if handle is None:
+            return None
+        obj = self._objects.get(handle)
+        if obj is None:
+            if self._read_only:
+                # Tensor-only consumers can use the original Step 7 fast path.
+                # The lease defers metadata and retains its own pool reference.
+                obj = self._pool.read_lease_type(handle, self._pool, self._pool.ptr)
+            else:
+                obj = _RustLeasedMemoryObj(self._pool, handle, self._owner)
+            self._objects[handle] = obj
+        return obj
+
+    def host_regions(self) -> list[tuple[int, int, int] | None]:
+        """Return transfer regions without constructing tensors or metadata."""
+        # First Party
+        from lmcache.v1.distributed._rust_core import _host_regions
+
+        packed = self._packed
+        if packed is not None:
+            return packed.host_regions(self._pool.ptr)
+        return _host_regions(self._handles, self._pool.ptr)
+
+    def with_positions(
+        self, count: int, positions: Iterable[int]
+    ) -> "RustTransferBatch":
+        """Map reserved handles to their positions in an object group's chunks."""
+        handles: list[DramLease | None] = [None] * count
+        for position, handle in zip(positions, self.handles, strict=True):
+            handles[position] = handle
+        # Both views must yield the same compatibility object for a given handle.
+        batch = RustTransferBatch(self._pool, handles, self._owner)
+        batch._objects = self._objects
+        batch._read_only = self._read_only
+        return batch
+
+    def materialized_objects(self) -> Iterable[MemoryObj]:
+        """Return compatibility objects used by a fallback transfer."""
+        return self._objects.values()
 
 
 class _ReadTurns:
@@ -407,7 +504,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
         self._listeners: list[L1ManagerListener] = []
         self._event_bus = get_event_bus()
         self._staging: dict[str, dict[ObjectKey, _RustLeasedMemoryObj]] = {}
-        self._quarantine: list[_RustLeasedMemoryObj] = []
+        self._quarantine: list[MemoryObj] = []
         _register_gauges(self)
 
     @property
@@ -445,6 +542,10 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             ):
                 return unique
         return None
+
+    def batch_from_keys(self, keys: list[ObjectKey]) -> "ObjectKeyBatch":
+        """Map compatibility keys to positions in a native request capture."""
+        return self._batch(keys)
 
     def _batch(self, keys: Iterable[ObjectKey]) -> "ObjectKeyBatch":
         if type(keys) is list and keys and type(keys[0]) is ObjectKey:
@@ -629,6 +730,100 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
 
         return self._core.reserve_prefetch_hits(batch, count, notify)
 
+    @l1_mgr_synchronized
+    def can_read_native_requests(self) -> bool:
+        return not any(
+            self._event_bus.has_subscribers(event)
+            for event in (
+                EventType.L1_READ_RESERVED,
+                EventType.L1_READ_FINISHED,
+                EventType.L1_KEYS_ACCESSED,
+            )
+        ) and all(
+            not _wants_keys(listener, method)
+            for listener in self._listeners
+            for method in (
+                "on_l1_keys_reserved_read",
+                "on_l1_keys_read_finished",
+                "on_l1_keys_accessed",
+            )
+        )
+
+    def new_native_read_deadline(self) -> "NativeReadDeadline":
+        """Capture the deadline before a packed lookup acquires any read locks."""
+        return self._core.new_read_deadline()
+
+    def lookup_native_prefix(self, batch: "ObjectKeyBatch", covered: int) -> int:
+        """Retain the contiguous prefix past the engine-covered chunks."""
+        return self._core.lookup_prefix(batch, covered)
+
+    def _touch_native_batch(self, batch: "ObjectKeyBatch") -> None:
+        if len(batch) and self.eviction_implementation != "python":
+            self._core.touch_policy_keys(batch)
+
+    @l1_mgr_synchronized
+    def touch_native_batch(self, batch: "ObjectKeyBatch") -> None:
+        self._touch_native_batch(batch)
+
+    def read_native_batch(
+        self,
+        batch: "ObjectKeyBatch",
+        deadline: float,
+        native_deadline: "NativeReadDeadline",
+    ) -> list[MemoryObj] | None:
+        """Return independent leases in request order for list consumers."""
+        pool = self._pool
+        if pool is None or time.monotonic() >= deadline:
+            return None
+        return self._core._ordered_views(batch, pool, pool.ptr, native_deadline)
+
+    def _read_transfer_batch(
+        self,
+        batch: "ObjectKeyBatch",
+        deadline: float,
+        native_deadline: "NativeReadDeadline",
+    ) -> RustTransferBatch | None:
+        if time.monotonic() >= deadline:
+            return None
+        pool = self._pool
+        if pool is None:
+            return None
+        leases = self._core.packed_reads(batch, native_deadline)
+        if leases is None:
+            return None
+        return RustTransferBatch.from_reads(pool, leases, self.l1_manager_id)
+
+    def finish_native_read(
+        self,
+        batch: "ObjectKeyBatch",
+        deadline: float,
+        native_deadline: "NativeReadDeadline",
+    ) -> None:
+        if not len(batch) or time.monotonic() >= deadline:
+            return
+        codes, removed = self._core.finish_read_arrays(batch, 1, native_deadline)
+        with self._lock:
+            method, event = "on_l1_keys_read_finished", EventType.L1_READ_FINISHED
+            if self._event_bus.has_subscribers(event) or any(
+                _wants_keys(listener, method) for listener in self._listeners
+            ):
+                self._notify(
+                    method,
+                    event,
+                    [
+                        _policy_key(batch[pos])
+                        for pos, code in enumerate(codes)
+                        if code == _SUCCESS
+                    ],
+                )
+            else:
+                for listener in self._listeners:
+                    _count_keys(listener, method, codes.count(_SUCCESS))
+            if removed:
+                self._report_deleted(
+                    {_policy_key(batch[pos]): size for pos, size in removed}
+                )
+
     def _read_leases(
         self, keys: list[ObjectKey], count: int | None
     ) -> dict[ObjectKey, L1OperationResult]:
@@ -747,7 +942,7 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             self._report_deleted({keys[position]: size for position, size in removed})
         return results
 
-    def _discard(self, obj: _RustLeasedMemoryObj) -> None:
+    def _discard(self, obj: MemoryObj) -> None:
         if obj.is_pinned:
             self._quarantine.append(obj)
 
@@ -959,6 +1154,135 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             tag=tag,
         )
         return results
+
+    @l1_mgr_synchronized
+    def can_write_native_requests(self) -> bool:
+        return not self._event_bus.has_subscribers(EventType.L1_WRITE_RESERVED) and all(
+            not _wants_keys(listener, "on_l1_keys_reserved_write")
+            for listener in self._listeners
+        )
+
+    @l1_mgr_synchronized
+    def reserve_write_batch(
+        self, batch: "ObjectKeyBatch", layout_desc: MemoryLayoutDesc, tag: str
+    ) -> list[_RustLeasedMemoryObj | None]:
+        writers = self._reserve_transfer_batch(batch, layout_desc, tag)
+        try:
+            return [
+                self._memory_obj(handle) if handle is not None else None
+                for handle in writers.handles
+            ]
+        except Exception:
+            self._core.finish_write_and_delete(batch, writers.handles, tag)
+            raise
+
+    @l1_mgr_synchronized
+    def _reserve_transfer_batch(
+        self, batch: "ObjectKeyBatch", layout_desc: MemoryLayoutDesc, tag: str
+    ) -> RustTransferBatch:
+        """Retain positional writers for transfer and completion."""
+        pool = self._pool
+        if pool is None:
+            raise RuntimeError("Rust DRAM pool is closed")
+        size = sum(
+            shape.numel() * dtype.itemsize
+            for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
+        )
+        _, handles = self._core.reserve_writer_arrays(
+            batch,
+            size,
+            [False] * len(batch),
+            tag,
+            False,
+            self._lease_layout(
+                MemoryLayoutDesc, layout_desc.shapes, layout_desc.dtypes
+            ),
+        )
+        try:
+            return RustTransferBatch(pool, handles, self.l1_manager_id)
+        except Exception:
+            self._core.finish_write_and_delete(batch, handles, tag)
+            raise
+
+    @l1_mgr_synchronized
+    def finish_write_batch(
+        self,
+        batch: "ObjectKeyBatch",
+        objects: list[_RustLeasedMemoryObj | None],
+        tag: str,
+        commit: bool,
+        extra_attributes: dict[str, object] | None,
+    ) -> list[int]:
+        return self._finish_transfer_batch(
+            batch, objects, tag, commit, extra_attributes
+        )
+
+    @l1_mgr_synchronized
+    def _finish_transfer_batch(
+        self,
+        batch: "ObjectKeyBatch",
+        objects: RustTransferBatch | list[_RustLeasedMemoryObj | None],
+        tag: str,
+        commit: bool,
+        extra_attributes: dict[str, object] | None,
+    ) -> list[int]:
+        """Commit or abort the exact writers held by the stream completion."""
+        handles = (
+            objects.handles
+            if isinstance(objects, RustTransferBatch)
+            else [obj.handle if obj is not None else None for obj in objects]
+        )
+        if commit:
+            method = "on_l1_keys_write_finished"
+            event = EventType.L1_WRITE_FINISHED
+            observe = self._event_bus.has_subscribers(event) or any(
+                _wants_keys(listener, method) for listener in self._listeners
+            )
+            codes, conflicts = self._core.publish_writers(batch, handles, tag)
+            lost = set(conflicts)
+            for pos in conflicts:
+                obj = objects[pos]
+                if obj is not None:
+                    self._discard(obj)
+            if observe:
+                stored = {
+                    _policy_key(batch[pos], extra_attributes): handle.used_size
+                    for pos, handle in enumerate(handles)
+                    if handle is not None
+                    and codes[pos] == L1Error.SUCCESS.value
+                    and pos not in lost
+                }
+                self._notify_sizes(method, event, stored)
+            else:
+                for listener in self._listeners:
+                    _count_keys(
+                        listener, method, codes.count(L1Error.SUCCESS.value) - len(lost)
+                    )
+            return codes
+        codes = self._core.finish_write_and_delete(batch, handles, tag)
+        for listener in self._listeners:
+            _count_keys(
+                listener,
+                "on_l1_keys_deleted_by_manager",
+                codes.count(L1Error.SUCCESS.value),
+            )
+        views = (
+            objects.materialized_objects()
+            if isinstance(objects, RustTransferBatch)
+            else objects
+        )
+        for obj in views:
+            if obj is not None:
+                self._discard(obj)
+        return codes
+
+    @l1_mgr_synchronized
+    def quarantine_batch(self, objects: Sequence[MemoryObj | None]) -> None:
+        """Keep every possibly in-flight allocation alive until shutdown."""
+        for index in range(len(objects)):
+            obj = objects[index]
+            if obj is not None:
+                self._quarantine.append(obj)
 
     def _writers(self, keys: list[ObjectKey], tag: str) -> list["DramLease | None"]:
         writers = self._staging.get(tag)
@@ -1384,3 +1708,14 @@ def _unregister_gauges(manager_id: int) -> None:
     """Remove a closed L1 manager from the process-wide gauges."""
     with BaseL1Manager._gauge_lock:
         BaseL1Manager._gauge_targets.pop(manager_id, None)
+
+
+def _wants_keys(listener: L1ManagerListener, method: str) -> bool:
+    wants = getattr(listener, "wants_key_batch", None)
+    return True if wants is None else bool(wants(method))
+
+
+def _count_keys(listener: L1ManagerListener, method: str, count: int) -> None:
+    callback = getattr(listener, "on_native_key_count", None)
+    if callback is not None:
+        callback(method, count)

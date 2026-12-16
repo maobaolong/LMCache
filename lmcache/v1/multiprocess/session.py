@@ -292,6 +292,8 @@ class SessionManager:
             self._cleanup_thread = self._create_cleanup_thread(cleanup_interval)
             self._cleanup_thread.start()
 
+    _session_type: type[Session] = Session
+
     def get_or_create(
         self, request_id: str, hasher: TokenHasher | None = None
     ) -> Session:
@@ -307,7 +309,7 @@ class SessionManager:
         """
         with self._lock:
             if request_id not in self._sessions:
-                self._sessions[request_id] = Session(
+                self._sessions[request_id] = self._session_type(
                     request_id=request_id, hasher=hasher or self._default_hasher
                 )
                 logger.debug("Created session for request_id=%s", request_id)
