@@ -3,7 +3,8 @@
 This crate builds `lmcache.v1.distributed._rust_core`, an optional Python
 extension for processing cache keys in batches and keeping cached data
 alive while readers use it. The server defaults to Python. To use the
-Rust pool, set `"implementation": "rust"` in the DRAM L1 configuration.
+Rust pool, set `"implementation": "rust"` in the DRAM L1 configuration. Add
+`"eviction_implementation": "rust"` to enable native LRU on that pool.
 See [Rust DRAM L1](../../docs/design/v1/distributed/l1_manager/rust-dram.md)
 for configuration and lease lifetimes.
 

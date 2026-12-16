@@ -9,7 +9,7 @@ from functools import cached_property, lru_cache, wraps
 from itertools import repeat
 from operator import is_
 from threading import Condition, Lock, RLock, get_ident
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 import ctypes
 import time
 import weakref
@@ -28,7 +28,11 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
 )
-from lmcache.v1.distributed.config import L1ManagerConfig
+from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
+    L1EvictionImplementation,
+    L1ManagerConfig,
+)
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import (
     L1ManagerInterface,
@@ -38,9 +42,17 @@ from lmcache.v1.distributed.internal_api import (
     L1OperationResult,
 )
 from lmcache.v1.distributed.l1_manager.base import (
+    BaseL1Manager,
+    _l1_quarantined_bytes_or_zero,
+    _l1_staging_bytes_or_zero,
+    _l1_usage_ratio_or_zero,
     l1_mgr_synchronized,
     next_l1_manager_id,
     validate_read_locks,
+)
+from lmcache.v1.distributed.rust_backend.internal_api import (
+    L1PolicyBoundary,
+    L1PolicyEvent,
 )
 from lmcache.v1.memory_management import (
     MemoryFormat,
@@ -50,6 +62,7 @@ from lmcache.v1.memory_management import (
 )
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
+from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
     MixedMemoryAllocator,
 )
@@ -317,7 +330,7 @@ def _queue_read(func):
     return wrapper
 
 
-class RustDramL1Manager(L1ManagerInterface):
+class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
     """Use the Rust state machine with the existing Python L1 interface.
 
     Only staging buffers need a Python table for write completion and pin
@@ -326,6 +339,8 @@ class RustDramL1Manager(L1ManagerInterface):
 
     def __init__(self, config: L1ManagerConfig) -> None:
         """Create a private host pool and hand its allocation geometry to Rust."""
+        if isinstance(config, DRAML1ManagerConfig):
+            config.validate_implementation()
         memory = config.memory_config
         if config.gds_l1_config is not None or memory.devdax_path:
             raise ValueError("Rust DRAM requires a DRAM pool")
@@ -379,6 +394,7 @@ class RustDramL1Manager(L1ManagerInterface):
             config.read_ttl_seconds * 1000,
             external=True,
             segment=pinned_pool_segment_bytes(size),
+            eviction=self.eviction_implementation,
         )
         self._pool: _PinnedPool | None = _PinnedPool(
             MixedMemoryAllocator(size, align_bytes=alignment), self._l1_manager_id
@@ -391,6 +407,7 @@ class RustDramL1Manager(L1ManagerInterface):
         self._event_bus = get_event_bus()
         self._staging: dict[str, dict[ObjectKey, _RustLeasedMemoryObj]] = {}
         self._quarantine: list[_RustLeasedMemoryObj] = []
+        _register_gauges(self)
 
     @property
     def l1_manager_id(self) -> int:
@@ -1143,9 +1160,76 @@ class RustDramL1Manager(L1ManagerInterface):
     ) -> dict[ObjectKey, L1Error]:
         return self._delete(list(dict.fromkeys(keys)), force=force, clear=False)
 
+    @property
+    def eviction_implementation(self) -> L1EvictionImplementation:
+        """Identify the configured eviction implementation."""
+        if isinstance(self._config, DRAML1ManagerConfig):
+            return self._config.eviction_implementation
+        return "python"
+
+    @l1_mgr_synchronized
+    def poll_policy_events(self) -> list[L1PolicyEvent]:
+        """Drain native policy events with keys and their command versions."""
+        return [
+            (kind, [(_policy_key(identity), version) for identity, version in keys])
+            for kind, keys in self._core.poll_policy_events()
+        ]
+
+    @l1_mgr_synchronized
+    def apply_eviction(self, commands: list[tuple[ObjectKey, int]]) -> None:
+        """Discard current, unlocked versions from a Python policy's batch."""
+        if commands:
+            keys, versions = zip(*commands, strict=True)
+            self._report_policy_evictions(
+                self._core.apply_eviction(self._batch(keys), list(versions))
+            )
+
+    @l1_mgr_synchronized
+    def evict_lru(self, ratio: float) -> None:
+        """Run native LRU and notify existing L1 observers of its deletions."""
+        if not self._staging and not self._listeners and not self._event_bus.enabled:
+            self._core.evict_lru(ratio, report=False)
+            return
+        evicted = self._core.evict_lru(ratio)
+        # A concurrent writer on an unrelated key does not require a Python
+        # victim list. Check grants after eviction so that revoked writers
+        # still take the reconciliation path, even without listeners.
+        if (
+            not self._listeners
+            and not self._event_bus.enabled
+            and all(
+                self._writer_batch._all_active(list(writers.values()))
+                for writers in self._staging.values()
+            )
+        ):
+            return
+        self._report_policy_evictions(evicted)
+
+    def _report_policy_evictions(
+        self, evicted: list[tuple[ObjectKeyIdentity, bool, int | None]]
+    ) -> None:
+        if (
+            not self._staging
+            and not self._listeners
+            and not self._event_bus.has_subscribers(EventType.L1_KEYS_EVICTED)
+        ):
+            return
+        removed, expired = {}, []
+        for identity, absent, size in evicted:
+            key = _policy_key(identity)
+            self._prune_staging(key)
+            if size is not None:
+                removed[key] = size
+            elif absent:
+                expired.append(key)
+        self._report_deleted(removed)
+        self._notify("on_l1_keys_deleted_by_manager", None, expired)
+
     @_queue_read
     @l1_mgr_synchronized
     def touch_keys(self, keys: list[ObjectKey]) -> None:
+        if self.eviction_implementation != "python":
+            self._core.touch_policy_keys(self._batch(keys))
         self._notify("on_l1_keys_accessed", EventType.L1_KEYS_ACCESSED, keys)
 
     @l1_mgr_synchronized
@@ -1219,3 +1303,47 @@ class RustDramL1Manager(L1ManagerInterface):
             self._recent = None
             self._staging.clear()
             self._quarantine.clear()
+            _unregister_gauges(self._l1_manager_id)
+
+
+def _register_gauges(manager: "RustDramL1Manager") -> None:
+    """Include an open L1 manager in the process-wide gauges."""
+    with BaseL1Manager._gauge_lock:
+        BaseL1Manager._gauge_targets[manager.l1_manager_id] = cast(
+            BaseL1Manager, manager
+        )
+        if not BaseL1Manager._gauge_registered:
+            BaseL1Manager._gauge_registered = True
+            register_gauge(
+                "lmcache.l1_manager",
+                "lmcache_mp.l1_memory_usage_bytes",
+                "Bytes currently held in L1 cache",
+                lambda: BaseL1Manager._observations(lambda m: m.get_memory_usage()[0]),
+            )
+            register_gauge(
+                "lmcache.l1_manager",
+                "lmcache_mp.l1_usage_ratio",
+                "L1 used/total ratio (0.0–1.0)",
+                lambda: BaseL1Manager._observations(_l1_usage_ratio_or_zero),
+            )
+            register_gauge(
+                "lmcache.l1_manager",
+                "lmcache_mp.l1_staging_bytes",
+                "Bytes held by L1 staging objects (write-reserved, not admitted)",
+                lambda: BaseL1Manager._observations(_l1_staging_bytes_or_zero),
+            )
+            register_gauge(
+                "lmcache.l1_manager",
+                "lmcache_mp.l1_quarantined_bytes",
+                (
+                    "Bytes held by quarantined L1 staging objects withheld "
+                    "from the allocator until close"
+                ),
+                lambda: BaseL1Manager._observations(_l1_quarantined_bytes_or_zero),
+            )
+
+
+def _unregister_gauges(manager_id: int) -> None:
+    """Remove a closed L1 manager from the process-wide gauges."""
+    with BaseL1Manager._gauge_lock:
+        BaseL1Manager._gauge_targets.pop(manager_id, None)
