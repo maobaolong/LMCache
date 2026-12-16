@@ -96,6 +96,12 @@ impl ObjectKeyRef<'_> {
     }
 }
 
+impl hashbrown::Equivalent<ObjectKeyData> for ObjectKeyRef<'_> {
+    fn equivalent(&self, key: &ObjectKeyData) -> bool {
+        *self == key.as_key()
+    }
+}
+
 impl ObjectKeyData {
     fn from_python(
         hash: &Bound<'_, PyBytes>,
@@ -185,6 +191,7 @@ fn decode_string<'py>(py: Python<'py>, value: &[u8]) -> PyResult<Bound<'py, PySt
     PyBytes::new(py, value)
         .call_method1("decode", ("utf-8", "surrogatepass"))?
         .extract()
+        .map_err(Into::into)
 }
 
 // Python unpacks any iterable pair, including mapping items returned as lists.

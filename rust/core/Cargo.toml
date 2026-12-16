@@ -12,10 +12,18 @@ name = "lmcache_rust_core"
 crate-type = ["cdylib"]
 
 [dependencies]
-num-bigint = "0.4"
+indexmap = "=2.10.0"
+foldhash = "0.1.5"
+hashbrown = { version = "0.15", default-features = false, features = ["equivalent", "raw-entry"] }
 smallvec = { version = "1.15", features = ["union"] }
+num-bigint = "0.4"
+libc = "0.2"
 # CUDA release wheels include free-threaded CPython 3.14 (cp314t).
-pyo3 = { version = "0.26", features = ["extension-module", "abi3-py310", "num-bigint"] }
+pyo3 = { version = "0.29.3", features = ["extension-module", "abi3-py310", "num-bigint"] }
 
 [build-dependencies]
-pyo3-build-config = "0.26"
+pyo3-build-config = "0.29.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
