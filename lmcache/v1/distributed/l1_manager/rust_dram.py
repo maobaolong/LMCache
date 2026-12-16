@@ -4,6 +4,7 @@
 # Standard
 from collections import OrderedDict, deque
 from collections.abc import Iterable
+from dataclasses import dataclass
 from functools import cached_property, lru_cache, wraps
 from itertools import repeat
 from operator import is_
@@ -58,6 +59,7 @@ if TYPE_CHECKING:
     from lmcache.v1.distributed._rust_core import (
         DramLease,
         ObjectKeyBatch,
+        ReadOrder,
     )
 
 _ERRORS = {error.value: error for error in L1Error}
@@ -98,6 +100,16 @@ def _policy_key(
         tags=identity.tags if getattr(identity, "has_tags", True) else None,
         extra_attributes=extra_attributes,
     )
+
+
+@dataclass(slots=True)
+class _BatchPlan:
+    """Batch encoding and optional hashes. Never owns request keys or leases."""
+
+    anchor: weakref.ReferenceType[ObjectKey]
+    identities: list[ObjectKeyIdentity]
+    batch: "ObjectKeyBatch"
+    write_order: "ReadOrder | None" = None
 
 
 class _PinnedPool:
@@ -359,14 +371,7 @@ class RustDramL1Manager(L1ManagerInterface):
         ] = {}
         self._batch_type = ObjectKeyBatch
         self._batch_lock = Lock()
-        self._batches: OrderedDict[
-            int,
-            tuple[
-                weakref.ReferenceType[ObjectKey],
-                list[ObjectKeyIdentity],
-                ObjectKeyBatch,
-            ],
-        ] = OrderedDict()
+        self._batches: OrderedDict[int, _BatchPlan] = OrderedDict()
         self._core = RustDramL1(
             size,
             alignment,
@@ -415,9 +420,9 @@ class RustDramL1Manager(L1ManagerInterface):
             token = id(keys[0].identity)
             with self._batch_lock:
                 plan = self._batches.get(token)
-                if plan is not None and plan[2]._matches_read_keys(keys):
+                if plan is not None and plan.batch._matches_read_keys(keys):
                     self._batches.move_to_end(token)
-                    return plan[2]
+                    return plan.batch
         identities = [key.identity for key in keys]
         # Cache immutable encoding only. Never retain request attributes,
         # live grants or lookup results. A caller can reorder its list.
@@ -426,11 +431,13 @@ class RustDramL1Manager(L1ManagerInterface):
         with self._batch_lock:
             cached = self._batches.get(token)
             if cached is not None:
-                anchor, previous, batch = cached
+                batch = cached.batch
                 # Keep the anchor alive during comparison so the weakref
                 # callback cannot clear a matching prefix mid-iteration.
-                live = anchor()
-                if live is not None and batch._same_identities(previous, identities):
+                live = cached.anchor()
+                if live is not None and batch._same_identities(
+                    cached.identities, identities
+                ):
                     self._batches.move_to_end(token)
                     return batch
         packed = self._shared_hashes(identities) if identities else None
@@ -459,7 +466,7 @@ class RustDramL1Manager(L1ManagerInterface):
                 with self._batch_lock:
                     if self._pool is None:
                         return batch
-                    self._batches[token] = (anchor, identities, batch)
+                    self._batches[token] = _BatchPlan(anchor, identities, batch)
                     self._batches.move_to_end(token)
                     if len(self._batches) > 32:
                         self._batches.popitem(last=False)
@@ -603,7 +610,7 @@ class RustDramL1Manager(L1ManagerInterface):
             ):
                 with self._batch_lock:
                     cached = self._batches.get(id(snapshot[0].identity))
-                if cached is not None and cached[2] is batch:
+                if cached is not None and cached.batch is batch:
                     order = self._read_order(len(snapshot))
                     self._recent = (batch, order)
         elif self._recent is not None and self._recent[0] is batch:
@@ -641,11 +648,11 @@ class RustDramL1Manager(L1ManagerInterface):
             with self._batch_lock:
                 cached = self._batches.get(id(keys[0].identity))
             if cached is not None:
-                candidate = cached[2]
+                candidate = cached.batch
                 if candidate._has_read_plan():
                     prepared = candidate._matched_success(keys, L1Error.SUCCESS)
         batch = (
-            cached[2]
+            cached.batch
             if prepared is not None and cached is not None
             else self._batch(keys)
         )
@@ -722,6 +729,33 @@ class RustDramL1Manager(L1ManagerInterface):
     def _has_writer(self, key: ObjectKey) -> bool:
         return any(key in writers for writers in self._staging.values())
 
+    def _write_plan(
+        self, keys: list[ObjectKey]
+    ) -> tuple[list[ObjectKey], "ObjectKeyBatch", "ReadOrder"] | None:
+        """Reuse only the encoding and hashes of a validated distinct batch."""
+        if type(keys) is not list or not keys or type(keys[0]) is not ObjectKey:
+            return None
+        token = id(keys[0].identity)
+        with self._batch_lock:
+            plan = self._batches.get(token)
+        if (
+            plan is None
+            or plan.write_order is None
+            or len(plan.identities) != len(keys)
+        ):
+            return None
+        # Snapshot before validating. Never associate a cached hash with a
+        # reordered key, a subclass, or a replacement identity.
+        snapshot = keys.copy()
+        if not self._batch_type._same_identities(snapshot, snapshot, ObjectKey):
+            return None
+        anchor = plan.anchor()
+        if anchor is None or not self._batch_type._same_identities(
+            plan.identities, [key.identity for key in snapshot]
+        ):
+            return None
+        return snapshot, plan.batch, plan.write_order
+
     @l1_mgr_synchronized
     def reserve_write(
         self,
@@ -736,17 +770,24 @@ class RustDramL1Manager(L1ManagerInterface):
             raise RuntimeError("Rust DRAM pool is closed")
         if len(keys) != len(is_temporary):
             raise ValueError("One temporary flag is required per key")
-        # This order belongs to the private deduplicated key snapshot.
-        order = self._read_order(len(keys))
-        temporary = (
-            order._write_flags(keys, is_temporary, ObjectKey)
-            if type(keys) is list and type(is_temporary) is list
-            else None
-        )
-        if temporary is None:
-            order = None
-            temporary = dict(zip(keys, is_temporary, strict=True))
-        keys = list(temporary)
+        reused = self._write_plan(keys) if type(is_temporary) is list else None
+        temporary = None
+        if reused is not None:
+            keys, batch, order = reused
+            flags = is_temporary.copy()
+        else:
+            # Keep the last flag and the first key for duplicate requests.
+            order = self._read_order(len(keys))
+            temporary = (
+                order._write_flags(keys, is_temporary, ObjectKey)
+                if type(keys) is list and type(is_temporary) is list
+                else None
+            )
+            if temporary is None:
+                order = None
+                temporary = dict(zip(keys, is_temporary, strict=True))
+            keys = list(temporary)
+            flags = list(temporary.values())
         size = sum(
             shape.numel() * dtype.itemsize
             for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
@@ -756,7 +797,8 @@ class RustDramL1Manager(L1ManagerInterface):
         layout = self._lease_layout(
             MemoryLayoutDesc, layout_desc.shapes, layout_desc.dtypes
         )
-        batch = self._batch(keys)
+        if reused is None:
+            batch = self._batch(keys)
         prior = self._staging.get(tag)
         retry = prior is not None and (
             order._overlaps(keys, prior)
@@ -769,7 +811,6 @@ class RustDramL1Manager(L1ManagerInterface):
             # Exposed views and quarantined writers still retain their leases.
             self._core.reap_expired_writers(batch, tag)
             self._prune_retries(keys, tag)
-        flags = list(temporary.values())
         snapshot = None
         if (
             not retry
@@ -779,7 +820,11 @@ class RustDramL1Manager(L1ManagerInterface):
         ):
             with self._batch_lock:
                 plan = self._batches.get(id(keys[0].identity))
-            if plan is not None and plan[2] is batch:
+            if plan is not None and plan.batch is batch:
+                # Only the native flag builder guarantees an exact,
+                # deduplicated key order. Never cache flags or leases.
+                if order is not None and plan.write_order is None:
+                    plan.write_order = order
                 snapshot = self._writer_batch()
         codes, objects = self._core.reserve_writer_leases(
             batch,
@@ -796,7 +841,12 @@ class RustDramL1Manager(L1ManagerInterface):
             # The native bridge encodes uniform rejection as one status.
             if retry:
                 self._prune_retries(keys, tag)
-            return dict.fromkeys(temporary, (_ERRORS[codes[0]], None))
+            failure = (_ERRORS[codes[0]], None)
+            if temporary is None and order is not None:
+                rejected = order.success(keys, ObjectKey, failure)
+                if rejected is not None:
+                    return rejected
+            return dict.fromkeys(temporary if temporary is not None else keys, failure)
         results: dict[ObjectKey, L1OperationResult] = {}
         successful = []
         try:
@@ -886,6 +936,13 @@ class RustDramL1Manager(L1ManagerInterface):
             # A rejected reservation is commonly followed by finish_write.
             # Validate the deduplicated input as usual. A packed transfer
             # can own a native grant even when Python has no writer.
+            if self._core._staging_empty():
+                reused = self._write_plan(keys)
+                if reused is not None:
+                    snapshot, _, plan = reused
+                    result = plan.success(snapshot, ObjectKey, L1Error.KEY_NOT_EXIST)
+                    if result is not None:
+                        return result
             missing = (
                 self._read_order(0).success(keys, ObjectKey, L1Error.KEY_NOT_EXIST)
                 if type(keys) is list
