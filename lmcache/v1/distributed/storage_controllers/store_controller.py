@@ -34,6 +34,7 @@ from lmcache.v1.distributed.storage_controllers.store_policy import (
     StorePolicy,
 )
 from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
+from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 from lmcache.v1.mp_observability.otel_init import register_gauge
@@ -273,7 +274,7 @@ class StoreController(StorageControllerInterface):
         self._pending_adapter_ops: list[AddAdapterOp | RemoveAdapterOp] = []
         self._adapter_ctrl_efd = create_event_notifier()
 
-        self._listener = StoreListener()
+        self._listener = self._make_store_listener()
         self._l1_manager.register_listener(self._listener)
         self._event_bus = get_event_bus()
 
@@ -340,6 +341,9 @@ class StoreController(StorageControllerInterface):
             target=self._store_loop,
             daemon=True,
         )
+
+    def _make_store_listener(self) -> StoreListener:
+        return StoreListener()
 
     def start(self) -> None:
         """Start the background store loop thread."""
@@ -699,6 +703,27 @@ class StoreController(StorageControllerInterface):
         budget = total_bytes * cfg.trigger_watermark * (1 - cfg.eviction_ratio)
         return self._in_flight_bytes >= budget
 
+    def _track_store(
+        self,
+        task_key: tuple[int, L2TaskId],
+        keys: list[ObjectKey],
+        objects: list[MemoryObj],
+    ) -> None:
+        self._budget_deadlines[task_key] = time.monotonic() + self._read_ttl_seconds
+        self._status_in_flight_count += 1
+        for key, obj in zip(keys, objects, strict=True):
+            holders, size = self._locked_objects.get(key, (0, 0))
+            if holders == 0:
+                size = obj.get_physical_size()
+                self._in_flight_bytes += size
+            self._locked_objects[key] = (holders + 1, size)
+
+    def _finish_store_budget(
+        self, task_key: tuple[int, L2TaskId], task: InFlightStoreTask
+    ) -> None:
+        if self._budget_deadlines.pop(task_key, None) is not None:
+            self._release_budget(task)
+
     def _submit_store_for_single_shape(self, keys: list[ObjectKey]) -> None:
         """Submit ``keys`` (all same shape) to their target adapters."""
         # Only route to adapters that are live (not draining). Descriptors
@@ -798,16 +823,9 @@ class StoreController(StorageControllerInterface):
                 keys=successful_keys,
                 read_locked_keys=list(successful_keys),
             )
-            self._budget_deadlines[(adapter_index, task_id)] = (
-                time.monotonic() + self._read_ttl_seconds
+            self._track_store(
+                (adapter_index, task_id), successful_keys, successful_objs
             )
-            self._status_in_flight_count += 1
-            for key, obj in zip(successful_keys, successful_objs, strict=True):
-                holders, size = self._locked_objects.get(key, (0, 0))
-                if holders == 0:
-                    size = obj.get_physical_size()
-                    self._in_flight_bytes += size
-                self._locked_objects[key] = (holders + 1, size)
 
             # All objects for a single store task share one layout (L1
             # allocates uniform MemoryObjs per chunk), so total bytes is
@@ -878,8 +896,7 @@ class StoreController(StorageControllerInterface):
         success = task.l2_store_result
 
         l1_mgr.finish_read(task.read_locked_keys)
-        if self._budget_deadlines.pop(task_key, None) is not None:
-            self._release_budget(task)
+        self._finish_store_budget(task_key, task)
         del self._in_flight_tasks[task_key]
         self._status_in_flight_count -= 1
 
