@@ -181,6 +181,19 @@ def test_native_request_store_lookup_retrieve_and_release(
         if tokens:
             assert capture.token_hashes == packed.chunk_hashes
             assert session.num_chunks_processed == 0
+            # A different rank can extend the session before this retrieve.
+            earlier = ctx.session_manager.get("first")
+            assert earlier is not None
+            old = earlier.get_native_read()
+            assert old is not None and earlier.lookup_layout is not None
+            extended = IPCCacheServerKey.from_token_ids(
+                "model", 1, 0, [1, 2, 3, 4, 5, 6], end=6, request_id="first"
+            )
+            earlier.set_tokens(extended.token_bytes)
+            assert not earlier.consume_token_lookup(
+                replace(first, worker_id=0), old, earlier.lookup_layout, token_hasher
+            )
+            assert earlier.tokens == extended.token_bytes
         for _ in range(2):
             client.free_lookup_locks(first, 1, ()).result(timeout=5)
             assert owner.report_status()["read_locked_count"] == 2

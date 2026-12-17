@@ -163,6 +163,8 @@ class Session(_BaseSession):
             if (
                 self._native_read is not capture
                 or self.lookup_layout is not layout
+                # Let Session.set_tokens handle late, shorter TP requests.
+                or len(self.tokens) > len(key.token_bytes)
                 or self.num_chunks_processed
             ):
                 return False
