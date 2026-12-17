@@ -354,6 +354,27 @@ class StorageManager:
             return None
         return manager
 
+    def _inline_read_l1(self) -> RustDramL1Manager | None:
+        """Only inline transfers can deliver deferred read events."""
+        with self._adapters_lock:
+            if self._l2_adapters:
+                return None
+        if (
+            not self._default_prefetch_policy
+            or is_tracing_enabled()
+            or len(self._l1_managers) != 1
+            or (not self._native_request_keys and self._planner is None)
+        ):
+            return None
+        owner = self._l1_managers[0]
+        if (
+            isinstance(owner, RustDramL1Manager)
+            and owner.eviction_implementation == "rust"
+            and owner._can_read_inline()
+        ):
+            return owner
+        return None
+
     def native_request_write_l1(self) -> RustDramL1Manager | None:
         """Use positions when policy and observers can consume a native write."""
         manager = self.native_request_l1()

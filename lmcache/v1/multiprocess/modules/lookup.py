@@ -49,6 +49,9 @@ from lmcache.v1.multiprocess.kv_load_policy import (
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.rust_backend.engine_context import (
+    InlineContext,
+)
+from lmcache.v1.multiprocess.rust_backend.engine_context import (
     MPCacheServerContext as PackedContext,
 )
 from lmcache.v1.multiprocess.rust_backend.session import (
@@ -423,11 +426,25 @@ class LookupModule(DiscoverableModule, EngineModule):
         chunk_size = token_hasher.chunk_size
         attn_desc = registration.attn_desc
         native_owner = (
-            self._ctx.storage_manager.native_request_read_l1()
+            (
+                self._ctx.storage_manager._inline_read_l1()
+                if isinstance(self._ctx, InlineContext)
+                else self._ctx.storage_manager.native_request_read_l1()
+            )
             if (
                 isinstance(self._ctx, PackedContext)
                 and isinstance(key, IPCCacheServerKey)
-                and key.chunk_hashes
+                and (
+                    key.chunk_hashes
+                    or (
+                        isinstance(self._ctx, InlineContext)
+                        and type(token_hasher) is TokenHasher
+                        and token_hasher.hash_algorithm_name == "blake3"
+                        and isinstance(token_hasher.none_hash, bytes)
+                        and len(token_hasher.none_hash) == CHUNK_HASH_BYTES
+                        and 0 <= key.start <= key.end <= key.num_tokens
+                    )
+                )
                 and key.worker_id is None
                 and world_size == 1
                 and key.end % chunk_size == 0
@@ -494,9 +511,13 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
 
         session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
+        packed = key.chunk_hashes
         if native_owner is not None:
             assert isinstance(session, PackedSession)
-            session.ingest_packed_hashes(key)
+            if packed:
+                session.ingest_packed_hashes(key)
+            else:
+                packed = session.lookup_tokens(key, token_hasher)
         else:
             session.update_from_key(key)
             # Only BLAKE3 stores its rolling prefix in the same byte form as
@@ -558,12 +579,20 @@ class LookupModule(DiscoverableModule, EngineModule):
 
         if native_owner is not None:
             batch = ipc_key_to_native_batch(
-                key, key.chunk_hashes, 0, num_chunks, 0, _lookup_kv_ranks(key, 1, 1)
+                key, packed, 0, num_chunks, 0, _lookup_kv_ranks(key, 1, 1)
             )
             if not batch.has_duplicates():
                 now = time.monotonic()
                 native_deadline = native_owner.new_native_read_deadline()
                 found = native_owner.lookup_native_prefix(batch, start_chunk)
+                locked = (
+                    batch
+                    if start_chunk == 0 and found == num_chunks
+                    else batch[start_chunk : start_chunk + found]
+                )
+                inline = isinstance(self._ctx, InlineContext)
+                if inline:
+                    native_owner._inline_event(locked)
                 self._register_prefetch_job(
                     _PrefetchJob(
                         handle=PrefetchHandle(-1, key.request_id, num_chunks, now),
@@ -584,13 +613,13 @@ class LookupModule(DiscoverableModule, EngineModule):
                         token_hasher=token_hasher,
                         native_read=NativeReadCapture(
                             native_owner,
-                            batch
-                            if start_chunk == 0 and found == num_chunks
-                            else batch[start_chunk : start_chunk + found],
+                            locked,
                             start_chunk,
                             key,
                             now + native_owner.config.read_ttl_seconds,
                             native_deadline,
+                            packed,
+                            batch if inline else None,
                         ),
                     )
                 )
@@ -907,7 +936,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                     continue
                 start, end = lo // chunk_size, hi // chunk_size
                 for read in reversed(retired):
-                    original = read.lookup_key.chunk_hashes
+                    original = read.packed or read.lookup_key.chunk_hashes
                     # An extra-only FREE can carry zero hashes. Its retired
                     # capture supplies the validated identity of that range.
                     overlap = min(len(packed), len(original))
@@ -1060,14 +1089,26 @@ class LookupModule(DiscoverableModule, EngineModule):
         native = (
             session.get_native_read() if isinstance(session, PackedSession) else None
         )
-        if (
-            native is not None
-            and native.owner is self._ctx.storage_manager.native_request_read_l1()
+        if native is not None and native.owner is (
+            self._ctx.storage_manager._inline_read_l1()
+            if native.inline_source is not None
+            else self._ctx.storage_manager.native_request_read_l1()
         ):
             assert isinstance(session, PackedSession)
             packed = session.get_packed_hashes()
+            if not packed and isinstance(self._ctx, InlineContext):
+                packed = b"".join(session.get_hashes(0))
             if packed:
                 key = session.lookup_ipc_key
+                if (
+                    key is native.lookup_key
+                    and key.request_configs is None
+                    and native.start_chunk == 0
+                    and packed == native.packed
+                    and len(native.batch) * CHUNK_HASH_BYTES == len(packed)
+                ):
+                    native.owner.touch_native_batch(native.batch)
+                    return
                 batch = ipc_key_to_native_batch(
                     key,
                     packed,

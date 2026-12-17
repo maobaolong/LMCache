@@ -12,6 +12,7 @@ name = "lmcache_rust_core"
 crate-type = ["cdylib"]
 
 [dependencies]
+blake3 = "=1.8.2"
 indexmap = "=2.10.0"
 foldhash = "0.1.5"
 hashbrown = { version = "0.15", default-features = false, features = ["equivalent", "raw-entry"] }

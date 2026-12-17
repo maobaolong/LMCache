@@ -9,6 +9,7 @@ import time
 
 # First Party
 from lmcache.v1.common.custom_types import CHUNK_HASH_BYTES, IPCCacheServerKey
+from lmcache.v1.common.token_codec import num_packed_tokens
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.multiprocess.session import Session as _BaseSession
@@ -16,7 +17,11 @@ from lmcache.v1.multiprocess.session import SessionManager as _BaseSessionManage
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.distributed._rust_core import NativeReadDeadline, ObjectKeyBatch
+    from lmcache.v1.distributed._rust_core import (
+        NativeReadDeadline,
+        NativeSession,
+        ObjectKeyBatch,
+    )
     from lmcache.v1.distributed.l1_manager.rust_dram import RustDramL1Manager
     from lmcache.v1.multiprocess.engine_context import LayoutDescEntry
 
@@ -29,6 +34,10 @@ class NativeReadCapture:
     lookup_key: IPCCacheServerKey
     deadline: float
     native_deadline: "NativeReadDeadline"
+    # Retried token lookups may need to release a retired range after the
+    # request has switched prompts. Keep the original identities for FREE.
+    packed: bytes = b""
+    inline_source: "ObjectKeyBatch | None" = None
     _claimed: bytearray = field(init=False, repr=False)
     _claim_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -70,13 +79,27 @@ class NativeReadCapture:
             self._claimed[start:stop] = b"\x01" * length
             return selected
 
+    def claim_page(self, start: int, length: int) -> "ObjectKeyBatch":
+        """Claim only the reserved part of a valid page, even on a miss."""
+        stop = min(start + length, self.start_chunk + len(self.batch))
+        begin = max(start, self.start_chunk)
+        if begin >= stop:
+            return self.batch[:0]
+        return self.claim(begin, stop - begin, whole=True)
+
     def finish(self, batch: "ObjectKeyBatch") -> None:
-        self.owner.finish_native_read(batch, self.deadline, self.native_deadline)
+        if self.inline_source is not None:
+            self.owner._finish_inline(batch, self.native_deadline)
+        else:
+            self.owner.finish_native_read(batch, self.deadline, self.native_deadline)
 
 
 @dataclass
 class Session(_BaseSession):
     _packed_hashes: bytes = field(default=b"", init=False, repr=False)
+    _prefix: "NativeSession | None" = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     _native_read: NativeReadCapture | None = field(default=None, init=False, repr=False)
 
@@ -121,6 +144,7 @@ class Session(_BaseSession):
                 f"tokens with {self.hasher.hash_algorithm_name!r}"
             )
         with self._lock:
+            self._prefix = None
             if self.chunk_hashes:
                 self._packed_hashes = b"".join(self.chunk_hashes)
                 self.chunk_hashes.clear()
@@ -138,15 +162,54 @@ class Session(_BaseSession):
             )
             return self._packed_hashes
 
+    def lookup_tokens(self, key: IPCCacheServerKey, hasher: TokenHasher) -> bytes:
+        """Compute a speculative prompt without advancing the consumed prefix."""
+        # First Party
+        from lmcache.v1.distributed._rust_core import NativeSession
+
+        with self._lock:
+            self._set_tokens_locked(key.token_bytes)
+            self._lookup_hashes = ()
+            if self.hasher is hasher and (
+                self._prefix is not None or not self.num_chunks_processed
+            ):
+                if self._prefix is None:
+                    self._prefix = NativeSession(hasher.chunk_size, hasher.none_hash)
+                return self._prefix.lookup(self.tokens, key.end)
+            # A compatibility caller may have already consumed a prefix.
+            return b"".join(
+                hasher.compute_packed_chunk_hashes(self.tokens, end=key.end)
+            )
+
+    def inline_hashes(self, key: IPCCacheServerKey) -> bytes:
+        if key.chunk_hashes:
+            return self.ingest_packed_hashes(key)
+        with self._lock:
+            if self._prefix is not None:
+                hashes = self._prefix.resolve(key.token_bytes, key.end)
+                self._set_tokens_locked(key.token_bytes)
+                self._packed_hashes = self._prefix.committed
+                self.num_chunks_processed = len(self._packed_hashes) // CHUNK_HASH_BYTES
+                if self._packed_hashes:
+                    self.last_prefix_hash = self._packed_hashes[-CHUNK_HASH_BYTES:]
+                return hashes
+        self.set_tokens(key.token_bytes)
+        return b"".join(self.get_hashes(0, key.end))
+
     def get_packed_hashes(self) -> bytes:
         """Snapshot the cached packed prefix, if it covers the prompt."""
         with self._lock:
-            if self.tokens:
+            if self.tokens and (
+                self._prefix is None
+                or self.num_chunks_processed
+                != num_packed_tokens(self.tokens) // self.hasher.chunk_size
+            ):
                 return b""
             return self._packed_hashes
 
     def _materialize_packed_prefix(self) -> None:
         """Expand the retained prefix only when a compatibility caller needs it."""
+        self._prefix = None
         if self._packed_hashes:
             packed = self._packed_hashes
             self.chunk_hashes.extend(

@@ -80,15 +80,18 @@ class Session:
                 position 0.
         """
         with self._lock:
-            # TP stores can arrive out of order. A late prefix must not
-            # shrink the session while another rank reads its parent hash.
-            if len(packed_token_ids) < len(self.tokens) and self.tokens.startswith(
-                packed_token_ids
-            ):
-                return
-            if self._lookup_hashes and self.tokens != packed_token_ids:
-                self._lookup_hashes = ()
-            self.tokens = packed_token_ids
+            self._set_tokens_locked(packed_token_ids)
+
+    def _set_tokens_locked(self, packed_token_ids: bytes) -> None:
+        # TP stores can arrive out of order. A late prefix must not
+        # shrink the session while another rank reads its parent hash.
+        if len(packed_token_ids) < len(self.tokens) and self.tokens.startswith(
+            packed_token_ids
+        ):
+            return
+        if self._lookup_hashes and self.tokens != packed_token_ids:
+            self._lookup_hashes = ()
+        self.tokens = packed_token_ids
 
     def update_from_key(self, key: IPCCacheServerKey) -> None:
         """Take the request's prompt from ``key``: its tokens or its hashes.

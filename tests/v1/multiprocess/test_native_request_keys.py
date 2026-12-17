@@ -196,3 +196,190 @@ def test_native_request_store_lookup_retrieve_and_release(
         assert not queued
         assert owner.report_status()["read_locked_count"] == 2
         assert owner.report_status()["quarantined_object_count"] == 2
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_inline_native_read_pages(
+    monkeypatch: pytest.MonkeyPatch, packed: bool
+) -> None:
+    """A partial inline read releases only its own locks, even on early commit."""
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
+    # First Party
+    from lmcache.v1.common.custom_types import RegisterEngineDrivenContextPayload
+    from lmcache.v1.mp_observability.event import Event, EventType
+    from lmcache.v1.multiprocess.modules.engine_driven_transfer import (
+        EngineDrivenTransferModule,
+    )
+    from lmcache.v1.multiprocess.rust_backend.engine_context import InlineContext
+    from lmcache.v1.transport.errors import InvalidRequestError
+    from lmcache.v1.transport.tensor_wire import decode_tensors, encode_tensors
+
+    config = parse_args(
+        [
+            "--storage-manager",
+            "rust",
+            "--storage-controllers",
+            "rust",
+            "--eviction-policy",
+            "LRU",
+            "--l1-manager",
+            '{"type":"DRAM","tag":"test","size_gb":0.001,"implementation":"rust",'
+            '"eviction_implementation":"rust","use_lazy":false}',
+        ]
+    )
+    with ExitStack() as close:
+        ctx = InlineContext(config, chunk_size=8)
+        close.callback(ctx.close)
+        modules = _build_modules(
+            ctx,
+            MPServerConfig(supported_transfer_mode="engine_driven"),
+            DEFAULT_COORDINATOR_CONFIG,
+        )
+        for handler in modules:
+            close.callback(handler.close)
+        lookup = next(m for m in modules if isinstance(m, LookupModule))
+        transfer_module = next(
+            m for m in modules if isinstance(m, EngineDrivenTransferModule)
+        )
+        transfer_module.register_kv_cache_engine_driven_context(
+            RegisterEngineDrivenContextPayload(
+                instance_id=1,
+                model_name="m",
+                world_size=1,
+                block_size=4,
+                num_layers=2,
+                hidden_dim_size=16,
+                dtype_str="float32",
+                use_mla=False,
+                chunk_size=8,
+                num_physical_slots=8,
+            )
+        )
+        key = IPCCacheServerKey.from_token_ids(
+            "m", 1, 0, list(range(24)), end=24, request_id="store"
+        )
+        chunks = [torch.full((2, 2, 8, 16), float(i)) for i in range(3)]
+        transfer_module.prepare_store(key, 1)
+        assert transfer_module.commit_store(key, 1, encode_tensors(chunks))
+        lookup.end_session(key.request_id)
+        if packed:
+            hashes = ctx.default_token_hasher.compute_packed_chunk_hashes(
+                key.token_bytes
+            )
+            key = replace(key, token_bytes=b"", chunk_hashes=b"".join(hashes))
+
+        def reject(*args: object, **kwargs: object) -> None:
+            pytest.fail("native inline read materialized a Python ObjectKey")
+
+        constructor = ObjectKey.__init__
+        monkeypatch.setattr(ObjectKey, "__init__", reject)
+        events: list[Event] = []
+        monkeypatch.setattr(ctx.event_bus, "publish", events.append)
+        owner = ctx.storage_manager._inline_read_l1()
+        assert owner is not None
+        a, b = (replace(key, request_id=req) for req in ("a", "b"))
+        for k in (a, b):
+            lookup.lookup(k.no_worker_id_version(), 1)
+            assert (
+                lookup.query_prefetch_status(k.request_id).restorable_hit_tokens == 24
+            )
+        with pytest.raises(InvalidRequestError):
+            transfer_module.prepare_retrieve(replace(a, cache_salt="other"), 1)
+        page = transfer_module.prepare_retrieve(a, 1, chunk_count=1)
+        assert page.success
+        assert torch.equal(
+            decode_tensors(
+                page.data,
+                expected_count=1,
+                expected_shape=chunks[0].shape,
+                expected_dtype=torch.float32,
+            )[0],
+            chunks[0],
+        )
+        assert not transfer_module.commit_retrieve(a, 1)
+        lookup.free_lookup_locks(a.no_worker_id_version(), 1)
+        assert owner.report_status()["read_locked_count"] == 3
+        assert transfer_module.prepare_retrieve(b, 1).success
+        assert transfer_module.commit_retrieve(b, 1)
+        assert owner.report_status()["read_locked_count"] == 0
+        lookup.end_session(a.request_id)
+        lookup.end_session(b.request_id)
+
+        def counts(kind: EventType, field: str) -> list[int]:
+            return [
+                event.key_count(field) for event in events if event.event_type == kind
+            ]
+
+        assert counts(EventType.L1_READ_RESERVED, "keys") == [3, 3]
+        assert counts(EventType.L1_READ_FINISHED, "keys") == [1, 2, 3]
+        assert counts(EventType.SM_READ_PREFETCHED_FINISHED, "succeeded_keys") == [
+            1,
+            2,
+            3,
+        ]
+        monkeypatch.setattr(ObjectKey, "__init__", constructor)
+        finished = [
+            event
+            for event in events
+            if event.event_type == EventType.SM_READ_PREFETCHED_FINISHED
+        ][-1]
+        assert finished.metadata["failed_keys"] == []
+        assert [
+            k.chunk_hash for k in finished.metadata["succeeded_keys"]
+        ] == ctx.default_token_hasher.compute_packed_chunk_hashes(
+            IPCCacheServerKey.from_token_ids("m", 1, 0, list(range(24))).token_bytes
+        )
+
+        # A valid lookup that missed the final chunk returns a failed read
+        # rather than leaking locks for the hit prefix.
+        extended = IPCCacheServerKey.from_token_ids(
+            "m", 1, 0, list(range(32)), end=32, request_id="partial"
+        )
+        lookup.lookup(extended.no_worker_id_version(), 1)
+        assert lookup.query_prefetch_status("partial").restorable_hit_tokens == 24
+        assert not transfer_module.prepare_retrieve(extended, 1).success
+        assert owner.report_status()["read_locked_count"] == 0
+        lookup.end_session("partial")
+
+
+def test_native_session_preserves_only_consumed_hashes() -> None:
+    """A lookup is speculative. Extending after a prompt edit must rehash its suffix."""
+    core = pytest.importorskip("lmcache.v1.distributed._rust_core")
+    # First Party
+    from lmcache.v1.common.token_hasher import TokenHasher
+
+    hasher = TokenHasher(2, "blake3")
+    a = IPCCacheServerKey.from_token_ids("m", 1, 0, [1, 2, 3, 4, 5, 6], end=6)
+    b = IPCCacheServerKey.from_token_ids("m", 1, 0, [1, 2, 7, 8, 9, 10], end=6)
+    expected = b"".join(hasher.compute_packed_chunk_hashes(a.token_bytes))
+    state = core.NativeSession(2, hasher.none_hash)
+    assert state.lookup(a.token_bytes, 6) == expected
+    assert state.committed == b""
+    assert state.resolve(a.token_bytes, 2) == expected[:32]
+    assert state.resolve(b.token_bytes, 6) == b"".join(
+        hasher.compute_packed_chunk_hashes(b.token_bytes)
+    )
+    assert state.resolve(a.token_bytes, 4) == state.committed[:64]
+    assert len(state.committed) == 96
+    with pytest.raises(ValueError):
+        state.resolve(a.token_bytes, 8)
+    with pytest.raises(ValueError):
+        state.lookup(a.token_bytes, 3)
+
+
+def test_native_session_ignores_late_tp_prefix() -> None:
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
+    # First Party
+    from lmcache.v1.common.token_hasher import TokenHasher
+    from lmcache.v1.multiprocess.rust_backend.session import Session
+
+    hasher = TokenHasher(2, "blake3")
+    session = Session("tp", hasher)
+    prompt = IPCCacheServerKey.from_token_ids("m", 1, 0, [1, 2, 3, 4], end=4)
+    late = IPCCacheServerKey.from_token_ids("m", 1, 0, [1, 2], end=2)
+    expected = session.lookup_tokens(prompt, hasher)
+    assert session.inline_hashes(late) == expected[:32]
+    assert session.tokens == prompt.token_bytes
+    assert session.lookup_tokens(late, hasher) == expected[:32]
+    assert session.tokens == prompt.token_bytes
+    assert session.inline_hashes(prompt) == expected
