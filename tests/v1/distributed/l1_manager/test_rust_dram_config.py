@@ -4,6 +4,7 @@
 # Standard
 import json
 import sys
+import time
 
 # Third Party
 import pytest
@@ -23,10 +24,12 @@ from lmcache.v1.distributed.config import (
     parse_args_to_config,
 )
 from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.eviction import L1EvictionPolicy
+from lmcache.v1.distributed.eviction_policy.lru import LRUEvictionPolicy
 from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.l1_manager.factory import create_l1_manager
 from lmcache.v1.distributed.l1_manager.rust_dram import RustDramL1Manager
-from lmcache.v1.distributed.storage_manager import l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 
 _LAYOUT = MemoryLayoutDesc([torch.Size([8])], [torch.uint8])
@@ -159,3 +162,74 @@ def test_rust_dram_rejects_unsupported_pool_options(options: dict[str, object]) 
         DRAML1ManagerConfig.from_dict(
             _settings(**{"implementation": "rust", **options}), EvictionConfig("noop")
         )
+
+
+@pytest.mark.parametrize("eviction_implementation", ["python", "queued", "rust"])
+def test_storage_manager_evicts_request_suffix_first(
+    eviction_implementation: str,
+) -> None:
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
+    settings = _settings(
+        implementation="rust",
+        size_gb=12_288 / (1 << 30),
+        eviction_implementation=eviction_implementation,
+        eviction={"trigger_watermark": 0.6, "eviction_ratio": 0.5},
+    )
+    parser = get_arg_parser()
+    config = parse_args_to_config(
+        parser.parse_args(
+            ["--eviction-policy", "LRU", "--l1-manager", json.dumps(settings)]
+        )
+    )
+    storage = StorageManager(config)
+    try:
+        (l1,) = storage.l1_managers()
+        assert isinstance(l1, RustDramL1Manager)
+        observer = LRUEvictionPolicy()
+        l1.register_listener(L1EvictionPolicy(observer))
+        keys = [ObjectKey(chunk, "model", 0) for chunk in (b"prefix", b"suffix")]
+        reservations = storage.reserve_write(keys, _LAYOUT)
+        assert set(reservations) == set(keys)
+        storage.finish_write(keys, l1_owners_of(reservations))
+        del reservations
+        deadline = time.monotonic() + 5
+        while l1.get_memory_usage()[0] != 4096 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        reads = l1.reserve_read(keys)
+        assert reads[keys[0]][0] == L1Error.SUCCESS
+        assert reads[keys[1]] == (L1Error.KEY_NOT_EXIST, None)
+        assert observer.get_eviction_candidates(2) == keys[:1]
+        assert l1.finish_read(keys[:1]) == {keys[0]: L1Error.SUCCESS}
+        status = storage.report_status()["l1_eviction_controllers"]["test"]
+        assert status["eviction_implementation"] == eviction_implementation
+    finally:
+        storage.close()
+
+
+def test_rust_expired_locks_allow_eviction_and_write_retry() -> None:
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
+    config = DRAML1ManagerConfig.from_dict(
+        _settings(implementation="rust", size_gb=8192 / (1 << 30)),
+        EvictionConfig("noop"),
+        read_ttl=1,
+        write_ttl=1,
+    )
+    l1 = create_l1_manager(config)
+    key = ObjectKey(b"retry", "model", 0)
+    reader = ObjectKey(b"reader", "model", 0)
+    try:
+        assert (
+            l1.reserve_write([reader], [False], _LAYOUT)[reader][0] == L1Error.SUCCESS
+        )
+        assert l1.finish_write_and_reserve_read([reader])[reader][0] == L1Error.SUCCESS
+        assert l1.reserve_write([key], [False], _LAYOUT)[key][0] == L1Error.SUCCESS
+        assert not l1.is_key_evictable(reader)
+        deadline = time.monotonic() + 3
+        while not l1.is_key_evictable(key) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert l1.is_key_evictable(key)
+        assert l1.is_key_evictable(reader)
+        assert l1.unsafe_read([reader])[reader][0] == L1Error.KEY_NOT_READABLE
+        assert l1.reserve_write([key], [False], _LAYOUT)[key][0] == L1Error.SUCCESS
+    finally:
+        l1.close()
