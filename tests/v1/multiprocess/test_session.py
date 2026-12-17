@@ -342,3 +342,34 @@ class TestSessionManagerRemoveReturnsSession:
         """remove() on a non-existent request_id should return None."""
         mgr = SessionManager(hasher, ttl=600, cleanup_interval=None)
         assert mgr.remove("no-such-id") is None
+
+
+def test_lookup_hashes_are_lazy_and_extend_from_the_requested_prefix(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tokens = pack_token_ids(list(range(12)))
+    hashes = session.hasher.compute_packed_chunk_hashes(tokens)
+    session.set_tokens(tokens)
+    session.remember_lookup_hashes(tokens, hashes)
+    assert session.num_chunks_processed == 0
+    # An older TP store must preserve both the prompt and its pending hashes.
+    session.set_tokens(pack_token_ids(list(range(4))))
+    assert session.tokens == tokens
+    with monkeypatch.context() as patch:
+        patch.setattr(session.hasher, "hash_packed_chunk", lambda *_: pytest.fail())
+        assert session.get_hashes(0, 8) == hashes[:2]
+    assert session.num_chunks_processed == 2
+    changed = pack_token_ids(list(range(8)) + [0] * 4)
+    session.set_tokens(changed)
+    assert session.get_hashes(0) == session.hasher.compute_packed_chunk_hashes(changed)
+
+
+def test_new_prompt_invalidates_unused_lookup_hashes(session: Session) -> None:
+    tokens = pack_token_ids(list(range(8)))
+    hashes = session.hasher.compute_packed_chunk_hashes(tokens)
+    session.set_tokens(tokens)
+    session.remember_lookup_hashes(tokens, hashes)
+    changed = pack_token_ids([0] * 8)
+    session.set_tokens(changed)
+    session.remember_lookup_hashes(tokens, hashes)
+    assert session.get_hashes(0) == session.hasher.compute_packed_chunk_hashes(changed)

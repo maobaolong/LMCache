@@ -275,6 +275,11 @@ impl DramLease {
         matches!(self.access, Access::ExternalRead)
     }
 
+    pub(super) fn shares_layout(&self, other: &Self) -> bool {
+        matches!((&self.block.layout, &other.block.layout),
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+    }
+
     fn host_region(&self, base: usize) -> PyResult<HostRegion> {
         let offset = self.offset();
         let ptr = base

@@ -472,7 +472,8 @@ class LookupModule(DiscoverableModule, EngineModule):
         # Guard with has_subscribers() to avoid allocating the metadata dict
         # (including dtype/shape list comprehensions) when no subscriber is
         # listening (e.g. lookup hash logger is disabled).
-        if self._ctx.event_bus.has_subscribers(EventType.MP_LOOKUP):
+        publish_lookup = self._ctx.event_bus.has_subscribers(EventType.MP_LOOKUP)
+        if publish_lookup:
             layout_desc = registration.layout_desc
             self._ctx.event_bus.publish(
                 Event(
@@ -498,6 +499,15 @@ class LookupModule(DiscoverableModule, EngineModule):
             session.ingest_packed_hashes(key)
         else:
             session.update_from_key(key)
+            # Only BLAKE3 stores its rolling prefix in the same byte form as
+            # the lookup result. Published lists may be changed by observers.
+            if (
+                not publish_lookup
+                and not key.chunk_hashes
+                and session.hasher is token_hasher
+                and token_hasher.hash_algorithm_name == "blake3"
+            ):
+                session.remember_lookup_hashes(key.token_bytes, chunk_hashes)
         start_chunk = min(max(0, key.start // chunk_size), num_chunks)
         # The engine-covered prefix is never looked up, so it is excluded from
         # the hit-rate denominator and reported separately.

@@ -1390,3 +1390,37 @@ def test_inline_read_retains_retired_allocation_without_padding(
     )
     del view
     assert l1.get_memory_usage()[0] == 0
+
+
+@pytest.mark.parametrize("l1", [2], indirect=True)
+def test_inline_batch_packs_only_visible_bytes_in_request_order(
+    l1: RustDramL1Manager,
+) -> None:
+    # First Party
+    from lmcache.v1.transport.tensor_wire import encode_tensors
+
+    keys = [ObjectKey(bytes([i]), "inline", 0) for i in (1, 2)]
+    writes = l1.reserve_write(keys, [False, False], _LAYOUT)
+    for i, key in enumerate(keys):
+        writer = writes[key][1]
+        assert writer is not None and writer.tensor is not None
+        writer.tensor.fill_(i + 1)
+    del writer, writes
+    l1.finish_write(keys)
+    l1.reserve_read(keys)
+    readers = l1.read_locked_views(keys)
+    assert readers is not None
+    a, b = readers
+    batch = type(a)._inline_batch
+    assert batch([a, object()]) is None
+    frames = batch([b, a, b])
+    assert frames is not None
+    assert [len(raw) for _, _, raw in frames] == [8, 8, 8]
+    _ = a.meta
+    assert batch([a, b]) is None
+    del a, b, readers
+    l1.finish_read(keys)
+    l1.delete(keys)
+    assert encode_tensors(frames) == encode_tensors(
+        [torch.full((8,), value, dtype=torch.uint8) for value in (2, 1, 2)]
+    )

@@ -484,6 +484,13 @@ class InlineTransferStrategy(TransferStrategy):
                     if not memory_objs or len(memory_objs) != len(g_keys):
                         break
                 release_keys.extend(g_keys)
+                if isinstance(memory_objs, list) and len(memory_objs) > 1:
+                    export = getattr(type(memory_objs[0]), "_inline_batch", None)
+                    if export is not None:
+                        batch = export(memory_objs)
+                        if batch is not None:
+                            group_chunks.append(batch)
+                            continue
                 # A leased tensor may create a fresh view on each access.
                 chunks = [
                     tensor

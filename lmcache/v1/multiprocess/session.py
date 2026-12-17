@@ -62,6 +62,16 @@ class Session:
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     lookup_layout: "LayoutDescEntry | None" = None
 
+    _lookup_hashes: tuple[bytes, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
+
+    def remember_lookup_hashes(self, tokens: bytes, hashes: list[bytes]) -> None:
+        """Keep a lazy BLAKE3 prefix only while the lookup prompt is current."""
+        with self._lock:
+            if self.num_chunks_processed == 0 and self.tokens == tokens:
+                self._lookup_hashes = tuple(hashes)
+
     def set_tokens(self, packed_token_ids: bytes) -> None:
         """Update the token sequence without rolling back to an older prefix.
 
@@ -76,6 +86,8 @@ class Session:
                 packed_token_ids
             ):
                 return
+            if self._lookup_hashes and self.tokens != packed_token_ids:
+                self._lookup_hashes = ()
             self.tokens = packed_token_ids
 
     def update_from_key(self, key: IPCCacheServerKey) -> None:
@@ -219,6 +231,14 @@ class Session:
         Args:
             end_chunk: Compute hashes up to (but not including) this chunk.
         """
+        # Do not commit hashes beyond the requested end. A later set_tokens
+        # can legitimately replace the unconsumed suffix.
+        if self._lookup_hashes and end_chunk > self.num_chunks_processed:
+            if not self.num_chunks_processed:
+                self.chunk_hashes.extend(self._lookup_hashes[:end_chunk])
+                self.num_chunks_processed = len(self.chunk_hashes)
+                self.last_prefix_hash = self.chunk_hashes[-1]
+            self._lookup_hashes = ()
         stride = self.hasher.chunk_size * TOKEN_STRIDE
         # Slicing a memoryview does not copy; slicing the bytes would.
         view = memoryview(self.tokens)

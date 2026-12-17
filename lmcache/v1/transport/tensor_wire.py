@@ -3,6 +3,7 @@
 
 # Standard
 from collections.abc import Sequence
+from threading import RLock
 from typing import Annotated, Literal, TypeAlias
 import math
 import warnings
@@ -23,6 +24,11 @@ _MAX_TOTAL_TENSOR_BYTES = 16 * 1024 * 1024 * 1024
 _MAX_METADATA_BYTES_PER_TENSOR = 1024
 _MAX_TENSOR_COUNT = 65536
 _MAX_TENSOR_BYTES = 2 * 1024 * 1024 * 1024
+
+
+# On Python versions with process-wide warning filters, overlapping
+# catch_warnings scopes can restore the wrong filter list.
+_decode_warning_lock = RLock()
 
 
 class TensorFrame(msgspec.Struct, forbid_unknown_fields=True):
@@ -191,7 +197,6 @@ def _decode_frames(
     expected_shape_tuple = tuple(expected_shape)
     expected_dtype_name = str(expected_dtype).removeprefix("torch.")
     expected_tensor_bytes = math.prod(expected_shape_tuple) * expected_dtype.itemsize
-    tensors: list[torch.Tensor] = []
     for frame in frames:
         dtype = DTYPES.get(frame.dtype)
         if dtype is None:
@@ -214,15 +219,18 @@ def _decode_frames(
         total_bytes += len(frame.data)
         if total_bytes > _MAX_TOTAL_TENSOR_BYTES:
             raise ValueError("Inline tensor payload exceeds 16 GiB")
-        # Downstream copies or scatters from these tensors without mutating them.
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message="The given buffer is not writable",
-                category=UserWarning,
-            )
-            raw = torch.frombuffer(frame.data, dtype=torch.uint8)
-        tensors.append(raw.view(dtype).reshape(frame.shape))
+
+    # Each view retains its own buffer. Downstream only copies or scatters.
+    with _decode_warning_lock, warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="The given buffer is not writable",
+            category=UserWarning,
+        )
+        tensors = [
+            torch.frombuffer(frame.data, dtype=expected_dtype).reshape(frame.shape)
+            for frame in frames
+        ]
     return tensors, total_bytes
 
 
