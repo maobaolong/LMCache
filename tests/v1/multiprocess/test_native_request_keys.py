@@ -225,8 +225,24 @@ def test_native_request_store_lookup_retrieve_and_release(
             assert session.client_hashed_tokens == 0
             assert session.num_chunks_processed == 2
             assert session.chunk_hashes == []  # Still packed after RETRIEVE.
-            assert b"".join(session.get_hashes(0)) == packed.chunk_hashes
-        client.end_session(second.request_id).result(timeout=5)
+            assert session.owns_token_prefix(capture)
+            if status_rpc == "query":
+                # Materialize on a compatibility call, then extend the rolling hash.
+                more = IPCCacheServerKey.from_token_ids(
+                    "model", 1, 0, [1, 2, 3, 4, 5, 6], end=6, request_id="second"
+                )
+                session.update_from_key(more)
+                assert not session.owns_token_prefix(capture)
+                assert session.get_hashes(
+                    0
+                ) == token_hasher.compute_packed_chunk_hashes(more.token_bytes)
+            else:
+                # A completed native read needs no Python keys at session end.
+                with monkeypatch.context() as patch:
+                    patch.setattr(ObjectKey, "__init__", reject_object_key)
+                    client.end_session(second.request_id).result(timeout=5)
+        if not tokens or status_rpc == "query":
+            client.end_session(second.request_id).result(timeout=5)
 
         # A retry covers one chunk on the engine. Releasing the retired range
         # must consume the earlier capture, not the newer lock on chunk two.

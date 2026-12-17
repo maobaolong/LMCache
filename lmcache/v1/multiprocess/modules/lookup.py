@@ -1093,6 +1093,14 @@ class LookupModule(DiscoverableModule, EngineModule):
         )
         if (
             native is not None
+            and isinstance(session, PackedSession)
+            and session.owns_token_prefix(native)
+            and native.owner is self._ctx.storage_manager._token_read_l1()
+            and native.owner._try_token_touch(native.batch)
+        ):
+            return
+        if (
+            native is not None
             and native.owner is self._ctx.storage_manager.native_request_read_l1()
         ):
             assert isinstance(session, PackedSession)

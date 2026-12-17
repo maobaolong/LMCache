@@ -858,6 +858,18 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
                 {_policy_key(batch[pos]): size for pos, size in removed}
             )
 
+    @l1_mgr_synchronized
+    def _try_token_touch(self, batch: "ObjectKeyBatch") -> bool:
+        method = "on_l1_keys_accessed"
+        if self._event_bus.has_subscribers(EventType.L1_KEYS_ACCESSED) or any(
+            _wants_keys(listener, method) for listener in self._listeners
+        ):
+            return False
+        self._touch_native_batch(batch)
+        for listener in self._listeners:
+            _count_keys(listener, method, len(batch))
+        return True
+
     def new_native_read_deadline(self) -> "NativeReadDeadline":
         """Capture the deadline before a packed lookup acquires any read locks."""
         return self._core.new_read_deadline()

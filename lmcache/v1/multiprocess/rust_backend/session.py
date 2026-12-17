@@ -174,6 +174,17 @@ class Session(_BaseSession):
             self.last_prefix_hash = self._packed_hashes[-CHUNK_HASH_BYTES:]
             return True
 
+    def owns_token_prefix(self, capture: NativeReadCapture) -> bool:
+        """An extension, replacement or mixed session needs the usual full touch."""
+        with self._lock:
+            return (
+                self._native_read is capture
+                and bool(capture.token_hashes)
+                and self._packed_hashes is capture.token_hashes
+                and not self.client_hashed_tokens
+                and self.tokens == capture.lookup_key.token_bytes
+            )
+
     def get_packed_hashes(self) -> bytes:
         """Snapshot the cached packed prefix, if it covers the prompt."""
         with self._lock:
