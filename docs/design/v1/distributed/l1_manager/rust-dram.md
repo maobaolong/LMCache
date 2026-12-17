@@ -89,3 +89,8 @@ the standard storage manager. It does not change which pools use Rust.
 `lmcache_driven` requests. The server uses the normal lookup and transfer
 handlers. Engine-driven and auto mode keep object keys for their per-key
 read completion. Use the default `lmcache_driven` mode for packed requests.
+
+Engine-driven inline reads can encode a dense Rust lease directly. The
+encoder copies exactly the visible payload into the existing tensor
+envelope before releasing read locks. Non-dense layouts and leases with
+mutable view state use the tensor path.

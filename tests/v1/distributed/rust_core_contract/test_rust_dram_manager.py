@@ -1355,3 +1355,38 @@ def test_prefetch_tracking_survives_swap_removal(l1: RustDramL1Manager) -> None:
     assert l1.reserve_prefetch_hits(held, 1) == list(range(len(held)))
     l1.finish_read(held)
     assert l1.get_prefetch_locked_bytes() == 0
+
+
+def test_inline_read_retains_retired_allocation_without_padding(
+    l1: RustDramL1Manager,
+) -> None:
+    # First Party
+    from lmcache.v1.multiprocess.modules.server_transfer import _inline_tensor
+    from lmcache.v1.transport.tensor_wire import encode_tensors
+
+    key = ObjectKey(b"inline", "model", 0)
+    writer = l1.reserve_write([key], [False], _LAYOUT)[key][1]
+    assert writer is not None and writer.tensor is not None
+    writer.tensor.fill_(23)
+    del writer
+    l1.finish_write([key])
+    l1.reserve_read([key])
+    views = l1.read_locked_views([key])
+    assert views is not None
+    (reader,) = views
+    del views
+    view = _inline_tensor(reader)
+    assert isinstance(view, tuple)
+    assert len(view[2]) == 8
+    # Mutable compatibility state must go through the ordinary tensor path.
+    _ = reader.meta
+    assert isinstance(_inline_tensor(reader), torch.Tensor)
+    del reader
+    l1.finish_read([key])
+    l1.delete([key])
+    assert l1.get_memory_usage()[0] == 4096
+    assert encode_tensors([view]) == encode_tensors(
+        [torch.full((8,), 23, dtype=torch.uint8)]
+    )
+    del view
+    assert l1.get_memory_usage()[0] == 0
