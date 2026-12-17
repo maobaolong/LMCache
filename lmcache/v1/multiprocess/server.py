@@ -442,13 +442,29 @@ def _start_cache_server(
         storage_manager_config.native_request_keys
         and mp_config.supported_transfer_mode == "lmcache_driven"
     ):
-        # Inline and SHM clients finish reads using per-key owner maps.
         # First Party
         from lmcache.v1.multiprocess.rust_backend.engine_context import (
             MPCacheServerContext as PackedContext,
         )
 
         context_type = PackedContext
+    elif (
+        (
+            storage_manager_config.native_request_keys
+            or (
+                storage_manager_config.storage_implementation == "rust"
+                and storage_manager_config.controller_implementation == "rust"
+            )
+        )
+        and mp_config.supported_transfer_mode == "engine_driven"
+        and len(storage_manager_config.l1_manager_configs) == 1
+        and not storage_manager_config.l1_manager_config.memory_config.shm_name
+    ):
+        # SHM exposes per-key ownership until the remote commit.
+        # First Party
+        from lmcache.v1.multiprocess.rust_backend.engine_context import InlineContext
+
+        context_type = InlineContext
     ctx = context_type(
         storage_manager_config=storage_manager_config,
         chunk_size=mp_config.chunk_size,

@@ -41,10 +41,12 @@ from lmcache.v1.multiprocess.engine_module import (
     drop_mirrored_instance_state,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.rust_backend.engine_context import InlineContext
 from lmcache.v1.transport.errors import InvalidRequestError
 
 # Local
 from .server_transfer import (
+    InlineTransferStrategy,
     TransferKey,
     TransferStrategy,
     create_transfer_strategy,
@@ -842,7 +844,13 @@ class EngineDrivenTransferModule(
         start, end = self._page_range(key, chunk_start, chunk_count, chunk_size)
         total = (key.end - key.start) // chunk_size
         whole = (start, end) == (0, total)
-        group_keys = self._group_keys_for(entry, key)
+        capture = (
+            self._ctx.inline_capture(key, entry.token_hasher, entry.engine_id)
+            if isinstance(self._ctx, InlineContext)
+            and isinstance(strategy, InlineTransferStrategy)
+            else None
+        )
+        group_keys = None if capture else self._group_keys_for(entry, key)
         group_first_chunk: list[int] = []
         windows = entry.metadata.group_windows
         if group_keys is not None and windows is not None:
@@ -881,14 +889,23 @@ class EngineDrivenTransferModule(
                 resolve_obj_keys = page_keys
 
         try:
-            response = strategy.prepare_retrieve(
-                key=key,
-                instance_id=instance_id,
-                resolve_obj_keys=resolve_obj_keys,
-                token_hasher=entry.token_hasher,
-                group_keys=group_keys,
-                group_first_chunk=group_first_chunk,
-            )
+            if capture is not None:
+                assert isinstance(strategy, InlineTransferStrategy)
+                response = strategy.prepare_native(
+                    capture,
+                    key.start // chunk_size + start,
+                    end - start,
+                    start if entry.metadata.group_layouts else None,
+                )
+            else:
+                response = strategy.prepare_retrieve(
+                    key=key,
+                    instance_id=instance_id,
+                    resolve_obj_keys=resolve_obj_keys,
+                    token_hasher=entry.token_hasher,
+                    group_keys=group_keys,
+                    group_first_chunk=group_first_chunk,
+                )
         except Exception:
             if not whole:
                 self._abandon_retrieve(
@@ -971,6 +988,14 @@ class EngineDrivenTransferModule(
         window_firsts: list[int],
     ) -> None:
         """Release the prefetch read locks of chunks at ``end`` and later."""
+        if isinstance(self._ctx, InlineContext):
+            capture = self._ctx.inline_capture(key, entry.token_hasher, entry.engine_id)
+            if capture is not None:
+                pos = key.start // entry.chunk_size + end
+                capture.finish(
+                    capture.claim_page(pos, key.end // entry.chunk_size - pos)
+                )
+                return
         if window_keys is None:
             remaining = self._resolve_single_group_obj_keys(
                 key, entry.token_hasher, entry.engine_id
@@ -1027,10 +1052,17 @@ class EngineDrivenTransferModule(
         finally:
             self._finish_transfer(key, instance_id, EventType.MP_RETRIEVE_START, result)
         if st is not None:
-            keys = self._resolve_single_group_obj_keys(
-                key, entry.token_hasher, entry.engine_id
-            )
-            num_tokens = len(keys) * entry.chunk_size
+            if (
+                isinstance(self._ctx, InlineContext)
+                and self._ctx.inline_capture(key, entry.token_hasher, entry.engine_id)
+                is not None
+            ):
+                num_tokens = key.end - key.start
+            else:
+                keys = self._resolve_single_group_obj_keys(
+                    key, entry.token_hasher, entry.engine_id
+                )
+                num_tokens = len(keys) * entry.chunk_size
             logger.info(
                 "Retrieved %d tokens in %.3f seconds",
                 num_tokens,

@@ -29,6 +29,10 @@ class NativeReadCapture:
     lookup_key: IPCCacheServerKey
     deadline: float
     native_deadline: "NativeReadDeadline"
+    # Retried token lookups may need to release a retired range after the
+    # request has switched prompts. Keep the original identities for FREE.
+    packed: bytes = b""
+    inline_source: "ObjectKeyBatch | None" = None
     _claimed: bytearray = field(init=False, repr=False)
     _claim_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -70,8 +74,19 @@ class NativeReadCapture:
             self._claimed[start:stop] = b"\x01" * length
             return selected
 
+    def claim_page(self, start: int, length: int) -> "ObjectKeyBatch":
+        """Claim only the reserved part of a valid page, even on a miss."""
+        stop = min(start + length, self.start_chunk + len(self.batch))
+        begin = max(start, self.start_chunk)
+        if begin >= stop:
+            return self.batch[:0]
+        return self.claim(begin, stop - begin, whole=True)
+
     def finish(self, batch: "ObjectKeyBatch") -> None:
-        self.owner.finish_native_read(batch, self.deadline, self.native_deadline)
+        if self.inline_source is not None:
+            self.owner._finish_inline(batch, self.native_deadline)
+        else:
+            self.owner.finish_native_read(batch, self.deadline, self.native_deadline)
 
 
 @dataclass
@@ -137,6 +152,12 @@ class Session(_BaseSession):
                 len(hashes) // CHUNK_HASH_BYTES * self.hasher.chunk_size,
             )
             return self._packed_hashes
+
+    def inline_hashes(self, key: IPCCacheServerKey) -> bytes:
+        if key.chunk_hashes:
+            return self.ingest_packed_hashes(key)
+        self.set_tokens(key.token_bytes)
+        return b"".join(self.get_hashes(0, key.end))
 
     def get_packed_hashes(self) -> bytes:
         """Snapshot the cached packed prefix, if it covers the prompt."""

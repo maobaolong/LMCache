@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     # First Party
     from lmcache.v1.distributed.storage_manager import StorageManager
     from lmcache.v1.memory_management import MemoryObj
+    from lmcache.v1.multiprocess.rust_backend.session import NativeReadCapture
 
 TransferKey = tuple[int, IPCCacheServerKey, tuple[tuple[str, str], ...]]
 
@@ -213,6 +214,16 @@ def _inline_tensor(obj: "MemoryObj") -> InlineTensor | None:
             return buffer
     tensor = obj.tensor
     return None if tensor is None else tensor.cpu()
+
+
+def _inline_chunks(objects: Sequence["MemoryObj"]) -> list[InlineTensor]:
+    if isinstance(objects, list) and len(objects) > 1:
+        export = getattr(type(objects[0]), "_inline_batch", None)
+        if export is not None:
+            batch = export(objects)
+            if batch is not None:
+                return batch
+    return [tensor for obj in objects if (tensor := _inline_tensor(obj)) is not None]
 
 
 class InlineTransferStrategy(TransferStrategy):
@@ -459,6 +470,36 @@ class InlineTransferStrategy(TransferStrategy):
                 data = encode_tensors(group_chunks[0])
         return PrepareRetrieveResponse(success=True, data=data, context={})
 
+    def prepare_native(
+        self, capture: "NativeReadCapture", start: int, count: int, first: int | None
+    ) -> PrepareRetrieveResponse:
+        """Claim this page once and keep all read locks until encoding ends."""
+        batch = capture.claim_page(start, count)
+        miss = PrepareRetrieveResponse(success=False, data=b"", context={})
+        if not len(batch):
+            return miss
+        try:
+            if len(batch) != count:
+                return miss
+            leases = capture.owner.read_native_batch(
+                batch, capture.deadline, capture.native_deadline
+            )
+            if leases is None:
+                return miss
+            chunks = _inline_chunks(leases)
+            if len(chunks) != count:
+                return miss
+            data = (
+                encode_tensors(chunks)
+                if first is None
+                else encode_grouped_tensors(
+                    [(list(range(first, first + count)), chunks)]
+                )
+            )
+            return PrepareRetrieveResponse(success=True, data=data, context={})
+        finally:
+            capture.finish(batch)
+
     @contextmanager
     def _read_groups(
         self,
@@ -484,19 +525,7 @@ class InlineTransferStrategy(TransferStrategy):
                     if not memory_objs or len(memory_objs) != len(g_keys):
                         break
                 release_keys.extend(g_keys)
-                if isinstance(memory_objs, list) and len(memory_objs) > 1:
-                    export = getattr(type(memory_objs[0]), "_inline_batch", None)
-                    if export is not None:
-                        batch = export(memory_objs)
-                        if batch is not None:
-                            group_chunks.append(batch)
-                            continue
-                # A leased tensor may create a fresh view on each access.
-                chunks = [
-                    tensor
-                    for obj in memory_objs
-                    if (tensor := _inline_tensor(obj)) is not None
-                ]
+                chunks = _inline_chunks(memory_objs)
                 if len(chunks) != len(g_keys):
                     break
                 group_chunks.append(chunks)

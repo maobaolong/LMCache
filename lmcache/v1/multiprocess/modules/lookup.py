@@ -49,6 +49,9 @@ from lmcache.v1.multiprocess.kv_load_policy import (
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.rust_backend.engine_context import (
+    InlineContext,
+)
+from lmcache.v1.multiprocess.rust_backend.engine_context import (
     MPCacheServerContext as PackedContext,
 )
 from lmcache.v1.multiprocess.rust_backend.session import (
@@ -423,11 +426,22 @@ class LookupModule(DiscoverableModule, EngineModule):
         chunk_size = token_hasher.chunk_size
         attn_desc = registration.attn_desc
         native_owner = (
-            self._ctx.storage_manager.native_request_read_l1()
+            (
+                self._ctx.storage_manager._inline_read_l1()
+                if isinstance(self._ctx, InlineContext)
+                else self._ctx.storage_manager.native_request_read_l1()
+            )
             if (
                 isinstance(self._ctx, PackedContext)
                 and isinstance(key, IPCCacheServerKey)
-                and key.chunk_hashes
+                and (
+                    key.chunk_hashes
+                    or (
+                        isinstance(self._ctx, InlineContext)
+                        and token_hasher.hash_algorithm_name == "blake3"
+                        and 0 <= key.start <= key.end <= key.num_tokens
+                    )
+                )
                 and key.worker_id is None
                 and world_size == 1
                 and key.end % chunk_size == 0
@@ -441,7 +455,7 @@ class LookupModule(DiscoverableModule, EngineModule):
         )
         chunk_hashes = (
             _key_chunk_hashes(token_hasher, key, end=key.end)
-            if native_owner is None
+            if native_owner is None or not key.chunk_hashes
             else []
         )
         num_chunks = (
@@ -494,7 +508,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
 
         session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
-        if native_owner is not None:
+        if native_owner is not None and key.chunk_hashes:
             assert isinstance(session, PackedSession)
             session.ingest_packed_hashes(key)
         else:
@@ -557,13 +571,22 @@ class LookupModule(DiscoverableModule, EngineModule):
             return
 
         if native_owner is not None:
+            packed = key.chunk_hashes or b"".join(chunk_hashes)
             batch = ipc_key_to_native_batch(
-                key, key.chunk_hashes, 0, num_chunks, 0, _lookup_kv_ranks(key, 1, 1)
+                key, packed, 0, num_chunks, 0, _lookup_kv_ranks(key, 1, 1)
             )
             if not batch.has_duplicates():
                 now = time.monotonic()
                 native_deadline = native_owner.new_native_read_deadline()
                 found = native_owner.lookup_native_prefix(batch, start_chunk)
+                locked = (
+                    batch
+                    if start_chunk == 0 and found == num_chunks
+                    else batch[start_chunk : start_chunk + found]
+                )
+                inline = isinstance(self._ctx, InlineContext)
+                if inline:
+                    native_owner._inline_event(locked)
                 self._register_prefetch_job(
                     _PrefetchJob(
                         handle=PrefetchHandle(-1, key.request_id, num_chunks, now),
@@ -584,13 +607,13 @@ class LookupModule(DiscoverableModule, EngineModule):
                         token_hasher=token_hasher,
                         native_read=NativeReadCapture(
                             native_owner,
-                            batch
-                            if start_chunk == 0 and found == num_chunks
-                            else batch[start_chunk : start_chunk + found],
+                            locked,
                             start_chunk,
                             key,
                             now + native_owner.config.read_ttl_seconds,
                             native_deadline,
+                            packed,
+                            batch if inline else None,
                         ),
                     )
                 )
@@ -907,7 +930,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                     continue
                 start, end = lo // chunk_size, hi // chunk_size
                 for read in reversed(retired):
-                    original = read.lookup_key.chunk_hashes
+                    original = read.packed or read.lookup_key.chunk_hashes
                     # An extra-only FREE can carry zero hashes. Its retired
                     # capture supplies the validated identity of that range.
                     overlap = min(len(packed), len(original))
@@ -1060,12 +1083,15 @@ class LookupModule(DiscoverableModule, EngineModule):
         native = (
             session.get_native_read() if isinstance(session, PackedSession) else None
         )
-        if (
-            native is not None
-            and native.owner is self._ctx.storage_manager.native_request_read_l1()
+        if native is not None and native.owner is (
+            self._ctx.storage_manager._inline_read_l1()
+            if native.inline_source is not None
+            else self._ctx.storage_manager.native_request_read_l1()
         ):
             assert isinstance(session, PackedSession)
             packed = session.get_packed_hashes()
+            if not packed and isinstance(self._ctx, InlineContext):
+                packed = b"".join(session.get_hashes(0))
             if packed:
                 key = session.lookup_ipc_key
                 batch = ipc_key_to_native_batch(
