@@ -6,6 +6,7 @@ use hashbrown::HashMap as KeyMap;
 use num_bigint::BigInt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::sync::MutexExt;
 use std::collections::{hash_map::RandomState, BTreeSet, HashMap, VecDeque};
 use std::sync::Mutex;
 
@@ -41,15 +42,19 @@ impl PrefetchQueue {
         Self::default()
     }
 
-    fn next_id(&self) -> u64 {
-        let mut state = self.0.lock().unwrap();
+    fn next_id(&self, py: Python<'_>) -> u64 {
+        let mut state = self.0.lock_py_attached(py).unwrap();
         let id = state.next_id;
         state.next_id += 1;
         id
     }
 
-    fn submit(&self, id: u64, spec: Py<PyAny>, high: bool) {
-        self.0.lock().unwrap().submissions.push(((id, spec), high));
+    fn submit(&self, py: Python<'_>, id: u64, spec: Py<PyAny>, high: bool) {
+        self.0
+            .lock_py_attached(py)
+            .unwrap()
+            .submissions
+            .push(((id, spec), high));
     }
 
     fn drain_submissions(&self, py: Python<'_>) {
@@ -67,19 +72,19 @@ impl PrefetchQueue {
 
     fn peek(&self, py: Python<'_>) -> Option<Request> {
         self.0
-            .lock()
+            .lock_py_attached(py)
             .unwrap()
             .pending()
             .front()
             .map(|(id, spec)| (*id, spec.clone_ref(py)))
     }
 
-    fn pop(&self) -> Option<Request> {
-        self.0.lock().unwrap().pending().pop_front()
+    fn pop(&self, py: Python<'_>) -> Option<Request> {
+        self.0.lock_py_attached(py).unwrap().pending().pop_front()
     }
 
-    fn sizes(&self) -> (usize, usize, usize) {
-        let state = self.0.lock().unwrap();
+    fn sizes(&self, py: Python<'_>) -> (usize, usize, usize) {
+        let state = self.0.lock_py_attached(py).unwrap();
         (
             state.submissions.len(),
             state.normal.len(),
@@ -87,9 +92,9 @@ impl PrefetchQueue {
         )
     }
 
-    fn clear(&self) {
+    fn clear(&self, py: Python<'_>) {
         let queues = {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.0.lock_py_attached(py).unwrap();
             (
                 std::mem::take(&mut state.submissions),
                 std::mem::take(&mut state.normal),
@@ -198,11 +203,14 @@ impl StoreBudget {
         py.detach(|| self.0.lock().unwrap().retire(&task));
     }
 
-    fn bytes(&self) -> usize {
-        self.0.lock().unwrap().bytes
+    fn bytes(&self, py: Python<'_>) -> usize {
+        self.0.lock_py_attached(py).unwrap().bytes
     }
 
-    fn clear(&self) {
-        *self.0.lock().unwrap() = BudgetState::default();
+    fn clear(&self, py: Python<'_>) {
+        py.detach(|| {
+            let old = std::mem::take(&mut *self.0.lock().unwrap());
+            drop(old);
+        });
     }
 }
