@@ -1489,16 +1489,23 @@ impl RustDramL1 {
     }
 
     /// Acquire prefetch read locks and return the hit positions in input order.
+    #[pyo3(signature = (batch, read_locks, notify, *, require_all=false))]
     fn reserve_prefetch_hits<'py>(
         &self,
         py: Python<'py>,
         batch: &ObjectKeyBatch,
         read_locks: usize,
         notify: &Bound<'py, PyAny>,
+        require_all: bool,
     ) -> PyResult<Bound<'py, PyList>> {
         let count = read_locks.clamp(1, 128);
         let grants: Vec<_> = py.detach(|| {
             let mut state = self.state.write().unwrap();
+            // The token fast path can hand a partial hit back to the regular
+            // planner only if no locks, policy updates or events escaped.
+            if require_all && !batch.keys().all(|key| state.resident.contains_key(&key)) {
+                return Vec::new();
+            }
             let now = Instant::now();
             // Ordered reads may reuse these hints only after a full hit.
             // A replacement or move always falls back to the key lookup.

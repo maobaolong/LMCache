@@ -9,7 +9,7 @@ from functools import cached_property, lru_cache, wraps
 from itertools import repeat
 from operator import is_
 from threading import Condition, Lock, RLock, get_ident
-from typing import TYPE_CHECKING, cast, overload
+from typing import TYPE_CHECKING, Any, cast, overload
 import ctypes
 import time
 import weakref
@@ -127,6 +127,46 @@ class _BatchPlan:
     identities: list[ObjectKeyIdentity]
     batch: "ObjectKeyBatch"
     write_order: "ReadOrder | None" = None
+
+
+class _ReadEvent(Event):
+    """Keep immutable identities, never leases. Key consumers still get lists."""
+
+    def __init__(
+        self, kind: EventType, batch: "ObjectKeyBatch", tag: str, codes: bytes = b""
+    ) -> None:
+        self.event_type = kind
+        self._batch = batch
+        self._tag = tag
+        self._codes = codes
+        self._metadata: dict[str, Any] | None = None
+        self._hits = codes.count(_SUCCESS) if codes else len(batch)
+
+    def key_count(self, field_name: str) -> int:
+        if self._metadata is not None:
+            return super().key_count(field_name)
+        return (
+            len(self._batch) - self._hits if field_name == "failed_keys" else self._hits
+        )
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        if self._metadata is not None:
+            return self._metadata
+        good: list[ObjectKey] = []
+        bad: list[ObjectKey] = []
+        for pos in range(len(self._batch)):
+            ok = not self._codes or self._codes[pos] == _SUCCESS
+            (good if ok else bad).append(_policy_key(self._batch[pos]))
+        if self.event_type == EventType.SM_READ_PREFETCHED_FINISHED:
+            self._metadata = {"succeeded_keys": good, "failed_keys": bad}
+        else:
+            self._metadata = {"l1_tag": self._tag, "keys": good}
+        return self._metadata
+
+    @metadata.setter
+    def metadata(self, value: dict[str, Any]) -> None:
+        self._metadata = value
 
 
 class _PinnedPool:
@@ -768,6 +808,67 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
                 "on_l1_keys_accessed",
             )
         )
+
+    def _token_read_event(self, batch: "ObjectKeyBatch", codes: bytes = b"") -> None:
+        kind = EventType.L1_READ_FINISHED if codes else EventType.L1_READ_RESERVED
+        method = "on_l1_keys_read_finished" if codes else "on_l1_keys_reserved_read"
+        event = _ReadEvent(kind, batch, self.config.tag, codes)
+        count = event.key_count("keys")
+        if count:
+            for listener in self._listeners:
+                if _wants_keys(listener, method):
+                    getattr(listener, method)(event.metadata["keys"])
+                else:
+                    _count_keys(listener, method, count)
+            self._event_bus.publish(event)
+        if codes:
+            self._event_bus.publish(
+                _ReadEvent(
+                    EventType.SM_READ_PREFETCHED_FINISHED, batch, self.config.tag, codes
+                )
+            )
+
+    @l1_mgr_synchronized
+    def _try_token_batch(self, batch: "ObjectKeyBatch") -> bool:
+        """Reserve a full token hit, preserving the normal reservation callbacks."""
+        if self.eviction_implementation != "rust" or any(
+            _wants_keys(listener, method)
+            for listener in self._listeners
+            for method in ("on_l1_keys_reserved_read", "on_l1_keys_read_finished")
+        ):
+            return False
+
+        def notify(positions: list[int]) -> None:
+            if positions:
+                self._token_read_event(batch)
+
+        return bool(
+            self._core.reserve_prefetch_hits(batch, 1, notify, require_all=True)
+        )
+
+    @l1_mgr_synchronized
+    def _finish_token_batch(
+        self, batch: "ObjectKeyBatch", deadline: "NativeReadDeadline"
+    ) -> None:
+        """Release the captured reader and retain per-key SM and L1 events."""
+        codes, removed = self._core.finish_read_arrays(batch, 1, deadline)
+        self._token_read_event(batch, bytes(codes))
+        if removed:
+            self._report_deleted(
+                {_policy_key(batch[pos]): size for pos, size in removed}
+            )
+
+    @l1_mgr_synchronized
+    def _try_token_touch(self, batch: "ObjectKeyBatch") -> bool:
+        method = "on_l1_keys_accessed"
+        if self._event_bus.has_subscribers(EventType.L1_KEYS_ACCESSED) or any(
+            _wants_keys(listener, method) for listener in self._listeners
+        ):
+            return False
+        self._touch_native_batch(batch)
+        for listener in self._listeners:
+            _count_keys(listener, method, len(batch))
+        return True
 
     def new_native_read_deadline(self) -> "NativeReadDeadline":
         """Capture the deadline before a packed lookup acquires any read locks."""

@@ -1641,9 +1641,23 @@ class LMCacheDrivenTransferModule(
             and num_object_groups == 1
             and isinstance(self._ctx, PackedContext)
         ):
-            batches = self._ctx.resolve_native_obj_keys(
-                key, [0], entry.token_hasher, entry.engine_id
-            )
+            if (
+                capture.token_hashes
+                and isinstance(session, PackedSession)
+                and session.consume_token_lookup(
+                    key,
+                    capture,
+                    self._ctx.layout_desc_registry.require_registration(
+                        key.model_name, key.world_size, entry.engine_id
+                    ),
+                    entry.token_hasher,
+                )
+            ):
+                batches: "list[ObjectKeyBatch] | None" = [capture.batch]
+            else:
+                batches = self._ctx.resolve_native_obj_keys(
+                    key, [0], entry.token_hasher, entry.engine_id
+                )
             if batches is None and not key.chunk_hashes:
                 (legacy,) = self._ctx.resolve_obj_keys(
                     key, [0], entry.token_hasher, entry.engine_id

@@ -17,6 +17,7 @@ from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import parse_args
+from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.multiprocess.config import DEFAULT_COORDINATOR_CONFIG, MPServerConfig
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
@@ -29,9 +30,10 @@ from lmcache.v1.multiprocess.server import _build_modules
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 
 
+@pytest.mark.parametrize("tokens", [False, True])
 @pytest.mark.parametrize("status_rpc", ["query", "wait"])
 def test_native_request_store_lookup_retrieve_and_release(
-    monkeypatch: pytest.MonkeyPatch, free_tcp_port: int, status_rpc: str
+    monkeypatch: pytest.MonkeyPatch, free_tcp_port: int, status_rpc: str, tokens: bool
 ) -> None:
     pytest.importorskip("lmcache.v1.distributed._rust_core")
     config = parse_args(
@@ -111,16 +113,20 @@ def test_native_request_store_lookup_retrieve_and_release(
         def reject_object_key(*args: object, **kwargs: object) -> None:
             pytest.fail("Packed MP fast path constructed a Python ObjectKey")
 
-        monkeypatch.setattr(ObjectKey, "__init__", reject_object_key)
+        prompt = IPCCacheServerKey.from_token_ids(
+            "model", 1, 0, [1, 2, 3, 4], end=4, request_id="store", cache_salt="tenant"
+        )
+        if not tokens:
+            monkeypatch.setattr(ObjectKey, "__init__", reject_object_key)
         packed = IPCCacheServerKey.from_chunk_hashes(
             "model",
             1,
             0,
-            [b"a" * 32, b"b" * 32],
+            token_hasher.compute_packed_chunk_hashes(prompt.token_bytes),
             end=4,
             request_id="store",
             cache_salt="tenant",
-            request_configs={"lmcache.tag.variant": "hot"},
+            request_configs=None if tokens else {"lmcache.tag.variant": "hot"},
         )
         owner = ctx.storage_manager.native_request_write_l1()
         assert owner is not None
@@ -135,13 +141,59 @@ def test_native_request_store_lookup_retrieve_and_release(
         module._finish_native_request(queued.pop())
         assert owner.report_status()["write_locked_count"] == 0
         device.transfer_object_group.side_effect = None
-        first = replace(packed, worker_id=None, request_id="first")
+        first = replace(
+            prompt if tokens else packed, worker_id=None, request_id="first"
+        )
         second = replace(first, request_id="second")
+        events: list[Event] = []
+        if tokens:
+            publish = ctx.event_bus.publish
+
+            def observe(event: Event) -> None:
+                if event.event_type in (
+                    EventType.L1_READ_RESERVED,
+                    EventType.L1_READ_FINISHED,
+                    EventType.SM_READ_PREFETCHED_FINISHED,
+                ):
+                    events.append(event)
+                publish(event)
+
+            monkeypatch.setattr(ctx.event_bus, "publish", observe)
+            # A partial miss must fall back without an event or a prefix lock.
+            mixed = owner.batch_from_keys(
+                [
+                    ObjectKey(h, "model", 0, cache_salt="tenant")
+                    for h in [packed.chunk_hashes[:32], b"z" * 32]
+                ]
+            )
+            assert not owner._try_token_batch(mixed)
+            assert owner.report_status()["read_locked_count"] == 0
+            assert not events
         for req in (first, second):
             client.lookup(req, 1, engine).result(timeout=5)
             assert read_status(req.request_id) == 4
             assert read_status(req.request_id) == 0
 
+        session = ctx.session_manager.get("second")
+        assert session is not None
+        capture = session.get_native_read()
+        assert capture is not None
+        if tokens:
+            assert capture.token_hashes == packed.chunk_hashes
+            assert session.num_chunks_processed == 0
+            # A different rank can extend the session before this retrieve.
+            earlier = ctx.session_manager.get("first")
+            assert earlier is not None
+            old = earlier.get_native_read()
+            assert old is not None and earlier.lookup_layout is not None
+            extended = IPCCacheServerKey.from_token_ids(
+                "model", 1, 0, [1, 2, 3, 4, 5, 6], end=6, request_id="first"
+            )
+            earlier.set_tokens(extended.token_bytes)
+            assert not earlier.consume_token_lookup(
+                replace(first, worker_id=0), old, earlier.lookup_layout, token_hasher
+            )
+            assert earlier.tokens == extended.token_bytes
         for _ in range(2):
             client.free_lookup_locks(first, 1, ()).result(timeout=5)
             assert owner.report_status()["read_locked_count"] == 2
@@ -164,7 +216,46 @@ def test_native_request_store_lookup_retrieve_and_release(
         module._finish_native_request(ticket)
         module._finish_native_request(ticket)
         assert owner.report_status()["read_locked_count"] == 0
-        client.end_session(second.request_id).result(timeout=5)
+        if tokens:
+            assert [e.event_type for e in events] == [
+                EventType.L1_READ_RESERVED,
+                EventType.L1_READ_RESERVED,
+                EventType.L1_READ_FINISHED,
+                EventType.SM_READ_PREFETCHED_FINISHED,
+                EventType.L1_READ_FINISHED,
+                EventType.SM_READ_PREFETCHED_FINISHED,
+            ]
+            for event in events:
+                field = "keys"
+                if event.event_type == EventType.SM_READ_PREFETCHED_FINISHED:
+                    field = "succeeded_keys"
+                    assert event.key_count("failed_keys") == 0
+                assert event.key_count(field) == 2
+                keys = event.metadata[field]
+                assert b"".join(k.chunk_hash for k in keys) == packed.chunk_hashes
+                assert all(k.cache_salt == "tenant" for k in keys)
+            assert session.tokens == prompt.token_bytes
+            assert session.client_hashed_tokens == 0
+            assert session.num_chunks_processed == 2
+            assert session.chunk_hashes == []  # Still packed after RETRIEVE.
+            assert session.owns_token_prefix(capture)
+            if status_rpc == "query":
+                # Materialize on a compatibility call, then extend the rolling hash.
+                more = IPCCacheServerKey.from_token_ids(
+                    "model", 1, 0, [1, 2, 3, 4, 5, 6], end=6, request_id="second"
+                )
+                session.update_from_key(more)
+                assert not session.owns_token_prefix(capture)
+                assert session.get_hashes(
+                    0
+                ) == token_hasher.compute_packed_chunk_hashes(more.token_bytes)
+            else:
+                # A completed native read needs no Python keys at session end.
+                with monkeypatch.context() as patch:
+                    patch.setattr(ObjectKey, "__init__", reject_object_key)
+                    client.end_session(second.request_id).result(timeout=5)
+        if not tokens or status_rpc == "query":
+            client.end_session(second.request_id).result(timeout=5)
 
         # A retry covers one chunk on the engine. Releasing the retired range
         # must consume the earlier capture, not the newer lock on chunk two.

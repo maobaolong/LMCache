@@ -354,6 +354,19 @@ class StorageManager:
             return None
         return manager
 
+    def _token_read_l1(self) -> RustDramL1Manager | None:
+        """Only short-circuit the default single-owner, L1-only planner."""
+        manager = self.native_request_l1()
+        if (
+            manager is None
+            or self._planner is None
+            or not self._default_prefetch_policy
+            or is_tracing_enabled()
+        ):
+            return None
+        with self._adapters_lock:
+            return None if self._l2_adapters else manager
+
     def native_request_write_l1(self) -> RustDramL1Manager | None:
         """Use positions when policy and observers can consume a native write."""
         manager = self.native_request_l1()

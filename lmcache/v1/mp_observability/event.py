@@ -193,6 +193,10 @@ class Event:
     metadata: dict[str, Any] = field(default_factory=dict)
     session_id: str = ""
 
+    def key_count(self, field_name: str) -> int:
+        """Let count-only readers avoid requesting the full list."""
+        return len(self.metadata[field_name])
+
 
 # A request issues several store/retrieve operations (one per chunked-prefill
 # step), so session_id cannot identify a transfer; transfer keys do.
