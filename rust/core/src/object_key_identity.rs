@@ -82,6 +82,12 @@ impl ObjectKeyRef<'_> {
     }
 }
 
+impl hashbrown::Equivalent<ObjectKeyData> for ObjectKeyRef<'_> {
+    fn equivalent(&self, key: &ObjectKeyData) -> bool {
+        *self == key.as_key()
+    }
+}
+
 impl ObjectKeyData {
     fn from_python(
         hash: &Bound<'_, PyBytes>,

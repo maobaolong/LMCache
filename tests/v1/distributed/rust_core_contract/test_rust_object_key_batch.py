@@ -231,3 +231,23 @@ def test_mixed_batch_snapshots_identities_in_order() -> None:
     assert not batch.matches(batch[::-1])
     assert not batch.matches(batch[1:])
     assert list(batch[::-1].select([2, 1])) == [other, batch[2]]
+
+
+def test_select_position_conversion() -> None:
+    view = Batch([b"a", b"b"], [0], "m")[::-1]
+    calls = []
+
+    class Index:
+        def __index__(self) -> int:
+            calls.append(1)
+            return 1
+
+    assert list(view.select([Index(), 0, True])) == [view[1], view[0], view[1]]
+    assert calls == [1]
+    with pytest.raises(OverflowError):
+        view.select([-(2**100), 2**100])
+    with pytest.raises(IndexError):
+        view.select([2**100, -1])
+    with pytest.raises(TypeError):
+        view.select([2**100, Index(), 1.5])
+    assert calls == [1, 1]

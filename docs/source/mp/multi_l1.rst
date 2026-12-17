@@ -11,8 +11,15 @@ Configuration
 
 Repeat ``--l1-manager`` in write-placement order. Each JSON object requires
 ``type``, a unique non-empty ``tag``, and ``size_gb`` (GiB). The types are
-``DRAM``, ``DEVDAX``, ``GDS``, and ``SHADOW``, which takes no ``size_gb``.
-The ``_default`` tag is reserved for DRAM in this interface.
+``DRAM``, ``DRAM-RUST``, ``DEVDAX``, ``GDS``, and ``SHADOW``, which takes no
+``size_gb``. The ``_default`` tag is reserved for ``DRAM``.
+
+Use ``DRAM-RUST`` to select the optional native manager for a fixed private
+pool. Build with ``LMCACHE_BUILD_RUST_CORE=1``. For example, pass
+``--l1-manager '{"type":"DRAM-RUST","tag":"host","size_gb":1}'``.
+Both DRAM types count toward the same DRAM capacity and use the same
+memory tags for L2 placement. The Rust pool does not support lazy allocation,
+shared memory, hugepages or mlock.
 
 For example, use a dedicated Device-DAX device and a GDS-capable directory:
 
