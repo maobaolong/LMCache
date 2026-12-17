@@ -107,6 +107,20 @@ class InlineContext(MPCacheServerContext):
             raise InvalidRequestError("RETRIEVE does not match the native layout")
         start = key.start // size
         hashes = session.inline_hashes(key)
+        # Reuse the original batch and its resident-slot hints. When tags,
+        # ranks or a narrower range may differ, check the complete identities.
+        original = capture.lookup_key
+        if (
+            key.request_configs is None
+            and original.request_configs is None
+            and key.model_name == original.model_name
+            and key.cache_salt == original.cache_salt
+            and key.world_size == original.world_size
+            and start == capture.start_chunk
+            and key.end // size - start == len(capture.batch)
+            and hashes == capture.packed
+        ):
+            return capture
         batch = ipc_key_to_native_batch(
             key, hashes, start, key.end // size, 0, _lookup_kv_ranks(key, 1, 1)
         )

@@ -340,3 +340,46 @@ def test_inline_native_read_pages(
         assert not transfer_module.prepare_retrieve(extended, 1).success
         assert owner.report_status()["read_locked_count"] == 0
         lookup.end_session("partial")
+
+
+def test_native_session_preserves_only_consumed_hashes() -> None:
+    """A lookup is speculative. Extending after a prompt edit must rehash its suffix."""
+    core = pytest.importorskip("lmcache.v1.distributed._rust_core")
+    # First Party
+    from lmcache.v1.common.token_hasher import TokenHasher
+
+    hasher = TokenHasher(2, "blake3")
+    a = IPCCacheServerKey.from_token_ids("m", 1, 0, [1, 2, 3, 4, 5, 6], end=6)
+    b = IPCCacheServerKey.from_token_ids("m", 1, 0, [1, 2, 7, 8, 9, 10], end=6)
+    expected = b"".join(hasher.compute_packed_chunk_hashes(a.token_bytes))
+    state = core.NativeSession(2, hasher.none_hash)
+    assert state.lookup(a.token_bytes, 6) == expected
+    assert state.committed == b""
+    assert state.resolve(a.token_bytes, 2) == expected[:32]
+    assert state.resolve(b.token_bytes, 6) == b"".join(
+        hasher.compute_packed_chunk_hashes(b.token_bytes)
+    )
+    assert state.resolve(a.token_bytes, 4) == state.committed[:64]
+    assert len(state.committed) == 96
+    with pytest.raises(ValueError):
+        state.resolve(a.token_bytes, 8)
+    with pytest.raises(ValueError):
+        state.lookup(a.token_bytes, 3)
+
+
+def test_native_session_ignores_late_tp_prefix() -> None:
+    pytest.importorskip("lmcache.v1.distributed._rust_core")
+    # First Party
+    from lmcache.v1.common.token_hasher import TokenHasher
+    from lmcache.v1.multiprocess.rust_backend.session import Session
+
+    hasher = TokenHasher(2, "blake3")
+    session = Session("tp", hasher)
+    prompt = IPCCacheServerKey.from_token_ids("m", 1, 0, [1, 2, 3, 4], end=4)
+    late = IPCCacheServerKey.from_token_ids("m", 1, 0, [1, 2], end=2)
+    expected = session.lookup_tokens(prompt, hasher)
+    assert session.inline_hashes(late) == expected[:32]
+    assert session.tokens == prompt.token_bytes
+    assert session.lookup_tokens(late, hasher) == expected[:32]
+    assert session.tokens == prompt.token_bytes
+    assert session.inline_hashes(prompt) == expected

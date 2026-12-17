@@ -438,7 +438,10 @@ class LookupModule(DiscoverableModule, EngineModule):
                     key.chunk_hashes
                     or (
                         isinstance(self._ctx, InlineContext)
+                        and type(token_hasher) is TokenHasher
                         and token_hasher.hash_algorithm_name == "blake3"
+                        and isinstance(token_hasher.none_hash, bytes)
+                        and len(token_hasher.none_hash) == CHUNK_HASH_BYTES
                         and 0 <= key.start <= key.end <= key.num_tokens
                     )
                 )
@@ -455,7 +458,7 @@ class LookupModule(DiscoverableModule, EngineModule):
         )
         chunk_hashes = (
             _key_chunk_hashes(token_hasher, key, end=key.end)
-            if native_owner is None or not key.chunk_hashes
+            if native_owner is None
             else []
         )
         num_chunks = (
@@ -508,9 +511,13 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
 
         session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
-        if native_owner is not None and key.chunk_hashes:
+        packed = key.chunk_hashes
+        if native_owner is not None:
             assert isinstance(session, PackedSession)
-            session.ingest_packed_hashes(key)
+            if packed:
+                session.ingest_packed_hashes(key)
+            else:
+                packed = session.lookup_tokens(key, token_hasher)
         else:
             session.update_from_key(key)
             # Only BLAKE3 stores its rolling prefix in the same byte form as
@@ -571,7 +578,6 @@ class LookupModule(DiscoverableModule, EngineModule):
             return
 
         if native_owner is not None:
-            packed = key.chunk_hashes or b"".join(chunk_hashes)
             batch = ipc_key_to_native_batch(
                 key, packed, 0, num_chunks, 0, _lookup_kv_ranks(key, 1, 1)
             )
@@ -1094,6 +1100,15 @@ class LookupModule(DiscoverableModule, EngineModule):
                 packed = b"".join(session.get_hashes(0))
             if packed:
                 key = session.lookup_ipc_key
+                if (
+                    key is native.lookup_key
+                    and key.request_configs is None
+                    and native.start_chunk == 0
+                    and packed == native.packed
+                    and len(native.batch) * CHUNK_HASH_BYTES == len(packed)
+                ):
+                    native.owner.touch_native_batch(native.batch)
+                    return
                 batch = ipc_key_to_native_batch(
                     key,
                     packed,

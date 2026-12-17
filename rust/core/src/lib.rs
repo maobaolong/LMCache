@@ -10,6 +10,7 @@ mod object_key_identity;
 mod read_lease;
 mod read_result;
 mod result_rows;
+mod session;
 mod storage_planner;
 
 use controller_loop::ControllerPoller;
@@ -24,6 +25,7 @@ use storage_planner::StoragePlanner;
 fn _rust_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ObjectKeyIdentity>()?;
     module.add_class::<ObjectKeyBatch>()?;
+    module.add_class::<session::NativeSession>()?;
     module.add_class::<MemoryHandle>()?;
     module.add_class::<dram_l1::DramLease>()?;
     module.add_class::<dram_l1::WriterBatch>()?;
