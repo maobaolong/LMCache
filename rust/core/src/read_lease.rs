@@ -100,6 +100,19 @@ impl ReadLease {
             .ok_or_else(|| pyo3::exceptions::PyOverflowError::new_err("invalid pool address"))
     }
 
+    /// Only fresh, externally backed reads can bypass the mutable tensor view.
+    fn _inline_buffer(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        if self.view.get().is_some() || !self.handle.is_external_reader() {
+            return Ok(None);
+        }
+        let buffer = self.pool.call_method1(
+            py,
+            pyo3::intern!(py, "_inline_buffer"),
+            (self.handle.clone(),),
+        )?;
+        Ok(self.view.get().is_none().then_some(buffer))
+    }
+
     #[getter]
     fn tensor(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         // Only a pristine external read can construct a fresh view from

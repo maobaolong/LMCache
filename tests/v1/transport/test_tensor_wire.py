@@ -236,3 +236,16 @@ def test_flat_and_grouped_envelopes_do_not_decode_as_each_other() -> None:
 def test_grouped_tensor_envelope_rejects_too_many_groups() -> None:
     with pytest.raises(ValueError, match="group count exceeds 64"):
         encode_grouped_tensors([([], []) for _ in range(65)])
+
+
+def test_inline_buffer_matches_tensor_wire_format() -> None:
+    tensor = torch.arange(32, dtype=torch.float32).view(4, 8)
+    raw = memoryview(tensor.numpy()).cast("B")
+    buffer = (tensor.shape, tensor.dtype, raw)
+    assert encode_tensors([buffer]) == encode_tensors([tensor])
+    assert encode_grouped_tensors([([3], [buffer])]) == encode_grouped_tensors(
+        [([3], [tensor])]
+    )
+    for invalid in [raw[:-1], raw[::2], raw.cast("I")]:
+        with pytest.raises(ValueError, match="Invalid inline tensor buffer"):
+            encode_tensors([(tensor.shape, tensor.dtype, invalid)])

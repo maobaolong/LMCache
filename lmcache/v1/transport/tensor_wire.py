@@ -2,6 +2,7 @@
 """Safe wire format for inline engine-driven tensor transfers."""
 
 # Standard
+from collections.abc import Sequence
 from typing import Annotated, Literal, TypeAlias
 import math
 import warnings
@@ -73,7 +74,12 @@ class GroupedTensorEnvelope(msgspec.Struct, forbid_unknown_fields=True):
 _MAX_GROUP_COUNT = 64
 
 
-def encode_tensors(tensors: list[torch.Tensor]) -> bytes:
+# The server may hold a dense CPU lease already backed by a byte buffer.
+# Its owner must remain reachable until MessagePack finishes copying the data.
+InlineTensor: TypeAlias = torch.Tensor | tuple[torch.Size, torch.dtype, memoryview]
+
+
+def encode_tensors(tensors: Sequence[InlineTensor]) -> bytes:
     """Encode CPU tensors without invoking Python object serialization.
 
     Args:
@@ -93,20 +99,33 @@ def encode_tensors(tensors: list[torch.Tensor]) -> bytes:
 
 
 def _encode_frames(
-    tensors: list[torch.Tensor], total_bytes: int
+    tensors: Sequence[InlineTensor], total_bytes: int
 ) -> tuple[list[TensorFrame], int]:
     """Encode ``tensors`` as frames, adding their bytes to ``total_bytes``."""
     frames: list[TensorFrame] = []
     for tensor in tensors:
-        if tensor.device.type != "cpu":
-            raise ValueError("Inline tensor transfer only supports CPU tensors")
-        dtype = str(tensor.dtype).removeprefix("torch.")
+        if isinstance(tensor, tuple):
+            dimensions, element_type, raw = tensor
+            if (
+                raw.ndim != 1
+                or raw.itemsize != 1
+                or not raw.c_contiguous
+                or any(d < 0 for d in dimensions)
+                or len(raw) != dimensions.numel() * element_type.itemsize
+            ):
+                raise ValueError("Invalid inline tensor buffer")
+        else:
+            if tensor.device.type != "cpu":
+                raise ValueError("Inline tensor transfer only supports CPU tensors")
+            dimensions, element_type = tensor.shape, tensor.dtype
+        dtype = str(element_type).removeprefix("torch.")
         if dtype not in DTYPES:
-            raise ValueError(f"Unsupported inline tensor dtype: {tensor.dtype}")
-        shape = tuple(tensor.shape)
+            raise ValueError(f"Unsupported inline tensor dtype: {element_type}")
+        shape = tuple(dimensions)
         if len(shape) > 16:
             raise ValueError("Inline tensor rank exceeds 16")
-        raw = tensor.detach().contiguous().view(torch.uint8).flatten().numpy().data
+        if not isinstance(tensor, tuple):
+            raw = tensor.detach().contiguous().view(torch.uint8).flatten().numpy().data
         if len(raw) > _MAX_TENSOR_BYTES:
             raise ValueError("Inline tensor exceeds 2 GiB")
         total_bytes += len(raw)
@@ -208,7 +227,7 @@ def _decode_frames(
 
 
 def encode_grouped_tensors(
-    groups: list[tuple[list[int], list[torch.Tensor]]],
+    groups: Sequence[tuple[list[int], Sequence[InlineTensor]]],
 ) -> bytes:
     """Encode group-major CPU tensors without Python object serialization.
 

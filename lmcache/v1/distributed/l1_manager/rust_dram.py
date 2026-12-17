@@ -154,6 +154,25 @@ class _PinnedPool:
         exporter.lease = handle  # type: ignore[attr-defined]
         return exporter
 
+    def _inline_buffer(
+        self, handle: "DramLease"
+    ) -> tuple[torch.Size, torch.dtype, memoryview] | None:
+        """Expose only the dense payload. The exporter retains the lease and pool."""
+        layout = handle.layout
+        if len(layout.shapes) != 1 or len(layout.dtypes) != 1:
+            return None
+        shape, dtype = layout.shapes[0], layout.dtypes[0]
+        size = handle.used_size
+        if (
+            type(shape) is not torch.Size
+            or type(dtype) is not torch.dtype
+            or not size
+            or size > handle.extent
+            or size != shape.numel() * dtype.itemsize
+        ):
+            return None
+        return shape, dtype, memoryview(self.exporter(handle)).cast("B")[:size]
+
     def _read_tensor(self, handle: "DramLease") -> torch.Tensor | None:
         # A pristine read has no mutable view state. Give the returned
         # storage its own lease instead of retaining Python metadata and
@@ -394,9 +413,10 @@ class _ReadTurns:
                 try:
                     while self.owner is not None or self._waiting[0] is not turn:
                         turn.wait()
-                    # Spend at most 0.5 ms on bypasses. Shorten the window
-                    # for a deep queue to limit cumulative head-of-line delay.
-                    budget = min(500_000, 4_000_000 // len(self._waiting))
+                    # A reader that misses the window waits another queue
+                    # rotation. Allow short follow-up calls to finish while
+                    # bounding bypasses to 0.5 ms per turn.
+                    budget = min(500_000, 4_400_000 // len(self._waiting))
                     self._until = time.monotonic_ns() + budget
                     self.owner = get_ident()
                     self._spare = turn

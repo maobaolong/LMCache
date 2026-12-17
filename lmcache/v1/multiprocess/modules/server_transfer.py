@@ -26,6 +26,7 @@ from lmcache.v1.common.transfer_context import (
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.storage_manager import l1_owners_of
 from lmcache.v1.transport.tensor_wire import (
+    InlineTensor,
     decode_grouped_tensors,
     decode_tensors,
     encode_grouped_tensors,
@@ -35,6 +36,7 @@ from lmcache.v1.transport.tensor_wire import (
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.distributed.storage_manager import StorageManager
+    from lmcache.v1.memory_management import MemoryObj
 
 TransferKey = tuple[int, IPCCacheServerKey, tuple[tuple[str, str], ...]]
 
@@ -200,6 +202,17 @@ class TransferStrategy(abc.ABC):
         Returns:
             ``True`` when retrieve finalization succeeds.
         """
+
+
+def _inline_tensor(obj: "MemoryObj") -> InlineTensor | None:
+    """Skip torch view construction only for leases exposing a dense CPU buffer."""
+    export = getattr(type(obj), "_inline_buffer", None)
+    if export is not None:
+        buffer = export(obj)
+        if buffer is not None:
+            return buffer
+    tensor = obj.tensor
+    return None if tensor is None else tensor.cpu()
 
 
 class InlineTransferStrategy(TransferStrategy):
@@ -451,13 +464,13 @@ class InlineTransferStrategy(TransferStrategy):
         self,
         group_keys: list[list[ObjectKey]],
         owners: "dict[ObjectKey, int] | None",
-    ) -> Iterator[list[list[torch.Tensor]] | None]:
+    ) -> Iterator[list[list[InlineTensor]] | None]:
         """Yield every group's prefetched chunks, or None if any is missing.
 
         The chunks alias L1 memory and are valid only inside the ``with``
         block, which releases the read locks of all ``group_keys`` on exit.
         """
-        group_chunks: list[list[torch.Tensor]] = []
+        group_chunks: list[list[InlineTensor]] = []
         release_keys: list[ObjectKey] = []
         gid = -1
         try:
@@ -473,9 +486,9 @@ class InlineTransferStrategy(TransferStrategy):
                 release_keys.extend(g_keys)
                 # A leased tensor may create a fresh view on each access.
                 chunks = [
-                    tensor.cpu()
+                    tensor
                     for obj in memory_objs
-                    if (tensor := obj.tensor) is not None
+                    if (tensor := _inline_tensor(obj)) is not None
                 ]
                 if len(chunks) != len(g_keys):
                     break
