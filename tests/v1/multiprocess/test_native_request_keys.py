@@ -29,9 +29,10 @@ from lmcache.v1.multiprocess.server import _build_modules
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 
 
+@pytest.mark.parametrize("tokens", [False, True])
 @pytest.mark.parametrize("status_rpc", ["query", "wait"])
 def test_native_request_store_lookup_retrieve_and_release(
-    monkeypatch: pytest.MonkeyPatch, free_tcp_port: int, status_rpc: str
+    monkeypatch: pytest.MonkeyPatch, free_tcp_port: int, status_rpc: str, tokens: bool
 ) -> None:
     pytest.importorskip("lmcache.v1.distributed._rust_core")
     config = parse_args(
@@ -111,16 +112,20 @@ def test_native_request_store_lookup_retrieve_and_release(
         def reject_object_key(*args: object, **kwargs: object) -> None:
             pytest.fail("Packed MP fast path constructed a Python ObjectKey")
 
-        monkeypatch.setattr(ObjectKey, "__init__", reject_object_key)
+        prompt = IPCCacheServerKey.from_token_ids(
+            "model", 1, 0, [1, 2, 3, 4], end=4, request_id="store", cache_salt="tenant"
+        )
+        if not tokens:
+            monkeypatch.setattr(ObjectKey, "__init__", reject_object_key)
         packed = IPCCacheServerKey.from_chunk_hashes(
             "model",
             1,
             0,
-            [b"a" * 32, b"b" * 32],
+            token_hasher.compute_packed_chunk_hashes(prompt.token_bytes),
             end=4,
             request_id="store",
             cache_salt="tenant",
-            request_configs={"lmcache.tag.variant": "hot"},
+            request_configs=None if tokens else {"lmcache.tag.variant": "hot"},
         )
         owner = ctx.storage_manager.native_request_write_l1()
         assert owner is not None
@@ -135,13 +140,22 @@ def test_native_request_store_lookup_retrieve_and_release(
         module._finish_native_request(queued.pop())
         assert owner.report_status()["write_locked_count"] == 0
         device.transfer_object_group.side_effect = None
-        first = replace(packed, worker_id=None, request_id="first")
+        first = replace(
+            prompt if tokens else packed, worker_id=None, request_id="first"
+        )
         second = replace(first, request_id="second")
         for req in (first, second):
             client.lookup(req, 1, engine).result(timeout=5)
             assert read_status(req.request_id) == 4
             assert read_status(req.request_id) == 0
 
+        session = ctx.session_manager.get("second")
+        assert session is not None
+        capture = session.get_native_read()
+        assert capture is not None
+        if tokens:
+            assert capture.token_hashes == packed.chunk_hashes
+            assert session.num_chunks_processed == 0
         for _ in range(2):
             client.free_lookup_locks(first, 1, ()).result(timeout=5)
             assert owner.report_status()["read_locked_count"] == 2
@@ -164,6 +178,12 @@ def test_native_request_store_lookup_retrieve_and_release(
         module._finish_native_request(ticket)
         module._finish_native_request(ticket)
         assert owner.report_status()["read_locked_count"] == 0
+        if tokens:
+            assert session.tokens == prompt.token_bytes
+            assert session.client_hashed_tokens == 0
+            assert session.num_chunks_processed == 2
+            assert session.chunk_hashes == []  # Still packed after RETRIEVE.
+            assert b"".join(session.get_hashes(0)) == packed.chunk_hashes
         client.end_session(second.request_id).result(timeout=5)
 
         # A retry covers one chunk on the engine. Releasing the retired range

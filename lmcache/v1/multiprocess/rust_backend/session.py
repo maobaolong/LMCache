@@ -143,6 +143,37 @@ class Session(_BaseSession):
             )
             return self._packed_hashes
 
+    def consume_token_lookup(
+        self,
+        key: IPCCacheServerKey,
+        capture: NativeReadCapture,
+        layout: "LayoutDescEntry",
+        hasher: TokenHasher,
+    ) -> bool:
+        """Adopt the lookup's hashes only when consuming the same fresh prompt."""
+        if (
+            not capture.token_hashes
+            or key.worker_id != 0
+            or key.request_configs
+            or key.no_worker_id_version() != capture.lookup_key
+            or hasher is not self.hasher
+        ):
+            return False
+        with self._lock:
+            if (
+                self._native_read is not capture
+                or self.lookup_layout is not layout
+                or self.num_chunks_processed
+            ):
+                return False
+            # Preserve token ownership for events and continued rolling hashes.
+            # In particular, do not advance client_hashed_tokens.
+            self.tokens = key.token_bytes
+            self._packed_hashes = capture.token_hashes
+            self.num_chunks_processed = len(capture.batch)
+            self.last_prefix_hash = self._packed_hashes[-CHUNK_HASH_BYTES:]
+            return True
+
     def get_packed_hashes(self) -> bytes:
         """Snapshot the cached packed prefix, if it covers the prompt."""
         with self._lock:
