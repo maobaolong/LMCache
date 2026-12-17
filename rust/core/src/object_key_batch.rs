@@ -152,8 +152,12 @@ impl ObjectKeyBatch {
 
     // A thread handoff costs more than scanning a short request. Only scan
     // immutable Rust data here, including bytes pinned by the packed owner.
+    pub(super) fn is_short(&self) -> bool {
+        self.len() < 128
+    }
+
     fn scan<T: Send>(&self, py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
-        if self.len() < 128 {
+        if self.is_short() {
             f()
         } else {
             py.detach(f)

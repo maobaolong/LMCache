@@ -2291,7 +2291,7 @@ impl RustDramL1 {
         batch: &ObjectKeyBatch,
         op: impl FnOnce(&mut Index) -> R + Send,
     ) -> R {
-        if batch.slots.get().is_some() {
+        if batch.is_short() && batch.slots.get().is_some() {
             if let Ok(mut state) = self.state.try_write() {
                 return op(&mut state);
             }
