@@ -150,6 +150,44 @@ impl ObjectKeyBatch {
             .map_or(position, |indices| indices[position])
     }
 
+    // A thread handoff costs more than scanning a short request. Only scan
+    // immutable Rust data here, including bytes pinned by the packed owner.
+    fn scan<T: Send>(&self, py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
+        if self.len() < 128 {
+            f()
+        } else {
+            py.detach(f)
+        }
+    }
+
+    fn contains_duplicates(&self) -> PyResult<bool> {
+        fn repeated<T: Eq + std::hash::Hash>(items: impl Iterator<Item = T>) -> PyResult<bool> {
+            // Reserve a bounded first page. A grid can describe far more
+            // identities than its backing bytes, and may repeat immediately.
+            let mut seen = HashSet::with_hasher(foldhash::fast::RandomState::default());
+            seen.try_reserve(items.size_hint().0.min(4096))
+                .map_err(|_| PyMemoryError::new_err("cannot allocate duplicate check"))?;
+            for item in items {
+                seen.try_reserve(1)
+                    .map_err(|_| PyMemoryError::new_err("cannot allocate duplicate check"))?;
+                if !seen.insert(item) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        match (self.data.as_ref(), &self.selection) {
+            _ if self.len() < 2 => Ok(false),
+            // A complete grid repeats a key exactly when either axis repeats.
+            (Grid(hashes, ranks, _), None) if self.len() == hashes.len() * ranks.len() => {
+                let chunks = (0..hashes.len()).map(|i| hashes.get(i));
+                Ok(repeated(ranks.iter())? || repeated(chunks)?)
+            }
+            _ => repeated(self.keys()),
+        }
+    }
+
     fn slice(&self, start: isize, step: isize, len: isize) -> PyResult<Self> {
         if len == 0 {
             return Self::build(Keys(vec![]));
@@ -257,37 +295,13 @@ impl ObjectKeyBatch {
     }
 
     /// Compare the ordered identities of the two current views.
-    fn matches(&self, other: &Self) -> bool {
-        self.len() == other.len() && self.keys().eq(other.keys())
+    fn matches(&self, py: Python<'_>, other: &Self) -> bool {
+        self.len() == other.len() && self.scan(py, || self.keys().eq(other.keys()))
     }
 
     /// Check for repeated identities in the current view.
-    fn has_duplicates(&self) -> PyResult<bool> {
-        fn repeated<T: Eq + std::hash::Hash>(items: impl Iterator<Item = T>) -> PyResult<bool> {
-            // Reserve a bounded first page. A grid can describe far more
-            // identities than its backing bytes, and may repeat immediately.
-            let mut seen = HashSet::with_hasher(foldhash::fast::RandomState::default());
-            seen.try_reserve(items.size_hint().0.min(4096))
-                .map_err(|_| PyMemoryError::new_err("cannot allocate duplicate check"))?;
-            for item in items {
-                seen.try_reserve(1)
-                    .map_err(|_| PyMemoryError::new_err("cannot allocate duplicate check"))?;
-                if !seen.insert(item) {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-
-        match (self.data.as_ref(), &self.selection) {
-            _ if self.len() < 2 => Ok(false),
-            // A complete grid repeats a key exactly when either axis repeats.
-            (Grid(hashes, ranks, _), None) if self.len() == hashes.len() * ranks.len() => {
-                let chunks = (0..hashes.len()).map(|i| hashes.get(i));
-                Ok(repeated(ranks.iter())? || repeated(chunks)?)
-            }
-            _ => repeated(self.keys()),
-        }
+    fn has_duplicates(&self, py: Python<'_>) -> PyResult<bool> {
+        self.scan(py, || self.contains_duplicates())
     }
 
     /// Snapshot the hashes, ranks and one group's common identity fields.
