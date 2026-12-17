@@ -71,7 +71,8 @@ impl Hashes {
 
 /// A view over a chunk/rank grid or an ordered list of individual identities.
 // Keep the default slots so CPython leaves negative indexing to __getitem__.
-#[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
+#[pyclass(from_py_object, frozen, module = "lmcache.v1.distributed._rust_core")]
+#[derive(Clone)]
 pub(super) struct ObjectKeyBatch {
     // Hints are positional. Slices and gathered batches start with no hints.
     // Only repeated public reservations need the weak order check. A single

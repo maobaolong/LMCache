@@ -2,6 +2,7 @@
 """Opt-in Rust internal api."""
 
 # Standard
+from abc import abstractmethod
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 # First Party
@@ -41,4 +42,16 @@ class L1PolicyBoundary(Protocol):
 
     def evict_lru(self, ratio: float) -> None:
         """Run the built-in native LRU policy for the given key fraction."""
+        ...
+
+
+@runtime_checkable
+class L1PrefetchProbe(Protocol):
+    """Optional batch operation for callers that only need prefetch hits."""
+
+    @abstractmethod
+    def reserve_prefetch_hits(
+        self, keys: list[ObjectKey], read_locks: int
+    ) -> list[int]:
+        """Acquire and track read locks, returning hit positions in input order."""
         ...

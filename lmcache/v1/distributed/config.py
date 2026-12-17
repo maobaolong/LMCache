@@ -904,6 +904,9 @@ UNFULL_CHUNK_L1_EVICTION_RATIO = 0.05
 """Fraction of the unfull-chunk L1's keys one eviction pass deletes."""
 
 
+ControllerImplementation = Literal["python", "rust-state", "rust"]
+
+
 @dataclass
 class StorageManagerConfig:
     """
@@ -949,7 +952,11 @@ class StorageManagerConfig:
     keys there. 0 creates none, and the server then stores no unfull
     chunks."""
 
+    controller_implementation: ControllerImplementation = "python"
+
     def __post_init__(self) -> None:
+        if self.controller_implementation not in ("python", "rust-state", "rust"):
+            raise ValueError("Unknown storage controller implementation")
         if self.unfull_chunk_l1_size_in_bytes < 0:
             raise ValueError(
                 "unfull_chunk_l1_size_in_bytes must be >= 0, got "
@@ -1122,6 +1129,12 @@ def add_storage_manager_args(
     """
     # First Party
     from lmcache.v1.gpu_connector._gds_backends import available_backends
+
+    parser.add_argument(
+        "--storage-controllers",
+        choices=("python", "rust-state", "rust"),
+        default="python",
+    )
 
     parser.add_argument(
         "--l1-manager",
@@ -1494,6 +1507,7 @@ def parse_args_to_config(
             prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
             unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
+            controller_implementation=getattr(args, "storage_controllers", "python"),
         )
     if args.l1_size_gb is None or defaults is None:
         raise ValueError(
@@ -1586,6 +1600,7 @@ def parse_args_to_config(
         prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
         unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
+        controller_implementation=getattr(args, "storage_controllers", "python"),
     )
     return config
 

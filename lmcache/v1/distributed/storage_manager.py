@@ -5,8 +5,9 @@ Distributed multi-tier storage manager for MP mode
 
 # Standard
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
+from functools import partial
 from typing import Iterator, Optional, cast
 import threading
 import time
@@ -52,6 +53,7 @@ from lmcache.v1.distributed.l2_adapters.reconfiguration import (
 )
 from lmcache.v1.distributed.l2_adapters.serde_wrapper import SerdeL2AdapterWrapper
 from lmcache.v1.distributed.quota_manager import QuotaManager
+from lmcache.v1.distributed.rust_backend.internal_api import L1PolicyBoundary
 from lmcache.v1.distributed.serde import create_serde_processor
 from lmcache.v1.distributed.storage_controllers import (
     L1EvictionController,
@@ -230,6 +232,26 @@ class StorageManager:
             self._l2_eviction_controller.start()
             cleanup.callback(self._l2_eviction_controller.stop)
 
+            make_store: Callable[..., StoreController] = StoreController
+            make_prefetch: Callable[..., PrefetchController] = PrefetchController
+            if config.controller_implementation != "python" or any(
+                isinstance(manager, L1PolicyBoundary) for manager in self._l1_managers
+            ):
+                # First Party
+                from lmcache.v1.distributed.rust_backend.prefetch_controller import (
+                    PrefetchController as NativePrefetch,
+                )
+                from lmcache.v1.distributed.rust_backend.store_controller import (
+                    StoreController as NativeStore,
+                )
+
+                make_store = partial(
+                    NativeStore, implementation=config.controller_implementation
+                )
+                make_prefetch = partial(
+                    NativePrefetch, implementation=config.controller_implementation
+                )
+
             # Storage controllers:
             # Controllers receive the initial set as ordered lists; they key
             # their own copies by ``descriptor.index`` (== adapter_id) and learn
@@ -242,7 +264,7 @@ class StorageManager:
                     if resolve_l1_affinity(d.config, self._l1_by_tag)
                     == manager.config.tag
                 ]
-                controller = StoreController(
+                controller = make_store(
                     manager,
                     [self._l2_adapters[d.index] for d in descriptors],
                     descriptors,
@@ -253,7 +275,7 @@ class StorageManager:
                 controller.start()
                 cleanup.callback(controller.stop)
 
-            self._prefetch_controller = PrefetchController(
+            self._prefetch_controller = make_prefetch(
                 l1_managers=list(self._l1_managers),
                 l1_manager_descriptors=[
                     L1ManagerDescriptor(index=m.l1_manager_id, config=m.config)
