@@ -9,6 +9,8 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct MemoryHandle {
     allocation: Arc<[u8]>,
+    // Readers share the payload but release only their own reservation.
+    pub(super) grant: Option<crate::dram_l1::DramLease>,
     #[pyo3(get)]
     offset: usize,
     #[pyo3(get)]
@@ -21,6 +23,7 @@ impl MemoryHandle {
         offset.checked_add(allocation.len())?;
         (used_size <= allocation.len()).then_some(Self {
             allocation,
+            grant: None,
             offset,
             used_size,
         })

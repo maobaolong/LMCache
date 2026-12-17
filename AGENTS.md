@@ -155,6 +155,15 @@ it. Report both the failing run (step 5) and the passing run (step 6) in chat.
 
 ### Testing Practices
 
+- Give each Rust Core worktree a separate Cargo target directory. Sharing
+  `CARGO_TARGET_DIR` across revisions with different `build.rs` files can
+  reuse stale PyO3 configuration and trigger unexpected `Py_GIL_DISABLED`
+  or `PyPy` cfg errors. Rebuild in a fresh target directory to verify.
+- On macOS, if Rust Core unit tests fail to link CPython symbols, link the test
+  executable against the active Python installation. For Homebrew Python 3.12,
+  use `libdir=$(python3.12 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')`
+  and `RUSTFLAGS="-L native=$libdir -l python3.12" cargo test --locked --manifest-path rust/core/Cargo.toml`.
+  Keep these flags scoped to tests so the extension build uses PyO3 defaults.
 - All new features and bug fixes should include corresponding tests.
 - Before writing a test, read the relevant design docs and call sites to
   understand the behavior being exercised. Inspect nearby tests for existing
