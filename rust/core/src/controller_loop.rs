@@ -2,6 +2,7 @@
 
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::MutexExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::RawFd;
@@ -43,7 +44,7 @@ impl ControllerPoller {
     }
 
     #[pyo3(signature = (fd, kind, adapter=0))]
-    fn register(&self, fd: RawFd, kind: &str, adapter: usize) -> PyResult<()> {
+    fn register(&self, py: Python<'_>, fd: RawFd, kind: &str, adapter: usize) -> PyResult<()> {
         let route = match kind {
             "control" => Notifier::Control,
             "submission" => Notifier::Submission,
@@ -51,13 +52,16 @@ impl ControllerPoller {
             "load" => Notifier::Load(adapter),
             _ => return Err(PyValueError::new_err("unknown controller notifier kind")),
         };
-        self.registrations.lock().unwrap().insert(fd, route);
+        self.registrations
+            .lock_py_attached(py)
+            .unwrap()
+            .insert(fd, route);
         Ok(())
     }
 
-    fn unregister(&self, fd: RawFd) -> PyResult<()> {
+    fn unregister(&self, py: Python<'_>, fd: RawFd) -> PyResult<()> {
         self.registrations
-            .lock()
+            .lock_py_attached(py)
             .unwrap()
             .remove(&fd)
             .map(|_| ())

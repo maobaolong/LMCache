@@ -1944,10 +1944,17 @@ impl RustDramL1 {
         });
     }
 
-    fn is_evictable(&self, batch: &ObjectKeyBatch) -> bool {
-        let state = self.state.read().unwrap();
-        let now = Instant::now();
-        batch.keys().any(|key| state.is_evictable(key, now))
+    fn is_evictable(&self, py: Python<'_>, batch: &ObjectKeyBatch) -> bool {
+        let check = |state: &Index| {
+            let now = Instant::now();
+            batch.keys().any(|key| state.is_evictable(key, now))
+        };
+        if batch.is_short() {
+            if let Ok(state) = self.state.try_read() {
+                return check(&state);
+            }
+        }
+        py.detach(|| check(&self.state.read().unwrap()))
     }
 
     /// Advance recency on explicit L1 touches.
@@ -2196,9 +2203,16 @@ impl RustDramL1 {
     }
 
     /// Report aligned bytes in use, including blocks retained by handles.
-    fn memory_usage(&self) -> (usize, usize) {
-        let arena = self.arena.lock().unwrap();
-        (arena.used, arena.capacity)
+    fn memory_usage(&self, py: Python<'_>) -> (usize, usize) {
+        // Drop the arena guard before reattaching. Python can release the
+        // last lease and enter the allocator from a destructor.
+        if let Ok(arena) = self.arena.try_lock() {
+            return (arena.used, arena.capacity);
+        }
+        py.detach(|| {
+            let arena = self.arena.lock().unwrap();
+            (arena.used, arena.capacity)
+        })
     }
 
     /// A contended check is inconclusive. Let complete_write detach and
@@ -2209,8 +2223,11 @@ impl RustDramL1 {
             .is_ok_and(|state| state.staging.is_empty())
     }
 
-    fn staging_bytes(&self) -> usize {
-        self.state.write().unwrap().staging_bytes
+    fn staging_bytes(&self, py: Python<'_>) -> usize {
+        if let Ok(state) = self.state.try_read() {
+            return state.staging_bytes;
+        }
+        py.detach(|| self.state.read().unwrap().staging_bytes)
     }
 
     fn reset(&self, py: Python<'_>) {
@@ -2279,7 +2296,7 @@ impl RustDramL1 {
         batch: &ObjectKeyBatch,
         op: impl FnOnce(&mut Index) -> R + Send,
     ) -> R {
-        if batch.slots.get().is_some() {
+        if batch.is_short() && batch.slots.get().is_some() {
             if let Ok(mut state) = self.state.try_write() {
                 return op(&mut state);
             }
