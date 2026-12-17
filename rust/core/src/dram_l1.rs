@@ -1945,11 +1945,16 @@ impl RustDramL1 {
     }
 
     fn is_evictable(&self, py: Python<'_>, batch: &ObjectKeyBatch) -> bool {
-        py.detach(|| {
-            let state = self.state.read().unwrap();
+        let check = |state: &Index| {
             let now = Instant::now();
             batch.keys().any(|key| state.is_evictable(key, now))
-        })
+        };
+        if batch.is_short() {
+            if let Ok(state) = self.state.try_read() {
+                return check(&state);
+            }
+        }
+        py.detach(|| check(&self.state.read().unwrap()))
     }
 
     /// Advance recency on explicit L1 touches.

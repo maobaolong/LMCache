@@ -150,10 +150,10 @@ impl ObjectKeyBatch {
             .map_or(position, |indices| indices[position])
     }
 
-    // A thread handoff costs more than scanning a short request. Only scan
-    // immutable Rust data here, including bytes pinned by the packed owner.
+    // Reacquiring the GIL can dominate even a 128-key scan with competing
+    // callers. Keep short, uncontended operations on the attached path.
     pub(super) fn is_short(&self) -> bool {
-        self.len() < 128
+        self.len() < 512
     }
 
     fn scan<T: Send>(&self, py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
