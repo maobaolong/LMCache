@@ -32,8 +32,8 @@ class SMLoggingSubscriber(EventSubscriber):
     def _on_read_prefetched_finished(self, event: Event) -> None:
         logger.debug(
             "SM read prefetched finished: %d succeeded, %d failed",
-            len(event.metadata["succeeded_keys"]),
-            len(event.metadata["failed_keys"]),
+            event.key_count("succeeded_keys"),
+            event.key_count("failed_keys"),
         )
 
     def _on_write_reserved(self, event: Event) -> None:

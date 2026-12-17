@@ -35,10 +35,10 @@ class L1LoggingSubscriber(EventSubscriber):
         }
 
     def _on_read_reserved(self, event: Event) -> None:
-        logger.debug("L1 read reserved: %d keys", len(event.metadata["keys"]))
+        logger.debug("L1 read reserved: %d keys", event.key_count("keys"))
 
     def _on_read_finished(self, event: Event) -> None:
-        logger.debug("L1 read finished: %d keys", len(event.metadata["keys"]))
+        logger.debug("L1 read finished: %d keys", event.key_count("keys"))
 
     def _on_write_reserved(self, event: Event) -> None:
         logger.debug("L1 write reserved: %d keys", len(event.metadata["keys"]))

@@ -17,6 +17,7 @@ from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import parse_args
+from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.multiprocess.config import DEFAULT_COORDINATOR_CONFIG, MPServerConfig
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
@@ -144,6 +145,30 @@ def test_native_request_store_lookup_retrieve_and_release(
             prompt if tokens else packed, worker_id=None, request_id="first"
         )
         second = replace(first, request_id="second")
+        events: list[Event] = []
+        if tokens:
+            publish = ctx.event_bus.publish
+
+            def observe(event: Event) -> None:
+                if event.event_type in (
+                    EventType.L1_READ_RESERVED,
+                    EventType.L1_READ_FINISHED,
+                    EventType.SM_READ_PREFETCHED_FINISHED,
+                ):
+                    events.append(event)
+                publish(event)
+
+            monkeypatch.setattr(ctx.event_bus, "publish", observe)
+            # A partial miss must fall back without an event or a prefix lock.
+            mixed = owner.batch_from_keys(
+                [
+                    ObjectKey(h, "model", 0, cache_salt="tenant")
+                    for h in [packed.chunk_hashes[:32], b"z" * 32]
+                ]
+            )
+            assert not owner._try_token_batch(mixed)
+            assert owner.report_status()["read_locked_count"] == 0
+            assert not events
         for req in (first, second):
             client.lookup(req, 1, engine).result(timeout=5)
             assert read_status(req.request_id) == 4
@@ -179,6 +204,23 @@ def test_native_request_store_lookup_retrieve_and_release(
         module._finish_native_request(ticket)
         assert owner.report_status()["read_locked_count"] == 0
         if tokens:
+            assert [e.event_type for e in events] == [
+                EventType.L1_READ_RESERVED,
+                EventType.L1_READ_RESERVED,
+                EventType.L1_READ_FINISHED,
+                EventType.SM_READ_PREFETCHED_FINISHED,
+                EventType.L1_READ_FINISHED,
+                EventType.SM_READ_PREFETCHED_FINISHED,
+            ]
+            for event in events:
+                field = "keys"
+                if event.event_type == EventType.SM_READ_PREFETCHED_FINISHED:
+                    field = "succeeded_keys"
+                    assert event.key_count("failed_keys") == 0
+                assert event.key_count(field) == 2
+                keys = event.metadata[field]
+                assert b"".join(k.chunk_hash for k in keys) == packed.chunk_hashes
+                assert all(k.cache_salt == "tenant" for k in keys)
             assert session.tokens == prompt.token_bytes
             assert session.client_hashed_tokens == 0
             assert session.num_chunks_processed == 2
