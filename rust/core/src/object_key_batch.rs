@@ -9,9 +9,9 @@ use pyo3::exceptions::{PyIndexError, PyMemoryError, PyOverflowError, PyValueErro
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::types::{PyBytes, PyIterator, PyMapping, PySlice, PyString};
+use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PyMapping, PySlice, PyString};
 use std::collections::HashSet;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 struct BatchIndex(isize);
 
@@ -73,6 +73,11 @@ impl Hashes {
 // Keep the default slots so CPython leaves negative indexing to __getitem__.
 #[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
 pub(super) struct ObjectKeyBatch {
+    // Hints are positional. Slices and gathered batches start with no hints.
+    // Only repeated public reservations need the weak order check. A single
+    // escaped view or batch must never hold any of the caller's keys alive.
+    pub(super) requests: Arc<OnceLock<Vec<crate::result_rows::Request>>>,
+    pub(super) slots: Arc<OnceLock<Vec<crate::dram_l1::ReadSlot>>>,
     data: Arc<BatchData>,
     selection: Option<Arc<Vec<usize>>>,
     start: isize,
@@ -98,6 +103,8 @@ impl ObjectKeyBatch {
             Arc::new(data)
         };
         Some(Self {
+            requests: Default::default(),
+            slots: Default::default(),
             data,
             selection: None,
             start: 0,
@@ -145,6 +152,8 @@ impl ObjectKeyBatch {
             return Self::build(Keys(vec![]));
         }
         Ok(Self {
+            requests: Default::default(),
+            slots: Default::default(),
             data: Arc::clone(&self.data),
             selection: self.selection.clone(),
             start: self.start + start * self.step,
@@ -157,6 +166,85 @@ impl ObjectKeyBatch {
 
 #[pymethods]
 impl ObjectKeyBatch {
+    #[pyo3(signature = (keys, value, key_type=None))]
+    fn _success_rows<'py>(
+        &self,
+        keys: &Bound<'py, PyList>,
+        value: &Bound<'py, PyAny>,
+        key_type: Option<&Bound<'py, pyo3::types::PyType>>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        if self.requests.get().is_none() {
+            return match key_type {
+                Some(ty) => crate::result_rows::Rows::success(keys, value, ty),
+                None => Ok(None),
+            };
+        }
+        let rows = crate::result_rows::Rows::new(keys.py(), self.requests.get(), keys.len())?;
+        for pos in 0..keys.len() {
+            if !rows.try_planned(keys, pos, value)? {
+                rows.dict.set_item(keys.get_item(pos)?, value)?;
+            }
+        }
+        Ok(Some(rows.dict))
+    }
+
+    // Compare snapshots by identity. Equal values can belong to distinct
+    // requests and identity comparison never invokes user-defined __eq__.
+    #[staticmethod]
+    #[pyo3(signature=(previous,current,exact=None))]
+    fn _same_identities(
+        previous: &Bound<'_, PyList>,
+        current: &Bound<'_, PyList>,
+        exact: Option<&Bound<'_, pyo3::types::PyType>>,
+    ) -> bool {
+        let len = previous.len();
+        if len != current.len() {
+            return false;
+        }
+        #[cfg(not(Py_GIL_DISABLED))]
+        {
+            // SAFETY: Both lists stay alive under the GIL. The indices are
+            // in bounds, and no Python callback can mutate either list here.
+            // Only compare the borrowed pointers, never retain them.
+            (0..len as isize).all(|i| unsafe {
+                let key = pyo3::ffi::PyList_GetItem(previous.as_ptr(), i);
+                key == pyo3::ffi::PyList_GetItem(current.as_ptr(), i)
+                    && exact.is_none_or(|ty| pyo3::ffi::Py_TYPE(key) == ty.as_type_ptr())
+            })
+        }
+        #[cfg(Py_GIL_DISABLED)]
+        {
+            previous
+                .iter()
+                .zip(current.iter())
+                .all(|(a, b)| a.is(&b) && exact.is_none_or(|ty| a.get_type().is(ty)))
+        }
+    }
+
+    /// Build uniform status rows while comparing the live request keys.
+    /// A mismatch discards the dictionary before any lock is released.
+    fn _matched_success<'py>(
+        &self,
+        keys: &Bound<'py, PyList>,
+        value: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(requests) = self.requests.get().filter(|plan| plan.len() == keys.len()) else {
+            return Ok(None);
+        };
+        crate::result_rows::Rows::matched(keys, requests, value)
+    }
+
+    fn _has_read_plan(&self) -> bool {
+        self.requests.get().is_some()
+    }
+
+    fn _matches_read_keys(&self, keys: &Bound<'_, PyList>) -> bool {
+        let Some(requests) = self.requests.get() else {
+            return false;
+        };
+        crate::result_rows::matches(requests, keys)
+    }
+
     /// Snapshot mixed Python and native identities, preserving order and duplicates.
     #[staticmethod]
     fn from_identities(identities: Vec<Bound<'_, PyAny>>) -> PyResult<Self> {
@@ -172,7 +260,11 @@ impl ObjectKeyBatch {
     /// Check for repeated identities in the current view.
     fn has_duplicates(&self) -> PyResult<bool> {
         fn repeated<T: Eq + std::hash::Hash>(items: impl Iterator<Item = T>) -> PyResult<bool> {
-            let mut seen = HashSet::new();
+            // Reserve a bounded first page. A grid can describe far more
+            // identities than its backing bytes, and may repeat immediately.
+            let mut seen = HashSet::with_hasher(foldhash::fast::RandomState::default());
+            seen.try_reserve(items.size_hint().0.min(4096))
+                .map_err(|_| PyMemoryError::new_err("cannot allocate duplicate check"))?;
             for item in items {
                 seen.try_reserve(1)
                     .map_err(|_| PyMemoryError::new_err("cannot allocate duplicate check"))?;
@@ -285,6 +377,8 @@ impl ObjectKeyBatch {
             selection.push(self.position(pos));
         }
         Ok(Self {
+            requests: Default::default(),
+            slots: Default::default(),
             data: Arc::clone(&self.data),
             len: selection.len() as isize,
             selection: Some(Arc::new(selection)),
