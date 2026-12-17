@@ -954,6 +954,7 @@ class StorageManagerConfig:
 
     controller_implementation: ControllerImplementation = "python"
     storage_implementation: Literal["python", "rust"] = "python"
+    native_request_keys: bool = False
 
     def __post_init__(self) -> None:
         if self.controller_implementation not in ("python", "rust-state", "rust"):
@@ -1141,6 +1142,7 @@ def add_storage_manager_args(
     parser.add_argument(
         "--storage-manager", choices=("python", "rust"), default="python"
     )
+    parser.add_argument("--native-request-keys", action="store_true")
 
     parser.add_argument(
         "--l1-manager",
@@ -1513,6 +1515,7 @@ def parse_args_to_config(
             prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
             unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
+            native_request_keys=getattr(args, "native_request_keys", False),
             storage_implementation=getattr(args, "storage_manager", "python"),
             controller_implementation=getattr(args, "storage_controllers", "python"),
         )
@@ -1607,6 +1610,7 @@ def parse_args_to_config(
         prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
         unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
+        native_request_keys=getattr(args, "native_request_keys", False),
         storage_implementation=getattr(args, "storage_manager", "python"),
         controller_implementation=getattr(args, "storage_controllers", "python"),
     )

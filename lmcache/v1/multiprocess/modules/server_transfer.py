@@ -471,7 +471,12 @@ class InlineTransferStrategy(TransferStrategy):
                     if not memory_objs or len(memory_objs) != len(g_keys):
                         break
                 release_keys.extend(g_keys)
-                chunks = [o.tensor.cpu() for o in memory_objs if o.tensor is not None]
+                # A leased tensor may create a fresh view on each access.
+                chunks = [
+                    tensor.cpu()
+                    for obj in memory_objs
+                    if (tensor := obj.tensor) is not None
+                ]
                 if len(chunks) != len(g_keys):
                     break
                 group_chunks.append(chunks)
