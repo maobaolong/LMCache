@@ -542,14 +542,49 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
             return
 
+        # A server-hashed prompt retains its tokens for KV events. Never put
+        # these hashes into the client wire key or advance the consumed prefix.
+        token_hashes = b""
+        if (
+            isinstance(self._ctx, PackedContext)
+            and isinstance(key, IPCCacheServerKey)
+            and not key.chunk_hashes
+            and key.worker_id is None
+            and world_size == 1
+            and key.start == 0
+            and key.end == requested_tokens == key.num_tokens
+            and not key.request_configs
+            and attn_desc.num_object_groups == 1
+            and attn_desc.num_chunks_in_sw[0] == -1
+            and attn_desc.group_kinds != ("aux",)
+            and type(token_hasher) is TokenHasher
+            and token_hasher.hash_algorithm_name == "blake3"
+            and session.hasher is token_hasher
+            and not self._ctx.event_bus.has_subscribers(EventType.MP_LOOKUP)
+        ):
+            native_owner = self._ctx.storage_manager._token_read_l1()
+            if native_owner is not None:
+                token_hashes = b"".join(chunk_hashes)
+
         if native_owner is not None:
             batch = ipc_key_to_native_batch(
-                key, key.chunk_hashes, 0, num_chunks, 0, _lookup_kv_ranks(key, 1, 1)
+                key,
+                token_hashes or key.chunk_hashes,
+                0,
+                num_chunks,
+                0,
+                _lookup_kv_ranks(key, 1, 1),
             )
-            if not batch.has_duplicates():
-                now = time.monotonic()
-                native_deadline = native_owner.new_native_read_deadline()
-                found = native_owner.lookup_native_prefix(batch, start_chunk)
+            now = time.monotonic()
+            native_deadline = native_owner.new_native_read_deadline()
+            if not batch.has_duplicates() and (
+                not token_hashes or native_owner._try_token_batch(batch)
+            ):
+                found = (
+                    num_chunks
+                    if token_hashes
+                    else native_owner.lookup_native_prefix(batch, start_chunk)
+                )
                 self._register_prefetch_job(
                     _PrefetchJob(
                         handle=PrefetchHandle(-1, key.request_id, num_chunks, now),
@@ -577,11 +612,13 @@ class LookupModule(DiscoverableModule, EngineModule):
                             key,
                             now + native_owner.config.read_ttl_seconds,
                             native_deadline,
+                            token_hashes,
                         ),
                     )
                 )
                 return
-            chunk_hashes = _key_chunk_hashes(token_hasher, key, end=key.end)
+            if not token_hashes:
+                chunk_hashes = _key_chunk_hashes(token_hasher, key, end=key.end)
         self._submit_object_prefetch(
             key,
             registration,
@@ -901,7 +938,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                     continue
                 start, end = lo // chunk_size, hi // chunk_size
                 for read in reversed(retired):
-                    original = read.lookup_key.chunk_hashes
+                    original = read.token_hashes or read.lookup_key.chunk_hashes
                     # An extra-only FREE can carry zero hashes. Its retired
                     # capture supplies the validated identity of that range.
                     overlap = min(len(packed), len(original))

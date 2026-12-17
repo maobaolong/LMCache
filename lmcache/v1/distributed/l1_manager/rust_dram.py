@@ -769,6 +769,45 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
             )
         )
 
+    @l1_mgr_synchronized
+    def _try_token_batch(self, batch: "ObjectKeyBatch") -> bool:
+        """Reserve a full token hit, preserving the normal reservation callbacks."""
+        if self.eviction_implementation != "rust" or any(
+            _wants_keys(listener, method)
+            for listener in self._listeners
+            for method in ("on_l1_keys_reserved_read", "on_l1_keys_read_finished")
+        ):
+            return False
+
+        def notify(positions: list[int]) -> None:
+            self._report_read_reserved([_policy_key(batch[i]) for i in positions])
+
+        return bool(
+            self._core.reserve_prefetch_hits(batch, 1, notify, require_all=True)
+        )
+
+    @l1_mgr_synchronized
+    def _finish_token_batch(
+        self, batch: "ObjectKeyBatch", deadline: "NativeReadDeadline"
+    ) -> None:
+        """Release the captured reader and retain per-key SM and L1 events."""
+        codes, removed = self._core.finish_read_arrays(batch, 1, deadline)
+        good: list[ObjectKey] = []
+        bad: list[ObjectKey] = []
+        for pos, code in enumerate(codes):
+            (good if code == _SUCCESS else bad).append(_policy_key(batch[pos]))
+        self._notify("on_l1_keys_read_finished", EventType.L1_READ_FINISHED, good)
+        if removed:
+            self._report_deleted(
+                {_policy_key(batch[pos]): size for pos, size in removed}
+            )
+        self._event_bus.publish(
+            Event(
+                event_type=EventType.SM_READ_PREFETCHED_FINISHED,
+                metadata={"succeeded_keys": good, "failed_keys": bad},
+            )
+        )
+
     def new_native_read_deadline(self) -> "NativeReadDeadline":
         """Capture the deadline before a packed lookup acquires any read locks."""
         return self._core.new_read_deadline()

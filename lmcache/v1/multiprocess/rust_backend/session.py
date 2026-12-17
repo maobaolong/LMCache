@@ -29,6 +29,7 @@ class NativeReadCapture:
     lookup_key: IPCCacheServerKey
     deadline: float
     native_deadline: "NativeReadDeadline"
+    token_hashes: bytes = b""
     _claimed: bytearray = field(init=False, repr=False)
     _claim_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -71,6 +72,10 @@ class NativeReadCapture:
             return selected
 
     def finish(self, batch: "ObjectKeyBatch") -> None:
+        if self.token_hashes:
+            if len(batch):
+                self.owner._finish_token_batch(batch, self.native_deadline)
+            return
         self.owner.finish_native_read(batch, self.deadline, self.native_deadline)
 
 
