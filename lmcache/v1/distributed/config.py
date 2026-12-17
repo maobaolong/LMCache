@@ -953,10 +953,13 @@ class StorageManagerConfig:
     chunks."""
 
     controller_implementation: ControllerImplementation = "python"
+    storage_implementation: Literal["python", "rust"] = "python"
 
     def __post_init__(self) -> None:
         if self.controller_implementation not in ("python", "rust-state", "rust"):
             raise ValueError("Unknown storage controller implementation")
+        if self.storage_implementation not in ("python", "rust"):
+            raise ValueError("Unknown storage manager implementation")
         if self.unfull_chunk_l1_size_in_bytes < 0:
             raise ValueError(
                 "unfull_chunk_l1_size_in_bytes must be >= 0, got "
@@ -1134,6 +1137,9 @@ def add_storage_manager_args(
         "--storage-controllers",
         choices=("python", "rust-state", "rust"),
         default="python",
+    )
+    parser.add_argument(
+        "--storage-manager", choices=("python", "rust"), default="python"
     )
 
     parser.add_argument(
@@ -1507,6 +1513,7 @@ def parse_args_to_config(
             prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
             unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
+            storage_implementation=getattr(args, "storage_manager", "python"),
             controller_implementation=getattr(args, "storage_controllers", "python"),
         )
     if args.l1_size_gb is None or defaults is None:
@@ -1600,6 +1607,7 @@ def parse_args_to_config(
         prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
         unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
+        storage_implementation=getattr(args, "storage_manager", "python"),
         controller_implementation=getattr(args, "storage_controllers", "python"),
     )
     return config

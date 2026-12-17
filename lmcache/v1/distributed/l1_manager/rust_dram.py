@@ -56,6 +56,7 @@ from lmcache.v1.distributed.rust_backend.internal_api import (
 )
 from lmcache.v1.memory_management import (
     MemoryFormat,
+    MemoryObj,
     MemoryObjMetadata,
     TensorMemoryObj,
     pinned_pool_segment_bytes,
@@ -432,6 +433,19 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
     def unregister_listener(self, listener: L1ManagerListener) -> None:
         self._listeners.remove(listener)
 
+    def single_owner_keys(
+        self, keys: list[ObjectKey], owners: dict[ObjectKey, int] | None
+    ) -> list[ObjectKey] | None:
+        """Return an independent snapshot only for an exact ordered owner map."""
+        if type(keys) is list and type(owners) is dict and len(owners) == len(keys):
+            unique = list(owners)
+            owner_id = self.l1_manager_id
+            if self._batch_type._same_identities(keys, unique, ObjectKey) and all(
+                owner is owner_id for owner in owners.values()
+            ):
+                return unique
+        return None
+
     def _batch(self, keys: Iterable[ObjectKey]) -> "ObjectKeyBatch":
         if type(keys) is list and keys and type(keys[0]) is ObjectKey:
             token = id(keys[0].identity)
@@ -667,6 +681,14 @@ class RustDramL1Manager(L1ManagerInterface, L1PolicyBoundary):
     @l1_mgr_synchronized
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
         return self._read_leases(keys, None)
+
+    @l1_mgr_synchronized
+    def read_locked_views(self, keys: list[ObjectKey]) -> list[MemoryObj] | None:
+        """Return ordered views when every key holds a live read lock."""
+        pool = self._pool
+        if pool is None:
+            return None
+        return self._core._ordered_views(self._batch(keys), pool, pool.ptr)
 
     @_queue_read
     @l1_mgr_synchronized

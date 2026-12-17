@@ -72,3 +72,6 @@ queued events and Rust checks their versions before eviction.
 
 `--storage-controllers rust-state` keeps the Python loop with native state.
 `--storage-controllers rust` enables native scheduling as well.
+
+`--storage-manager rust` enables placement and ownership planning inside
+the standard storage manager. It does not change which pools use Rust.
