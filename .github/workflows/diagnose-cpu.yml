@@ -7,7 +7,7 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 28
+    timeout-minutes: 17
     strategy:
       fail-fast: false
       matrix:
@@ -27,7 +27,7 @@ jobs:
         id: host
         run: |
           lscpu | grep -E 'Model name|Flags'
-          if ! grep -qw avx512f /proc/cpuinfo; then
+          if grep -q 'EPYC 7763' /proc/cpuinfo; then
             echo "probe=yes" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8
@@ -60,7 +60,7 @@ jobs:
         run: |
           file=.github/scripts/run-cpu-e2e-validation.sh
           sed -i '/^echo "✅ E2E request validation passed"/a cleanup_processes; exit 0' "$file"
-          sed -i 's/VLLM_READY_TIMEOUT="300"/VLLM_READY_TIMEOUT="900"/' .github/scripts/cpu_device_test.sh
+          sed -i 's/VLLM_READY_TIMEOUT="300"/VLLM_READY_TIMEOUT="300"/' .github/scripts/cpu_device_test.sh
           sed -i '/^        self.instance_id: int = uuid.uuid4()/a\        import faulthandler; faulthandler.dump_traceback_later(60, repeat=True)' lmcache/integration/vllm/vllm_multi_process_adapter.py
           sed -i '/^        self.experimental: set.*get_experimental(/,+2 { /        )$/a\        print("PROBE configuration RPCs done", flush=True)
           }' lmcache/integration/vllm/vllm_multi_process_adapter.py
@@ -73,12 +73,13 @@ jobs:
       - name: Compare on this host
         if: steps.host.outputs.probe == 'yes'
         run: |
-          versions=(3.8.0 cached)
-          if grep -q 'EPYC 9' /proc/cpuinfo; then versions=(3.8.0 3.9.0rc1); fi
-          for version in "${versions[@]}"; do
-            if [[ "$version" == 3.9.0rc1 ]]; then
-              pip install --no-deps 'https://github.com/triton-lang/triton-cpu/releases/download/v3.9.0rc1/triton-3.9.0%2Bcpu-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl'
-            fi
+          gpu="$(python -c 'import sysconfig;print(sysconfig.get_path("purelib"))')/vllm/v1/worker/gpu"
+          # Narrow loop tiles only on the diagnostic runner.
+          sed -i 's/TRITON_BLOCK_SIZE=1024,/TRITON_BLOCK_SIZE=128,/' "$gpu/block_table.py"
+          sed -i 's/LOGITS_BLOCK_SIZE = 8192/LOGITS_BLOCK_SIZE = 128/' "$gpu/sample/logit_bias.py"
+          sed -i 's/BLOCK_SIZE=8192,/BLOCK_SIZE=128,/;s/BLOCK_SIZE=1024,/BLOCK_SIZE=128,/' "$gpu/sample/logprob.py"
+          grep -nE 'BLOCK_SIZE ?= ?128' "$gpu/block_table.py" "$gpu/sample/logit_bias.py" "$gpu/sample/logprob.py"
+          for version in tile128 cached; do
             if [[ "$version" != cached ]]; then
               export TRITON_CACHE_DIR="$RUNNER_TEMP/cache-$version"
               compiler="$(python -c 'import sysconfig;print(sysconfig.get_path("purelib"))')/triton/backends/cpu/compiler.py"
@@ -104,6 +105,5 @@ jobs:
         with:
           name: trace-${{ matrix.model }}-${{ matrix.sample }}
           path: |
-            ${{ runner.temp }}/3.8.0.log
-            ${{ runner.temp }}/3.9.0rc1.log
+            ${{ runner.temp }}/tile128.log
             ${{ runner.temp }}/cached.log
