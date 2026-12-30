@@ -1,0 +1,87 @@
+name: CPU warmup probe
+on:
+  push:
+    branches: [diag/cpu-warmup-7857]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [opt, deepseek]
+        sample: [1, 2]
+    env:
+      VLLM_CPU_NIGHTLY_SPEC: vllm-cpu-nightly==0.36.1.dev202612281529
+      LMCACHE_TRACK_USAGE: "false"
+      LMCACHE_E2E_TRANSPORT_MODE: inline
+      LMCACHE_REQUEST_TRANSPORT: ${{ matrix.model == 'opt' && 'grpc-aio' || 'grpc' }}
+      VLLM_MODEL_ID: ${{ matrix.model == 'opt' && 'facebook/opt-125m' || 'deepseek-ai/DeepSeek-V2-Lite-Chat' }}
+      VLLM_TARBALL_URL: ${{ matrix.model == 'opt' && 'https://github.com/LMCache/opt-125m/releases/download/v1.0/opt-125m.tar.gz' || 'https://github.com/opendataio/deepseek_v2_lite/archive/refs/tags/v1.0.tar.gz' }}
+      VLLM_TARBALL_CACHE_MARKER: ${{ matrix.model == 'opt' && 'pytorch_model.bin' || 'config.json' }}
+      VLLM_MLA_DISABLE: "0"
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: "3.12"
+      - name: Runner and dependencies
+        run: |
+          lscpu | grep -E 'Model name|Flags|Thread.s. per core'
+          gcc --version
+          if [[ "$VLLM_MODEL_ID" == deepseek* ]]; then
+            {
+              echo VLLM_LOAD_FORMAT=dummy
+              echo VLLM_TRUST_REMOTE_CODE=1
+              echo 'VLLM_HF_OVERRIDES={"num_hidden_layers":2,"n_routed_experts":4,"first_k_dense_replace":0,"num_experts_per_tok":2}'
+            } >> "$GITHUB_ENV"
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+          bash .github/scripts/install_vllm_cpu.sh
+          bash .github/scripts/install_lmcache_cpu.sh
+          MODEL_ID="$VLLM_MODEL_ID" TARBALL_URL="$VLLM_TARBALL_URL" CACHE_MARKER="$VLLM_TARBALL_CACHE_MARKER" bash .github/scripts/download_gh_release_model.sh
+      - name: Trace first startup and first completion
+        run: |
+          file=.github/scripts/run-cpu-e2e-validation.sh
+          sed -i '/^echo "✅ E2E request validation passed"/a cleanup_processes; exit 0' "$file"
+          sed -i 's/VLLM_READY_TIMEOUT="300"/VLLM_READY_TIMEOUT="150"/' .github/scripts/cpu_device_test.sh
+          sed -i '/^        self.instance_id: int = uuid.uuid4()/a\        import faulthandler; faulthandler.dump_traceback_later(35, repeat=True)' lmcache/integration/vllm/vllm_multi_process_adapter.py
+          sed -i '/^        self.experimental: set.*get_experimental(/,+2 { /        )$/a\        print("PROBE configuration RPCs done", flush=True)
+          }' lmcache/integration/vllm/vllm_multi_process_adapter.py
+          worker="$(python -c 'import sysconfig;print(sysconfig.get_path("purelib"))')/vllm/v1/worker/cpu_worker.py"
+          sed -i '/def compile_or_warm_up_model/a\        print("PROBE warmup entered", flush=True)
+          /self.model_runner.jit_warmup_registry.warmup()/a\            print("PROBE registry done", flush=True)
+          /startup_timing.dump()/a\        import faulthandler; faulthandler.cancel_dump_traceback_later()' "$worker"
+          grep -nE 'PROBE|faulthandler' "$worker" lmcache/integration/vllm/vllm_multi_process_adapter.py
+          python -m py_compile "$worker" lmcache/integration/vllm/vllm_multi_process_adapter.py
+      - name: Compare on this host
+        run: |
+          for version in 3.8.0 3.9.0rc1; do
+            if [[ "$version" == 3.9.0rc1 ]]; then
+              pip install --no-deps 'https://github.com/triton-lang/triton-cpu/releases/download/v3.9.0rc1/triton-3.9.0%2Bcpu-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl'
+            fi
+            export TRITON_CACHE_DIR="$RUNNER_TEMP/cache-$version"
+            python -c 'import triton; from triton._C.libtriton import cpu; print(triton.__version__, cpu.llvm.get_cpu_name())'
+            result=0
+            bash .github/scripts/cpu_device_test.sh vllm_e2e || result=$?
+            echo "PROBE $version exit=$result"
+            grep -E 'PROBE|Fatal Python|Worker startup|oneDNN linear|Timeout |Current thread|warmup.py|triton/|logprob.py' /tmp/cpu_device_e2e_inline_*_vllm.log | head -80 || true
+            cp /tmp/cpu_device_e2e_inline_*_vllm.log "$RUNNER_TEMP/$version.log"
+            mkdir -p "$TRITON_CACHE_DIR"
+            find "$TRITON_CACHE_DIR" -name '*.so' -print | while read -r lib; do
+              echo "${lib##*/}"
+              objdump -d "$lib" | grep -E '^ *11ab:|zmm' | head -3 || true
+            done
+          done
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789
+        if: always()
+        with:
+          name: trace-${{ matrix.model }}-${{ matrix.sample }}
+          path: |
+            ${{ runner.temp }}/3.8.0.log
+            ${{ runner.temp }}/3.9.0rc1.log
