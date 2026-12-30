@@ -7,12 +7,12 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 24
+    timeout-minutes: 28
     strategy:
       fail-fast: false
       matrix:
         model: [opt, deepseek]
-        sample: [1, 2]
+        sample: [1, 2, 3]
     env:
       VLLM_CPU_NIGHTLY_SPEC: vllm-cpu-nightly==0.36.1.dev202612281529
       LMCACHE_TRACK_USAGE: "false"
@@ -23,13 +23,23 @@ jobs:
       VLLM_TARBALL_CACHE_MARKER: ${{ matrix.model == 'opt' && 'pytorch_model.bin' || 'config.json' }}
       VLLM_MLA_DISABLE: "0"
     steps:
+      - name: Select hosts without AVX-512
+        id: host
+        run: |
+          lscpu | grep -E 'Model name|Flags'
+          if ! grep -qw avx512f /proc/cpuinfo; then
+            echo "probe=yes" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8
+        if: steps.host.outputs.probe == 'yes'
         with:
           persist-credentials: false
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        if: steps.host.outputs.probe == 'yes'
         with:
           python-version: "3.12"
       - name: Runner and dependencies
+        if: steps.host.outputs.probe == 'yes'
         run: |
           lscpu | grep -E 'Model name|Flags|Thread.s. per core'
           gcc --version
@@ -46,11 +56,12 @@ jobs:
           bash .github/scripts/install_lmcache_cpu.sh
           MODEL_ID="$VLLM_MODEL_ID" TARBALL_URL="$VLLM_TARBALL_URL" CACHE_MARKER="$VLLM_TARBALL_CACHE_MARKER" bash .github/scripts/download_gh_release_model.sh
       - name: Trace first startup and first completion
+        if: steps.host.outputs.probe == 'yes'
         run: |
           file=.github/scripts/run-cpu-e2e-validation.sh
           sed -i '/^echo "✅ E2E request validation passed"/a cleanup_processes; exit 0' "$file"
-          sed -i 's/VLLM_READY_TIMEOUT="300"/VLLM_READY_TIMEOUT="150"/' .github/scripts/cpu_device_test.sh
-          sed -i '/^        self.instance_id: int = uuid.uuid4()/a\        import faulthandler; faulthandler.dump_traceback_later(35, repeat=True)' lmcache/integration/vllm/vllm_multi_process_adapter.py
+          sed -i 's/VLLM_READY_TIMEOUT="300"/VLLM_READY_TIMEOUT="900"/' .github/scripts/cpu_device_test.sh
+          sed -i '/^        self.instance_id: int = uuid.uuid4()/a\        import faulthandler; faulthandler.dump_traceback_later(60, repeat=True)' lmcache/integration/vllm/vllm_multi_process_adapter.py
           sed -i '/^        self.experimental: set.*get_experimental(/,+2 { /        )$/a\        print("PROBE configuration RPCs done", flush=True)
           }' lmcache/integration/vllm/vllm_multi_process_adapter.py
           worker="$(python -c 'import sysconfig;print(sysconfig.get_path("purelib"))')/vllm/v1/worker/cpu_worker.py"
@@ -60,17 +71,27 @@ jobs:
           grep -nE 'PROBE|faulthandler' "$worker" lmcache/integration/vllm/vllm_multi_process_adapter.py
           python -m py_compile "$worker" lmcache/integration/vllm/vllm_multi_process_adapter.py
       - name: Compare on this host
+        if: steps.host.outputs.probe == 'yes'
         run: |
-          for version in 3.8.0 3.9.0rc1; do
+          versions=(3.8.0 cached)
+          if grep -q 'EPYC 9' /proc/cpuinfo; then versions=(3.8.0 3.9.0rc1); fi
+          for version in "${versions[@]}"; do
             if [[ "$version" == 3.9.0rc1 ]]; then
               pip install --no-deps 'https://github.com/triton-lang/triton-cpu/releases/download/v3.9.0rc1/triton-3.9.0%2Bcpu-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl'
             fi
-            export TRITON_CACHE_DIR="$RUNNER_TEMP/cache-$version"
+            if [[ "$version" != cached ]]; then
+              export TRITON_CACHE_DIR="$RUNNER_TEMP/cache-$version"
+              compiler="$(python -c 'import sysconfig;print(sysconfig.get_path("purelib"))')/triton/backends/cpu/compiler.py"
+              sed -i '/def make_asm(src, metadata, options):/a\        import time; started = time.monotonic(); print("ASM start", metadata["name"], flush=True)
+              s/^        return cpu.llvm.translate_to_asm(\(.*\)$/        asm = cpu.llvm.translate_to_asm(\1\n        print("ASM end", metadata["name"], time.monotonic()-started, flush=True)\n        return asm/' "$compiler"
+              python -m py_compile "$compiler"
+            fi
             python -c 'import triton; from triton._C.libtriton import cpu; print(triton.__version__, cpu.llvm.get_cpu_name())'
+            start=$SECONDS
             result=0
             bash .github/scripts/cpu_device_test.sh vllm_e2e || result=$?
-            echo "PROBE $version exit=$result"
-            grep -E 'PROBE|Fatal Python|Worker startup|oneDNN linear|Timeout |Current thread|warmup.py|triton/|logprob.py' /tmp/cpu_device_e2e_inline_*_vllm.log | head -80 || true
+            echo "PROBE $version exit=$result elapsed=$((SECONDS-start))"
+            grep -E '^ASM|PROBE|Fatal Python|Worker startup|oneDNN linear|Timeout |Current thread|warmup.py|triton/|logprob.py' /tmp/cpu_device_e2e_inline_*_vllm.log | head -80 || true
             cp /tmp/cpu_device_e2e_inline_*_vllm.log "$RUNNER_TEMP/$version.log"
             mkdir -p "$TRITON_CACHE_DIR"
             find "$TRITON_CACHE_DIR" -name '*.so' -print | while read -r lib; do
@@ -79,9 +100,10 @@ jobs:
             done
           done
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: always()
+        if: always() && steps.host.outputs.probe == 'yes'
         with:
           name: trace-${{ matrix.model }}-${{ matrix.sample }}
           path: |
             ${{ runner.temp }}/3.8.0.log
             ${{ runner.temp }}/3.9.0rc1.log
+            ${{ runner.temp }}/cached.log
